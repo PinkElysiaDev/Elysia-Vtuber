@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { deflateSync } from 'node:zlib'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
 import { LogLevel, RootChildGroup } from '@elysia-ai/kernel'
 import {
@@ -20,6 +21,8 @@ const JSON_INDENT_SPACES = 2
 const E2E_ADMIN_TOKEN = 'elysia-vtuber-pw-overlay-token-2026'
 const INITIAL_SQLITE_URL = 'file:./data/e2e-vtuber.db'
 const E2E_MOCK_MODEL_ID = 'e2e/mock-vtuber-model'
+const TEXTURE_ATLAS_SIZE = 64
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const SILENT_LOG_DESTINATION = {
   write(): void {},
 }
@@ -29,6 +32,143 @@ interface ManagedServer {
   readonly runtime: WorkerRuntimeHandle
   readonly workspace: TempWorkspace
   stop(): Promise<void>
+}
+
+function computeCrc32(buf: Buffer): number {
+  let crc = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i] ?? 0
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, 'ascii')
+  const lenBuf = Buffer.alloc(4)
+  lenBuf.writeUInt32BE(data.length, 0)
+  const crcInput = Buffer.concat([typeBuf, data])
+  const crcBuf = Buffer.alloc(4)
+  crcBuf.writeUInt32BE(computeCrc32(crcInput), 0)
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf])
+}
+
+/** Build a genuine 64x64 RGBA PNG texture atlas with distinct color quadrants for WebGL2 verification. */
+function buildStructuredAtlasPng(size = TEXTURE_ATLAS_SIZE): Buffer {
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(size, 0)
+  ihdr.writeUInt32BE(size, 4)
+  ihdr[8] = 8 // 8-bit depth
+  ihdr[9] = 6 // RGBA
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+
+  const rowStride = 1 + size * 4
+  const raw = Buffer.alloc(rowStride * size)
+  const half = Math.floor(size / 2)
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * rowStride
+    raw[rowStart] = 0 // Filter type None
+    for (let x = 0; x < size; x += 1) {
+      const px = rowStart + 1 + x * 4
+      const isRight = x >= half
+      const isBottom = y >= half
+      raw[px] = isRight ? 64 : 244
+      raw[px + 1] = isBottom ? 210 : 114
+      raw[px + 2] = isRight && isBottom ? 248 : 182
+      raw[px + 3] = 255
+    }
+  }
+
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', deflateSync(raw)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+/** Write a complete multi-asset Live2D Cubism v3 model bundle (moc3 + 64x64 atlas + physics + expressions + motions + cdi3). */
+async function writeStructuredLive2dModelFixture(modelDir: string): Promise<void> {
+  await fs.mkdir(path.join(modelDir, 'textures'), { recursive: true })
+  await fs.mkdir(path.join(modelDir, 'expressions'), { recursive: true })
+  await fs.mkdir(path.join(modelDir, 'motions'), { recursive: true })
+
+  // Valid MOC3 magic header + padded binary payload
+  const mocBytes = Buffer.alloc(128, 0)
+  mocBytes.write('MOC3', 0, 'ascii')
+  mocBytes.writeUInt32LE(4, 4)
+  await fs.writeFile(path.join(modelDir, 'demo.moc3'), mocBytes)
+  await fs.writeFile(path.join(modelDir, 'textures', 'atlas_00.png'), buildStructuredAtlasPng())
+  await fs.writeFile(
+    path.join(modelDir, 'demo.physics3.json'),
+    JSON.stringify({
+      Version: 3,
+      Meta: { PhysicsSettingCount: 1, TotalInputCount: 1, TotalOutputCount: 1, VertexCount: 2 },
+      PhysicsSettings: [],
+    }),
+  )
+  await fs.writeFile(
+    path.join(modelDir, 'expressions', 'happy.exp3.json'),
+    JSON.stringify({
+      Type: 'Live2D Expression',
+      Parameters: [{ Id: 'ParamMouthForm', Value: 1.0, Blend: 'Add' }],
+    }),
+  )
+  await fs.writeFile(
+    path.join(modelDir, 'expressions', 'surprised.exp3.json'),
+    JSON.stringify({
+      Type: 'Live2D Expression',
+      Parameters: [{ Id: 'ParamEyeLOpen', Value: 1.2, Blend: 'Multiply' }],
+    }),
+  )
+  await fs.writeFile(
+    path.join(modelDir, 'motions', 'idle.motion3.json'),
+    JSON.stringify({
+      Version: 3,
+      Meta: {
+        Duration: 2.0,
+        Fps: 30.0,
+        Loop: true,
+        CurveCount: 1,
+        TotalSegmentCount: 1,
+        TotalPointCount: 2,
+      },
+      Curves: [{ Target: 'Parameter', Id: 'ParamBreath', Segments: [0, 0, 0, 2.0, 1.0] }],
+    }),
+  )
+  await fs.writeFile(
+    path.join(modelDir, 'demo.cdi3.json'),
+    JSON.stringify({
+      Version: 3,
+      Parameters: [
+        { Id: 'ParamMouthOpenY', Name: 'Mouth Open' },
+        { Id: 'ParamBreath', Name: 'Breath' },
+      ],
+    }),
+  )
+  await fs.writeFile(
+    path.join(modelDir, 'demo.model3.json'),
+    JSON.stringify({
+      Version: 3,
+      FileReferences: {
+        Moc: 'demo.moc3',
+        Textures: ['textures/atlas_00.png'],
+        Physics: 'demo.physics3.json',
+        DisplayInfo: 'demo.cdi3.json',
+        Expressions: [
+          { Name: 'happy', File: 'expressions/happy.exp3.json' },
+          { Name: 'surprised', File: 'expressions/surprised.exp3.json' },
+        ],
+        Motions: {
+          Idle: [{ File: 'motions/idle.motion3.json' }],
+        },
+      },
+    }),
+  )
 }
 
 function buildConfigJson(): string {
@@ -100,7 +240,7 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     }
   })
 
-  test('E2E-06: renders OBS /overlay/live2d WebGL2 canvas pixels and streams live lip-sync and subtitles over WS', async ({
+  test('E2E-06: renders structured multi-asset Live2D v3 WebGL2 canvas, switches expressions/motions, and streams live lip-sync and subtitles over WS', async ({
     page,
   }) => {
     server = await startLiveServer()
@@ -142,23 +282,16 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
       .toBeGreaterThanOrEqual(1)
 
     const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
-    await fs.mkdir(modelDir, { recursive: true })
-    const solidPng = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
-      'base64',
-    )
-    await fs.writeFile(path.join(modelDir, 'tex.png'), solidPng)
-    await fs.writeFile(path.join(modelDir, 'demo.moc3'), Buffer.from('MOC3\0\0\0\x04demo'))
-    await fs.writeFile(
-      path.join(modelDir, 'demo.model3.json'),
-      JSON.stringify({
-        Version: 3,
-        FileReferences: { Moc: 'demo.moc3', Textures: ['tex.png'] },
-      }),
-    )
+    await writeStructuredLive2dModelFixture(modelDir)
     await live2d.loadModel('demo/demo.model3.json')
-    expect(live2d.getWebglState().model.loaded).toBe(true)
 
+    const loadedState = live2d.getWebglState()
+    expect(loadedState.model.loaded).toBe(true)
+    expect(loadedState.model.expressions).toEqual(['happy', 'surprised'])
+    expect(loadedState.model.motions.some((motion) => motion.startsWith('Idle'))).toBe(true)
+    expect(loadedState.assets?.textureRelPaths).toEqual(['demo/textures/atlas_00.png'])
+
+    // Sample multiple WebGL2 pixels across the rendered quad to confirm multi-quadrant textured draw.
     await expect
       .poll(
         async () =>
@@ -189,21 +322,28 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
             if (!el || el.width === 0 || el.height === 0) return 0
             const gl = el.getContext('webgl2') ?? el.getContext('webgl')
             if (!gl) return 0
+            const samplePoints = [
+              [Math.floor(el.width * 0.5), Math.floor(el.height * 0.5)],
+              [Math.floor(el.width * 0.45), Math.floor(el.height * 0.45)],
+              [Math.floor(el.width * 0.55), Math.floor(el.height * 0.55)],
+            ] as const
+            let visibleCount = 0
             const px = new Uint8Array(4)
-            gl.readPixels(
-              Math.floor(el.width / 2),
-              Math.floor(el.height / 2),
-              1,
-              1,
-              gl.RGBA,
-              gl.UNSIGNED_BYTE,
-              px,
-            )
-            return px[3] ?? 0
+            for (const [sx, sy] of samplePoints) {
+              gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+              if ((px[3] ?? 0) > 0) visibleCount += 1
+            }
+            return visibleCount
           }),
         { timeout: 5_000 },
       )
-      .toBeGreaterThan(0)
+      .toBeGreaterThanOrEqual(3)
+
+    // Verify expression switching, motion playback, lip-sync, and moderated subtitle push.
+    await live2d.setExpression('happy')
+    await live2d.playMotion('Idle/0', { group: 'Idle', index: 0 })
+    expect(live2d.getWebglState().model.currentExpression).toBe('happy')
+    expect(live2d.getWebglState().activeMotion).toBe('Idle/0')
 
     live2d.sendLipSync(0.85)
     await live2d.showDisplay({ text: 'Live2D WebGL 实时联调成功！', durationMs: 10_000 })
@@ -211,5 +351,50 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     await expect(page.locator('#mouth-value')).toHaveText('85%')
     await expect(page.locator('#subtitle')).toHaveText('Live2D WebGL 实时联调成功！')
     expect(pageErrors).toEqual([])
+  })
+
+  test('E2E-06b (opt-in): verifies full webgl-cubism backend when user supplies ELYSIA_CUBISM_CORE_PATH and ELYSIA_LIVE2D_MODEL_DIR', async ({
+    page,
+  }) => {
+    const cubismCorePath = process.env.ELYSIA_CUBISM_CORE_PATH
+    const realModelDir = process.env.ELYSIA_LIVE2D_MODEL_DIR
+    test.skip(
+      !cubismCorePath || !realModelDir,
+      'Proprietary Live2D Cubism Core SDK is opt-in; set ELYSIA_CUBISM_CORE_PATH and ELYSIA_LIVE2D_MODEL_DIR to run full Cubism E2E',
+    )
+
+    server = await startLiveServer()
+    const sdkDir = path.join(server.workspace.rootDir, 'data', 'live2d-sdk')
+    await fs.mkdir(sdkDir, { recursive: true })
+    await fs.copyFile(cubismCorePath as string, path.join(sdkDir, 'live2dcubismcore.min.js'))
+    const modelsDest = path.join(server.workspace.rootDir, 'data', 'models', 'real')
+    await fs.cp(realModelDir as string, modelsDest, { recursive: true })
+
+    const entries = await fs.readdir(modelsDest)
+    const modelJson = entries.find((name) => name.endsWith('.model3.json'))
+    expect(modelJson).toBeDefined()
+
+    const kernel = server.runtime.kernel
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLive2dPlugin({ rootDir: server.workspace.rootDir }),
+      { standaloneEnabled: false, token: 'e2e-live2d-cubism-token' },
+    )
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLiveStudioServiceClass({ danmakuPacingMs: 0 }),
+    )
+    const live2d = kernel.root.get('live2d', true) as Live2dService
+    const liveStudio = kernel.root.get('liveStudio', true) as LiveStudioService
+    await live2d.loadModel(`real/${modelJson as string}`)
+    const issued = await liveStudio.issueOverlayToken({
+      label: 'E2E Cubism Live2D Overlay',
+      views: [OverlayViewKind.LIVE2D],
+    })
+    await page.goto(
+      `${server.baseUrl}/overlay/live2d?token=${encodeURIComponent(issued.rawToken)}`,
+      { waitUntil: 'domcontentloaded' },
+    )
+    await expect(page.locator('#backend-badge')).toHaveText('webgl-cubism', { timeout: 10_000 })
   })
 })

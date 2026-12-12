@@ -7,10 +7,22 @@ const COVERAGE_INCLUDE_PATTERNS = ['plugins/*/src/**/*.ts']
 const COVERAGE_EXCLUDE_PATTERNS = ['**/types.ts', '**/*.d.ts']
 
 const GLOBAL_COVERAGE_THRESHOLDS = {
-  lines: 70,
-  statements: 70,
-  functions: 70,
-  branches: 55,
+  lines: 75,
+  statements: 75,
+  functions: 75,
+  branches: 65,
+  'plugins/plugin-live2d/src/model-validator.ts': {
+    lines: 80,
+    statements: 80,
+    functions: 80,
+    branches: 70,
+  },
+  'plugins/plugin-jukebox/src/ssrf-guard.ts': {
+    lines: 80,
+    statements: 80,
+    functions: 80,
+    branches: 70,
+  },
 }
 
 export default defineConfig({
