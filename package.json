@@ -25,7 +25,7 @@
     "pretest:smoke": "node scripts/ensure-built.mjs",
     "test:smoke": "node scripts/verify-exports.mjs",
     "test:native": "node scripts/test-native.mjs",
-    "check:capabilities": "node scripts/check-capabilities.mjs --manifest ../Elysia-AI/dist/capabilities-manifest.json",
+    "check:capabilities": "node scripts/check-capabilities.mjs --manifest ../Elysia-AI/dist/capabilities-manifest.json --manifest ../Elysia-Plugins/dist/capabilities-manifest.json",
     "check:deps": "node scripts/check-deps.mjs && pnpm run check:capabilities",
     "check:docs": "node scripts/docs-check.mjs",
     "switch:link": "node scripts/switch-dep-mode.mjs --mode=link",
