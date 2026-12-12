@@ -910,6 +910,7 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
           platformUid: 'open_split_conflict_02',
         },
       ],
+      rebindFailures: [],
     })
 
     // First run migrates 1 in-place and merges 1 conflict
@@ -929,6 +930,7 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
           platformUid: 'open_split_conflict_02',
         },
       ],
+      rebindFailures: [],
     })
 
     // Second run is strictly a no-op (idempotent)
@@ -942,6 +944,7 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
       mergedCount: 0,
       migratedUids: [],
       mergedPairs: [],
+      rebindFailures: [],
     })
 
     // Verify numeric web UID stayed untouched on 'bililive'
