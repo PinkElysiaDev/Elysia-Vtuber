@@ -1,0 +1,66 @@
+{
+  "name": "@elysia-ai/plugin-jukebox",
+  "version": "0.1.0",
+  "description": "Elysia-AI official multi-source jukebox plugin (6 sources, guard/SC priority, dual blocklist, idle playlists, Now-Playing)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "service",
+    "displayName": "多音源点歌台",
+    "description": "六音源点歌台，支持观众限额冷却、舰长/SC 插队、双重黑名单、空闲歌单轮播与 Now-Playing 原子导出",
+    "category": "media",
+    "minEngineVersion": ">=0.1.0",
+    "ownedTables": [
+      "jukebox__queue",
+      "jukebox__playlists",
+      "jukebox__playlist_items",
+      "jukebox__play_history",
+      "jukebox__blocks"
+    ],
+    "services": {
+      "provide": [
+        "jukebox"
+      ],
+      "inject": [
+        "audio",
+        "commands",
+        "permissions",
+        "identity",
+        "db"
+      ],
+      "optional": [
+        "bililive",
+        "webui"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/database": "file:../../../Elysia-AI/packages/database",
+    "@elysia-ai/kernel": "file:../../../Elysia-AI/packages/kernel",
+    "@elysia-ai/protocol": "file:../../../Elysia-AI/packages/protocol",
+    "@elysia-ai/runtime": "file:../../../Elysia-AI/packages/runtime",
+    "kysely": "^0.29.9",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.elysia/
+.venv/
+data/
+logs/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

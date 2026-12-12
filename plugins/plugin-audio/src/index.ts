@@ -1,0 +1,148 @@
+/**
+ * Public entrypoint for `@elysia-ai/plugin-audio` (L6 database-free dual-bus native audio plugin).
+ *
+ * Exposes `AudioService` (`ctx.audio`), `AudioPluginConfig`, Auto-Ducking state machine,
+ * WebSocket JSON-RPC 2.0 client, managed/attach process manager, and URL/path guards.
+ */
+
+import { AudioPluginConfig } from './config.ts'
+import { AudioService } from './service.ts'
+
+export {
+  AUDIO_EVENT_ENDED,
+  AUDIO_EVENT_EXECUTOR_STATE,
+  AUDIO_EVENT_PROGRESS,
+  AUDIO_PACKAGE_NAME,
+  AUDIO_SERVICE_KEY,
+  AUDIO_VOLATILE_LEVELS_TOPIC,
+  AudioChannel,
+  type AudioChannelInput,
+  type AudioChannelState,
+  type AudioDeviceInfo,
+  type AudioDuckingConfig,
+  AudioDuckingConfigSchema,
+  type AudioEndedEvent,
+  AudioEndedReason,
+  AudioErrorCode,
+  AudioExecutorMode,
+  AudioExecutorState,
+  type AudioExecutorStateEvent,
+  AudioFormat,
+  type AudioLevelSample,
+  type AudioLevelsFrame,
+  type AudioPlayRequest,
+  AudioPluginConfig,
+  type AudioPluginConfigInput,
+  type AudioProgressEvent,
+  type AudioServiceApi,
+  type CreateAudioErrorOptions,
+  createAudioError,
+  DEFAULT_ALLOWED_FILE_ROOTS,
+  DEFAULT_DUCKING_RATIO,
+  DEFAULT_DUCKING_RELEASE_DELAY_MS,
+  DEFAULT_EXECUTOR_HOST,
+  DEFAULT_EXECUTOR_PORT,
+  DEFAULT_HTTP_AUDIO_CACHE_DIR,
+  DEFAULT_MUSIC_VOLUME,
+  DEFAULT_VOICE_VOLUME,
+  DYNAMIC_EXECUTOR_PORT,
+  formatAudioErrorMessage,
+  LEGACY_VOICE_CHANNEL_ALIAS,
+  MAX_AUDIO_VOLUME,
+  MAX_DUCKING_RATIO,
+  MAX_DUCKING_RELEASE_DELAY_MS,
+  MAX_EXECUTOR_PORT,
+  MIN_AUDIO_VOLUME,
+  MIN_DUCKING_RATIO,
+  MIN_DUCKING_RELEASE_DELAY_MS,
+  MIN_EXECUTOR_PORT,
+  normalizeAudioChannel,
+  resolveAllowedFileRoots,
+  validateAudioSourceUrl,
+  validateAudioVolume,
+  validatePositionMs,
+} from './config.ts'
+export {
+  AutoDuckingController,
+  type AutoDuckingControllerOptions,
+  calculateDuckedVolume,
+  DEFAULT_DUCKING_ATTACK_FADE_MS,
+  DEFAULT_DUCKING_FADE_STEP_MS,
+  DEFAULT_DUCKING_RELEASE_FADE_MS,
+  DuckingPhase,
+  type DuckingSnapshot,
+  type DuckingVolumeEmitter,
+} from './ducking.ts'
+export {
+  DEFAULT_FFMPEG_TRANSCODE_TIMEOUT_MS,
+  EXECUTOR_FEATURE_AAC_M4A,
+  type FfmpegExecFileFn,
+  isAacContainerFormat,
+  needsFfmpegTranscode,
+  type TranscodeAudioToWavOptions,
+  type TranscodedAudioFile,
+  transcodeAudioFileToWav,
+} from './ffmpeg-transcoder.ts'
+export {
+  type BridgedHttpAudioFile,
+  type BridgeHttpAudioRequestOptions,
+  DEFAULT_HTTP_AUDIO_MAX_BYTES,
+  DEFAULT_HTTP_AUDIO_MAX_REDIRECTS,
+  DEFAULT_HTTP_AUDIO_STALE_TTL_MS,
+  DEFAULT_HTTP_AUDIO_TIMEOUT_MS,
+  HTTP_AUDIO_TEMP_FILE_PREFIX,
+  HttpAudioBridge,
+  type HttpAudioBridgeOptions,
+  inferAudioFormatFromUrl,
+  inferBridgedAudioType,
+  isHttpAudioUrl,
+  type PinnedSsrfFetchFn,
+} from './http-audio-bridge.ts'
+export {
+  AUDIO_EXECUTOR_TOKEN_ENV_VAR,
+  computeBackoffDelayMs,
+  DEFAULT_PORT_PROBE_TIMEOUT_MS,
+  DEFAULT_PROBE_INTERVAL_MS,
+  DEFAULT_RECONNECT_BASE_DELAY_MS,
+  DEFAULT_RECONNECT_MAX_DELAY_MS,
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  ExecutorProcessManager,
+  type ExecutorProcessManagerOptions,
+  isTcpPortListening,
+  type ManagedChildProcess,
+  type ManagedChildStderrStream,
+  type PortProbeFn,
+  type ProcessSpawnFn,
+  type ProcessSpawnOptions,
+} from './process-manager.ts'
+export {
+  AudioRpcClient,
+  type AudioRpcClientOptions,
+  type AudioRpcNotificationHandlers,
+  DEFAULT_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  DEFAULT_RPC_TIMEOUT_MS,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  EXPECTED_EXECUTOR_ROLE,
+  EXPECTED_PROTOCOL_VERSION,
+  type ExecutorHelloInfo,
+  ExecutorNotificationMethod,
+  ExecutorRpcMethod,
+  JSONRPC_METHOD_NOT_FOUND_CODE,
+  JSONRPC_VERSION,
+  MAX_CONSECUTIVE_PING_FAILURES,
+  parseExecutorHelloResult,
+} from './rpc-client.ts'
+export {
+  AudioService,
+  type AudioServiceRuntimeOptions,
+  createAudioPlugin,
+  type WebuiAudioSeam,
+  type WebuiRpcMethodSpecLike,
+} from './service.ts'
+
+/** Standard Cordis config schema export alias for loader introspection. */
+export const Config = AudioPluginConfig
+
+export default AudioService

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>直播导播台（Live Deck）</title>
+  <link rel="stylesheet" href="../shared/studio.css">
+</head>
+<body>
+  <main class="studio-page">
+    <header class="studio-header">
+      <div>
+        <h1 class="studio-title">直播导播台（Live Deck）</h1>
+        <p class="studio-subtitle">实时状态遥测、AI 自动回复开关、手动三通道插话与紧急打断</p>
+      </div>
+      <div class="studio-row">
+        <button id="btn-refresh" type="button">刷新状态</button>
+        <button id="btn-toggle-ai" type="button" class="primary">切换 AI 自动回复</button>
+        <button id="btn-interrupt" type="button" class="danger">紧急打断三通道</button>
+      </div>
+    </header>
+
+    <section class="studio-kpi-row">
+      <div class="studio-kpi">
+        <div class="studio-kpi-label">AI 自动回复</div>
+        <div id="kpi-ai-state" class="studio-kpi-value">--</div>
+      </div>
+      <div class="studio-kpi">
+        <div class="studio-kpi-label">待攒批事件</div>
+        <div id="kpi-pending" class="studio-kpi-value">0</div>
+      </div>
+      <div class="studio-kpi">
+        <div class="studio-kpi-label">在线叠加层</div>
+        <div id="kpi-overlays" class="studio-kpi-value">0</div>
+      </div>
+    </section>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>手动三通道插话</h2>
+        <div class="studio-field">
+          <label for="speak-text">播报内容（支持 [emotion:happy] 标签）</label>
+          <textarea id="speak-text" placeholder="输入主播口播与字幕内容..."></textarea>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="speak-emotion">情绪标签（可选）</label>
+            <input id="speak-emotion" type="text" placeholder="happy / shy / excited">
+          </div>
+          <div class="studio-field">
+            <label for="speak-room">目标房间号（留空默认主房间）</label>
+            <input id="speak-room" type="text" placeholder="例如 22637261">
+          </div>
+        </div>
+        <div class="studio-row">
+          <label class="studio-checkbox">
+            <input id="speak-danmaku" type="checkbox" checked>
+            同步发送弹幕
+          </label>
+          <label class="studio-checkbox">
+            <input id="speak-interrupt" type="checkbox" checked>
+            立即打断当前播报
+          </label>
+          <button id="btn-speak" type="button" class="primary">立即插话</button>
+        </div>
+      </section>
+
+      <section class="studio-section">
+        <h2>B 站直播间与测试弹幕</h2>
+        <ul id="rooms-list" class="studio-list"></ul>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="dm-room">房间号</label>
+            <input id="dm-room" type="text" placeholder="房间号">
+          </div>
+          <div class="studio-field">
+            <label for="dm-text">测试弹幕</label>
+            <input id="dm-text" type="text" placeholder="发送一条直播弹幕">
+          </div>
+        </div>
+        <div class="studio-row">
+          <button id="btn-send-dm" type="button">发送弹幕</button>
+          <span id="deck-status" class="studio-status">等待宿主握手…</span>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

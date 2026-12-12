@@ -1,0 +1,241 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gates-ts:
+    name: TS Gates & Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Elysia-Vtuber
+        uses: actions/checkout@v4
+        with:
+          path: Elysia-Vtuber
+
+      - name: Checkout sibling Elysia-AI core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-AI
+          path: Elysia-AI
+
+      - name: Checkout sibling Elysia-Plugins
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-Plugins
+          path: Elysia-Plugins
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: Elysia-Vtuber/pnpm-lock.yaml
+
+      - name: Install and build sibling Elysia-AI core
+        working-directory: Elysia-AI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm run build:capabilities-manifest
+
+      - name: Install and build sibling Elysia-Plugins
+        working-directory: Elysia-Plugins
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Install Elysia-Vtuber dependencies
+        working-directory: Elysia-Vtuber
+        run: pnpm install --frozen-lockfile
+
+      - name: Build VTuber plugins
+        working-directory: Elysia-Vtuber
+        run: pnpm run build
+
+      - name: Typecheck
+        working-directory: Elysia-Vtuber
+        run: pnpm run typecheck
+
+      - name: Lint and format
+        working-directory: Elysia-Vtuber
+        run: pnpm run lint
+
+      - name: Check architecture boundaries and capabilities
+        working-directory: Elysia-Vtuber
+        run: pnpm run check:deps
+
+      - name: Check VTuber docs consistency
+        working-directory: Elysia-Vtuber
+        run: pnpm run check:docs
+
+      - name: Verify package exports
+        working-directory: Elysia-Vtuber
+        run: pnpm run test:smoke
+
+      - name: Run unit and integration suite with coverage
+        working-directory: Elysia-Vtuber
+        run: pnpm run test:ci
+
+  postgres-contract:
+    name: Live PostgreSQL 16 VTuber Contract (10 Tables)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: elysia
+          POSTGRES_PASSWORD: elysia_test
+          POSTGRES_DB: elysia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elysia -d elysia_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout Elysia-Vtuber
+        uses: actions/checkout@v4
+        with:
+          path: Elysia-Vtuber
+
+      - name: Checkout sibling Elysia-AI core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-AI
+          path: Elysia-AI
+
+      - name: Checkout sibling Elysia-Plugins
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-Plugins
+          path: Elysia-Plugins
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: Elysia-Vtuber/pnpm-lock.yaml
+
+      - name: Install and build siblings
+        run: |
+          (cd Elysia-AI && pnpm install --frozen-lockfile && pnpm run build)
+          (cd Elysia-Plugins && pnpm install --frozen-lockfile && pnpm run build)
+
+      - name: Install and build Elysia-Vtuber
+        working-directory: Elysia-Vtuber
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Run live PostgreSQL 16 10-table VTuber contract suite (0 skipped)
+        working-directory: Elysia-Vtuber
+        env:
+          ELYSIA_TEST_PG_URL: postgres://elysia:elysia_test@127.0.0.1:5432/elysia_test
+        run: |
+          REPORT_PATH="${RUNNER_TEMP}/pg-contract-vtuber-report.json"
+          pnpm run test:pg -- --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
+          node --input-type=module -e "
+            import fs from 'node:fs'
+            const report = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
+            if (report.numPendingTests !== 0 || report.numFailedTests !== 0 || report.numPassedTests < 3) {
+              console.error('Live PostgreSQL contract must execute all tests with 0 skipped:', report)
+              process.exit(1)
+            }
+          " "${REPORT_PATH}"
+
+  native-cpp:
+    name: Native C++20 Audio Executor CTest & E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout Elysia-Vtuber
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg fallback on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build audio-executor, run CTest, and execute NDJSON protocol E2E
+        run: node scripts/test-native.mjs
+
+  e2e-vtuber:
+    name: OBS Live2D WebGL2 Overlay Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Elysia-Vtuber
+        uses: actions/checkout@v4
+        with:
+          path: Elysia-Vtuber
+
+      - name: Checkout sibling Elysia-AI core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-AI
+          path: Elysia-AI
+
+      - name: Checkout sibling Elysia-Plugins
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/Elysia-Plugins
+          path: Elysia-Plugins
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: Elysia-Vtuber/pnpm-lock.yaml
+
+      - name: Install and build siblings
+        run: |
+          (cd Elysia-AI && pnpm install --frozen-lockfile && pnpm run build)
+          (cd Elysia-Plugins && pnpm install --frozen-lockfile && pnpm run build)
+
+      - name: Install and build Elysia-Vtuber
+        working-directory: Elysia-Vtuber
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Install Playwright Chromium
+        working-directory: Elysia-Vtuber
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run OBS Live2D WebGL2 Playwright E2E
+        working-directory: Elysia-Vtuber
+        run: pnpm run test:e2e

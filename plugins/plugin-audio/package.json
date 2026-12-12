@@ -1,0 +1,54 @@
+{
+  "name": "@elysia-ai/plugin-audio",
+  "version": "0.1.0",
+  "description": "Elysia-AI official dual-bus native audio player plugin (music/voice isolation, auto-ducking, 30Hz levels)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "service",
+    "displayName": "双总线音频播放器",
+    "description": "托管原生双通道音频执行器，提供 music/voice 隔离总线、自动语音闪避与 30Hz 实时电平流",
+    "category": "media",
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "audio"
+      ],
+      "inject": [
+        "config"
+      ],
+      "optional": [
+        "webui"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/kernel": "file:../../../Elysia-AI/packages/kernel",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TTS 与即时规则（Voice &amp; Rules）</title>
+  <link rel="stylesheet" href="../shared/studio.css">
+</head>
+<body>
+  <main class="studio-page">
+    <header class="studio-header">
+      <div>
+        <h1 class="studio-title">TTS 通道与零 Token 即时规则（Voice &amp; Rules）</h1>
+        <p class="studio-subtitle">TTS 多通道试听、播放控制与零 LLM 延迟即时规则配置</p>
+      </div>
+      <div class="studio-row">
+        <button id="btn-refresh" type="button">刷新规则与通道</button>
+        <button id="btn-tts-stop" type="button" class="danger">停止当前语音</button>
+        <button id="btn-tts-clear" type="button" class="danger">清空语音队列</button>
+      </div>
+    </header>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>TTS 通道与试听</h2>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="tts-channel-select">已配置 TTS 通道</label>
+            <select id="tts-channel-select"></select>
+          </div>
+          <button id="btn-set-channel" type="button">设为默认</button>
+          <button id="btn-test-channel" type="button">合成测试</button>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="tts-sample-text">试听文本</label>
+            <input id="tts-sample-text" type="text" placeholder="你好呀，欢迎来到直播间！">
+          </div>
+          <button id="btn-tts-speak" type="button" class="primary">立即朗读</button>
+        </div>
+        <div id="vr-status" class="studio-status">等待宿主握手…</div>
+      </section>
+
+      <section class="studio-section">
+        <h2>新建零 Token 即时规则</h2>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="rule-name">规则名称</label>
+            <input id="rule-name" type="text" placeholder="例如 礼物感谢">
+          </div>
+          <div class="studio-field">
+            <label for="rule-event-type">事件类型</label>
+            <select id="rule-event-type">
+              <option value="danmaku">弹幕 (danmaku)</option>
+              <option value="gift">礼物 (gift)</option>
+              <option value="superchat">SC (superchat)</option>
+              <option value="guard">上舰 (guard)</option>
+              <option value="enter">进房 (enter)</option>
+              <option value="follow">关注 (follow)</option>
+              <option value="share">分享 (share)</option>
+              <option value="like">点赞 (like)</option>
+              <option value="liveStart">开播 (liveStart)</option>
+            </select>
+          </div>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="rule-keywords">关键词（逗号分隔，可选）</label>
+            <input id="rule-keywords" type="text" placeholder="早安,晚安">
+          </div>
+          <div class="studio-field">
+            <label for="rule-emotion">情绪（可选）</label>
+            <input id="rule-emotion" type="text" placeholder="happy">
+          </div>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="rule-danmaku-tpl">弹幕回复模板</label>
+            <input id="rule-danmaku-tpl" type="text" placeholder="感谢 {{user.name}}！">
+          </div>
+          <div class="studio-field">
+            <label for="rule-tts-tpl">语音播报模板</label>
+            <input id="rule-tts-tpl" type="text" placeholder="谢谢 {{user.name}}">
+          </div>
+        </div>
+        <div class="studio-row">
+          <label class="studio-checkbox">
+            <input id="rule-stop" type="checkbox" checked>
+            命中后阻断 LLM (stopPropagation)
+          </label>
+          <button id="btn-save-rule" type="button" class="primary">保存规则</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="studio-section">
+      <h2>已启用/已配置即时规则</h2>
+      <ul id="rules-list" class="studio-list"></ul>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>形象与混音（Stage &amp; Mixer）</title>
+  <link rel="stylesheet" href="../shared/studio.css">
+</head>
+<body>
+  <main class="studio-page">
+    <header class="studio-header">
+      <div>
+        <h1 class="studio-title">舞台形象与双总线混音（Stage &amp; Mixer）</h1>
+        <p class="studio-subtitle">Live2D 模型/表情/动作/窗口锁控制与 Audio 音乐/语音双总线推子</p>
+      </div>
+      <div class="studio-row">
+        <button id="btn-refresh" type="button">刷新硬件与形象</button>
+        <button id="btn-toggle-lock" type="button">锁定/解锁窗口</button>
+      </div>
+    </header>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>Live2D 形象控制</h2>
+        <div id="l2d-meta" class="studio-mono">等待同步…</div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="l2d-model-select">模型列表</label>
+            <select id="l2d-model-select"></select>
+          </div>
+          <button id="btn-load-model" type="button" class="primary">加载模型</button>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="l2d-expr-select">表情</label>
+            <select id="l2d-expr-select"></select>
+          </div>
+          <button id="btn-set-expr" type="button">应用表情</button>
+          <button id="btn-reset-expr" type="button">重置默认</button>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="l2d-motion-select">动作</label>
+            <select id="l2d-motion-select"></select>
+          </div>
+          <button id="btn-play-motion" type="button">触发动作</button>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="l2d-scale">缩放比例</label>
+            <input id="l2d-scale" type="range" min="0.2" max="3" step="0.05" value="1">
+          </div>
+          <button id="btn-apply-scale" type="button">应用缩放</button>
+        </div>
+      </section>
+
+      <section class="studio-section">
+        <h2>双总线混音台（Audio Mixer）</h2>
+        <div id="audio-meta" class="studio-mono">等待同步…</div>
+        <div class="studio-field">
+          <label for="vol-music">音乐总线音量 (Music 0-100%)</label>
+          <input id="vol-music" type="range" min="0" max="100" step="1" value="70">
+        </div>
+        <div class="studio-field">
+          <label for="vol-voice">语音总线音量 (Voice 0-100%)</label>
+          <input id="vol-voice" type="range" min="0" max="100" step="1" value="100">
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="audio-device-select">输出音频设备</label>
+            <select id="audio-device-select"></select>
+          </div>
+          <button id="btn-set-device" type="button">切换设备</button>
+        </div>
+        <div id="stage-status" class="studio-status">等待宿主握手…</div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

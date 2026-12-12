@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>点歌台（Jukebox）</title>
+  <link rel="stylesheet" href="../shared/studio.css">
+</head>
+<body>
+  <main class="studio-page">
+    <header class="studio-header">
+      <div>
+        <h1 class="studio-title">点歌台与歌单（Jukebox）</h1>
+        <p class="studio-subtitle">播放队列管理、切歌/插播/排序、多音源搜索加入歌单、空闲歌单与黑名单</p>
+      </div>
+      <div class="studio-row">
+        <button id="btn-refresh" type="button">刷新队列</button>
+        <button id="btn-skip" type="button" class="primary">切下一首</button>
+      </div>
+    </header>
+
+    <section class="studio-section">
+      <h2>当前播放</h2>
+      <div id="jb-current" class="studio-list-item">暂无播放曲目</div>
+      <div id="jb-status" class="studio-status">等待宿主握手…</div>
+    </section>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>等待队列</h2>
+        <ul id="jb-queue" class="studio-list"></ul>
+      </section>
+
+      <section class="studio-section">
+        <h2>搜索并加入歌单</h2>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="jb-target-playlist">目标歌单</label>
+            <select id="jb-target-playlist"></select>
+          </div>
+          <div class="studio-field">
+            <label for="jb-query">关键词</label>
+            <input id="jb-query" type="text" placeholder="输入歌名或歌手">
+          </div>
+          <button id="btn-search" type="button" class="primary">搜索</button>
+        </div>
+        <ul id="jb-results" class="studio-list"></ul>
+      </section>
+    </div>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>空闲歌单</h2>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="jb-pl-name">新建歌单名称</label>
+            <input id="jb-pl-name" type="text" placeholder="例如 深夜轻音乐">
+          </div>
+          <button id="btn-create-pl" type="button">创建歌单</button>
+        </div>
+        <ul id="jb-playlists" class="studio-list"></ul>
+      </section>
+
+      <section class="studio-section">
+        <h2>屏蔽黑名单</h2>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="jb-block-target">屏蔽目标</label>
+            <select id="jb-block-target">
+              <option value="any">全部字段</option>
+              <option value="title">仅歌名</option>
+              <option value="artist">仅歌手</option>
+              <option value="song">曲目 ID</option>
+            </select>
+          </div>
+          <div class="studio-field">
+            <label for="jb-block-mode">匹配模式</label>
+            <select id="jb-block-mode">
+              <option value="contains">包含</option>
+              <option value="exact">精确</option>
+              <option value="regex">正则</option>
+            </select>
+          </div>
+          <div class="studio-field">
+            <label for="jb-block-value">匹配值 / 曲目 ID</label>
+            <input id="jb-block-value" type="text" placeholder="屏蔽词或 songId">
+          </div>
+          <button id="btn-add-block" type="button" class="danger">添加屏蔽</button>
+        </div>
+        <ul id="jb-blocks" class="studio-list"></ul>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

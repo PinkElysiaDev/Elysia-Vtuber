@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OBS 叠加层中心（Overlays）</title>
+  <link rel="stylesheet" href="../shared/studio.css">
+</head>
+<body>
+  <main class="studio-page">
+    <header class="studio-header">
+      <div>
+        <h1 class="studio-title">OBS 只读叠加层中心（Overlays）</h1>
+        <p class="studio-subtitle">签发最小权限视图令牌（SHA-256 哈希存储）、生成 OBS Browser Source 链接与即时吊销</p>
+      </div>
+      <div class="studio-row">
+        <button id="btn-refresh" type="button">刷新令牌列表</button>
+      </div>
+    </header>
+
+    <div class="studio-grid">
+      <section class="studio-section">
+        <h2>签发新叠加层令牌</h2>
+        <div class="studio-field">
+          <label for="ov-label">OBS 来源备注名</label>
+          <input id="ov-label" type="text" placeholder="例如 主场景实时字幕">
+        </div>
+        <div class="studio-row">
+          <label class="studio-checkbox"><input type="checkbox" class="ov-view" value="danmaku" checked> 弹幕流 (danmaku)</label>
+          <label class="studio-checkbox"><input type="checkbox" class="ov-view" value="subtitle" checked> 字幕 (subtitle)</label>
+          <label class="studio-checkbox"><input type="checkbox" class="ov-view" value="jukebox"> 点歌条 (jukebox)</label>
+          <label class="studio-checkbox"><input type="checkbox" class="ov-view" value="status"> 状态栏 (status)</label>
+          <label class="studio-checkbox"><input type="checkbox" class="ov-view" value="live2d"> Live2D 形象 (live2d)</label>
+        </div>
+        <div class="studio-row">
+          <div class="studio-field">
+            <label for="ov-font-size">字号</label>
+            <input id="ov-font-size" type="text" value="20px">
+          </div>
+          <div class="studio-field">
+            <label for="ov-color">文字颜色</label>
+            <input id="ov-color" type="text" value="#ffffff">
+          </div>
+        </div>
+        <div class="studio-row">
+          <button id="btn-issue" type="button" class="primary">签发只读令牌</button>
+          <span id="ov-status" class="studio-status">等待宿主握手…</span>
+        </div>
+      </section>
+
+      <section class="studio-section">
+        <h2>一次性 OBS 链接（仅展示本次）</h2>
+        <div id="ov-issued-box" class="studio-code-box">签发后在此显示各授权视图的 OBS Browser Source 链接</div>
+        <div id="ov-stats" class="studio-mono">在线叠加层连接: 0</div>
+      </section>
+    </div>
+
+    <section class="studio-section">
+      <h2>已签发叠加层令牌</h2>
+      <ul id="ov-tokens" class="studio-list"></ul>
+    </section>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

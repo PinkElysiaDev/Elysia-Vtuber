@@ -1,0 +1,281 @@
+#!/usr/bin/env node
+/**
+ * Multi-repository `@elysia-ai/*` dependency mode switcher.
+ *
+ * Converts all `@elysia-ai/*` dependency entries across a repository's root and workspace
+ * `package.json` manifests between:
+ * - `--mode=file`: local sibling `file:<relative-path>` links across `Elysia-AI`,
+ *   `Elysia-Plugins`, and `Elysia-Vtuber` (offline-installable via `pnpm install --frozen-lockfile`)
+ * - `--mode=semver`: registry semver ranges (default `^0.1.0`) for npm publishing
+ *
+ * Usage:
+ *   node scripts/switch-dep-mode.mjs --mode=file [--root <repo-dir>] [--dry-run] [--check]
+ *   node scripts/switch-dep-mode.mjs --mode=semver [--version ^0.1.0] [--root <repo-dir>] [--dry-run] [--check]
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, '..')
+
+const CLI_ARGS_OFFSET = 2
+const EXIT_OK = 0
+const EXIT_ERROR = 1
+const JSON_INDENT_SPACES = 2
+
+const MODE_FILE = 'file'
+const MODE_SEMVER = 'semver'
+const DEFAULT_SEMVER_RANGE = '^0.1.0'
+const FILE_PROTOCOL_PREFIX = 'file:'
+const MANIFEST_FILENAME = 'package.json'
+const WORKSPACE_CONTAINERS = ['packages', 'plugins', 'apps']
+const DEPENDENCY_FIELDS = [
+  'dependencies',
+  'devDependencies',
+  'peerDependencies',
+  'optionalDependencies',
+]
+
+const CORE_REPO_DIR = 'Elysia-AI'
+const PLUGINS_REPO_DIR = 'Elysia-Plugins'
+const VTUBER_REPO_DIR = 'Elysia-Vtuber'
+
+/**
+ * Authoritative package-to-(repo, relativeDir) registry across the 3-repository ecosystem.
+ */
+export const PACKAGE_LOCATIONS = new Map([
+  // Core Framework (Elysia-AI)
+  ['@elysia-ai/kernel', { repo: CORE_REPO_DIR, relDir: 'packages/kernel' }],
+  ['@elysia-ai/database', { repo: CORE_REPO_DIR, relDir: 'packages/database' }],
+  ['@elysia-ai/protocol', { repo: CORE_REPO_DIR, relDir: 'packages/protocol' }],
+  ['@elysia-ai/runtime', { repo: CORE_REPO_DIR, relDir: 'packages/runtime' }],
+  ['@elysia-ai/agent', { repo: CORE_REPO_DIR, relDir: 'packages/agent' }],
+  ['@elysia-ai/bot-agent', { repo: CORE_REPO_DIR, relDir: 'packages/bot-agent' }],
+  ['@elysia-ai/webui', { repo: CORE_REPO_DIR, relDir: 'packages/webui' }],
+  ['@elysia-ai/webui-client', { repo: CORE_REPO_DIR, relDir: 'packages/webui-client' }],
+  ['@elysia-ai/test-utils', { repo: CORE_REPO_DIR, relDir: 'packages/_test-utils' }],
+  ['@elysia-ai/cli', { repo: CORE_REPO_DIR, relDir: 'apps/cli' }],
+  // Official General Plugins (Elysia-Plugins)
+  ['@elysia-ai/plugin-memory', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-memory' }],
+  ['@elysia-ai/plugin-mcp', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-mcp' }],
+  ['@elysia-ai/plugin-tts', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-tts' }],
+  ['@elysia-ai/tools-core', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/tools-core' }],
+  ['@elysia-ai/adapter-onebot', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-onebot' }],
+  ['@elysia-ai/adapter-telegram', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-telegram' }],
+  ['@elysia-ai/adapter-discord', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-discord' }],
+  ['@elysia-ai/adapter-lark', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-lark' }],
+  ['@elysia-ai/adapter-satori', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-satori' }],
+  ['@elysia-ai/llm-anthropic', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-anthropic' }],
+  ['@elysia-ai/llm-openai', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-openai' }],
+  ['@elysia-ai/starter', { repo: PLUGINS_REPO_DIR, relDir: 'apps/starter' }],
+  // Official VTuber Suite (Elysia-Vtuber)
+  ['@elysia-ai/plugin-audio', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-audio' }],
+  ['@elysia-ai/adapter-bililive', { repo: VTUBER_REPO_DIR, relDir: 'plugins/adapter-bililive' }],
+  ['@elysia-ai/plugin-live2d', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-live2d' }],
+  ['@elysia-ai/plugin-jukebox', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-jukebox' }],
+  [
+    '@elysia-ai/plugin-live-studio',
+    { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-live-studio' },
+  ],
+])
+
+function toPosixPath(rawPath) {
+  return rawPath.split(path.sep).join('/')
+}
+
+function collectManifestPaths(rootDir) {
+  const paths = []
+  const rootManifest = path.join(rootDir, MANIFEST_FILENAME)
+  if (fs.existsSync(rootManifest)) {
+    paths.push(rootManifest)
+  }
+  for (const container of WORKSPACE_CONTAINERS) {
+    const containerDir = path.join(rootDir, container)
+    if (!fs.existsSync(containerDir)) continue
+    for (const entry of fs.readdirSync(containerDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const candidate = path.join(containerDir, entry.name, MANIFEST_FILENAME)
+      if (fs.existsSync(candidate)) {
+        paths.push(candidate)
+      }
+    }
+  }
+  return paths
+}
+
+function discoverLocalPackageDirs(rootDir, manifestPaths) {
+  const localByName = new Map()
+  for (const manifestPath of manifestPaths) {
+    if (path.dirname(manifestPath) === rootDir) continue
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    if (typeof manifest.name === 'string' && manifest.name.length > 0) {
+      localByName.set(manifest.name, path.dirname(manifestPath))
+    }
+  }
+  return localByName
+}
+
+function resolveTargetSpecifier(depName, manifestDir, rootDir, localByName, mode, semverRange) {
+  if (mode === MODE_SEMVER) {
+    return semverRange
+  }
+  const localTargetDir = localByName.get(depName)
+  if (localTargetDir !== undefined) {
+    const rel = toPosixPath(path.relative(manifestDir, localTargetDir))
+    return `${FILE_PROTOCOL_PREFIX}${rel.startsWith('.') ? rel : `./${rel}`}`
+  }
+  const externalLocation = PACKAGE_LOCATIONS.get(depName)
+  if (externalLocation === undefined) return null
+  const parentOfRepos = path.dirname(rootDir)
+  const targetAbsDir = path.join(parentOfRepos, externalLocation.repo, externalLocation.relDir)
+  const rel = toPosixPath(path.relative(manifestDir, targetAbsDir))
+  return `${FILE_PROTOCOL_PREFIX}${rel.startsWith('.') ? rel : `./${rel}`}`
+}
+
+/**
+ * Switch `@elysia-ai/*` dependency specifiers in a repository between `file:` and `semver` modes.
+ *
+ * @param {{ rootDir?: string, mode: 'file' | 'semver', semverRange?: string, dryRun?: boolean }} options
+ * @returns {{ changedFiles: string[], changes: Array<{ file: string, field: string, dep: string, from: string, to: string }> }}
+ */
+export function switchDependencyMode(options) {
+  const rootDir = path.resolve(options.rootDir ?? DEFAULT_REPO_ROOT)
+  const mode = options.mode
+  const semverRange = options.semverRange ?? DEFAULT_SEMVER_RANGE
+  const dryRun = options.dryRun === true
+
+  if (mode !== MODE_FILE && mode !== MODE_SEMVER) {
+    throw new Error(
+      `Unsupported mode "${String(mode)}"; expected "${MODE_FILE}" or "${MODE_SEMVER}"`,
+    )
+  }
+
+  const manifestPaths = collectManifestPaths(rootDir)
+  const localByName = discoverLocalPackageDirs(rootDir, manifestPaths)
+  const changedFiles = []
+  const changes = []
+
+  for (const manifestPath of manifestPaths) {
+    const raw = fs.readFileSync(manifestPath, 'utf8')
+    const manifest = JSON.parse(raw)
+    const manifestDir = path.dirname(manifestPath)
+    const relManifest = toPosixPath(path.relative(rootDir, manifestPath))
+    let isModified = false
+
+    for (const field of DEPENDENCY_FIELDS) {
+      const deps = manifest[field]
+      if (!deps || typeof deps !== 'object') continue
+      for (const [depName, currentSpec] of Object.entries(deps)) {
+        if (!PACKAGE_LOCATIONS.has(depName)) continue
+        const nextSpec = resolveTargetSpecifier(
+          depName,
+          manifestDir,
+          rootDir,
+          localByName,
+          mode,
+          semverRange,
+        )
+        if (nextSpec === null || nextSpec === currentSpec) continue
+        deps[depName] = nextSpec
+        isModified = true
+        changes.push({
+          file: relManifest,
+          field,
+          dep: depName,
+          from: String(currentSpec),
+          to: nextSpec,
+        })
+      }
+    }
+
+    if (isModified) {
+      changedFiles.push(relManifest)
+      if (!dryRun) {
+        fs.writeFileSync(
+          manifestPath,
+          `${JSON.stringify(manifest, null, JSON_INDENT_SPACES)}\n`,
+          'utf8',
+        )
+      }
+    }
+  }
+
+  return { changedFiles, changes }
+}
+
+function parseCliArgs(argv) {
+  let rootDir = DEFAULT_REPO_ROOT
+  let mode = null
+  let semverRange = DEFAULT_SEMVER_RANGE
+  let dryRun = false
+  let checkOnly = false
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg.startsWith('--mode=')) {
+      mode = arg.slice('--mode='.length)
+    } else if (arg === '--mode' && i + 1 < argv.length) {
+      mode = argv[i + 1]
+      i += 1
+    } else if (arg.startsWith('--root=')) {
+      rootDir = path.resolve(arg.slice('--root='.length))
+    } else if (arg === '--root' && i + 1 < argv.length) {
+      rootDir = path.resolve(argv[i + 1])
+      i += 1
+    } else if (arg.startsWith('--version=')) {
+      semverRange = arg.slice('--version='.length)
+    } else if (arg === '--version' && i + 1 < argv.length) {
+      semverRange = argv[i + 1]
+      i += 1
+    } else if (arg === '--dry-run') {
+      dryRun = true
+    } else if (arg === '--check') {
+      checkOnly = true
+      dryRun = true
+    }
+  }
+
+  return { rootDir, mode, semverRange, dryRun, checkOnly }
+}
+
+export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) {
+  const parsed = parseCliArgs(argv)
+  if (parsed.mode !== MODE_FILE && parsed.mode !== MODE_SEMVER) {
+    console.error(
+      'Usage: node scripts/switch-dep-mode.mjs --mode=file|semver [--version ^0.1.0] [--root <dir>] [--dry-run] [--check]',
+    )
+    return EXIT_ERROR
+  }
+
+  const result = switchDependencyMode({
+    rootDir: parsed.rootDir,
+    mode: parsed.mode,
+    semverRange: parsed.semverRange,
+    dryRun: parsed.dryRun,
+  })
+
+  if (result.changes.length === 0) {
+    console.log(`[switch-dep-mode] All manifests already match mode "${parsed.mode}".`)
+    return EXIT_OK
+  }
+
+  const prefix = parsed.dryRun ? '[switch-dep-mode:dry-run]' : '[switch-dep-mode]'
+  console.log(
+    `${prefix} ${result.changes.length} dependency entry(ies) across ${result.changedFiles.length} file(s) -> mode "${parsed.mode}":`,
+  )
+  for (const change of result.changes) {
+    console.log(`  ${change.file} (${change.field}) ${change.dep}: ${change.from} -> ${change.to}`)
+  }
+
+  return parsed.checkOnly ? EXIT_ERROR : EXIT_OK
+}
+
+const isMainModule =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+
+if (isMainModule) {
+  process.exit(runSwitchDepModeCli())
+}

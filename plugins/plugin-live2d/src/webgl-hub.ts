@@ -1,0 +1,621 @@
+/**
+ * Cross-platform WebGL Live2D HTTP/WebSocket hub (`Live2dWebglHub`).
+ *
+ * Serves the WebGL2 Live2D stage HTML/JS, strictly `fstat`-confined static model/texture/
+ * background/SDK assets, and token-authenticated read-only WebSocket state + 30Hz lip-sync
+ * broadcasts. Can be mounted directly on `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)`
+ * AND/OR run as a standalone loopback HTTP/WS server when `ctx.webui` is absent.
+ */
+
+import { timingSafeEqual } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import path from 'node:path'
+import type { Duplex } from 'node:stream'
+import { isPlainRecord } from '@elysia-ai/kernel'
+import { type RawData, type WebSocket, WebSocketServer } from 'ws'
+import {
+  CUBISM_CORE_JS_FILENAME,
+  DEFAULT_LIVE2D_HOST,
+  LIVE2D_PUBLIC_BASE_PATH,
+  type Live2dRenderBackend,
+  type Live2dStageChangedEvent,
+  type Live2dWebglPushFrame,
+  type Live2dWebglStatePayload,
+  type Live2dWindowMovedEvent,
+  parseStagePatch,
+  parseTransformPatch,
+  parseWindowPatch,
+} from './config.ts'
+import {
+  MAX_EXTRA_JSON_BYTES,
+  MAX_MOC3_BYTES,
+  MAX_MODEL3_JSON_BYTES,
+  MAX_TEXTURE_FILE_BYTES,
+  readConfinedFileBounded,
+} from './model-validator.ts'
+import {
+  buildLive2dWebglHtml,
+  LIVE2D_WEBGL_CSP_HEADER,
+  LIVE2D_WEBGL_RENDERER_SCRIPT,
+} from './webgl-renderer-assets.ts'
+
+/** Custom WebSocket close code sent when authentication fails or token is revoked. */
+export const LIVE2D_WS_CLOSE_UNAUTHORIZED = 4_001
+
+/** Custom WebSocket close code sent when a slow WebGL consumer exceeds backpressure limits. */
+export const LIVE2D_WS_CLOSE_SLOW_CONSUMER = 4_008
+
+/** Standard WebSocket close code sent during graceful shutdown. */
+export const LIVE2D_WS_CLOSE_GOING_AWAY = 1_001
+
+/** Hard ceiling on simultaneous WebGL Live2D viewer WebSocket sessions. */
+export const MAX_LIVE2D_WS_CLIENTS = 32
+
+/** Hard maximum inbound WebSocket frame size in bytes (telemetry / unlocked drag). */
+export const MAX_LIVE2D_WS_INBOUND_BYTES = 4_096
+
+/** Slow-consumer `bufferedAmount` drop threshold in bytes (`256 KiB`). */
+export const MAX_LIVE2D_WS_BUFFERED_BYTES = 256 * 1_024
+
+/** Hard ceiling for user-provided `live2dcubismcore.min.js` (`16 MiB`). */
+export const MAX_CUBISM_CORE_JS_BYTES = 16 * 1_024 * 1_024
+
+const HTTP_STATUS_OK = 200
+const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_UNAUTHORIZED = 401
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_NOT_FOUND = 404
+const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const MAX_CONSECUTIVE_SLOW_DROPS = 3
+const LIVE2D_TOKEN_HEADER = 'x-live2d-token'
+const WS_PROTOCOL_NAME = 'elysia-live2d'
+const WS_PROTOCOL_PREFIX = 'elysia-live2d.'
+const DUMMY_LOOPBACK_ORIGIN = 'http://127.0.0.1'
+const RAW_TRAVERSAL_SEGMENT_PATTERN =
+  /(?:^|\/|%2f|%5c|\\)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|%2f|%5c|\\|$|\?)/i
+
+const STATIC_MIME_AND_CAP_BY_EXT: Readonly<
+  Record<string, { readonly mime: string; readonly maxBytes: number }>
+> = Object.freeze({
+  '.moc3': { mime: 'application/octet-stream', maxBytes: MAX_MOC3_BYTES },
+  '.json': { mime: 'application/json; charset=utf-8', maxBytes: MAX_MODEL3_JSON_BYTES },
+  '.png': { mime: 'image/png', maxBytes: MAX_TEXTURE_FILE_BYTES },
+  '.jpg': { mime: 'image/jpeg', maxBytes: MAX_TEXTURE_FILE_BYTES },
+  '.jpeg': { mime: 'image/jpeg', maxBytes: MAX_TEXTURE_FILE_BYTES },
+  '.js': { mime: 'text/javascript; charset=utf-8', maxBytes: MAX_CUBISM_CORE_JS_BYTES },
+})
+
+/** Structural HTTP upgrade request shape compatible with Node `IncomingMessage` and WebUI seam. */
+export interface Live2dWsUpgradeContext {
+  readonly request: {
+    readonly url?: string
+    readonly method?: string
+    readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
+  }
+  readonly socket: {
+    write(chunk: string | Uint8Array): boolean
+    end(chunk?: string | Uint8Array): unknown
+    destroy(error?: Error): unknown
+  }
+  readonly head: Uint8Array
+  readonly pathname: string
+}
+
+/** Structural Fetch-standard public app handler accepted by `ctx.webui.registerPublicApp`. */
+export interface Live2dPublicFetchApp {
+  fetch(request: Request): Promise<Response>
+}
+
+/** Construction options for {@link Live2dWebglHub}. */
+export interface Live2dWebglHubOptions {
+  /** Read-only authentication token guarding HTTP snapshot/assets and WS upgrades. */
+  readonly token: string
+  /** Canonical root directory containing Live2D models. */
+  readonly modelsDir: string
+  /** Canonical root directory containing stage background images. */
+  readonly stageBackgroundDir: string
+  /** Optional directory containing user-supplied `live2dcubismcore.min.js`. */
+  readonly sdkDir: string
+  /** Getter returning the current authoritative render-ready state snapshot. */
+  readonly getState: () => Live2dWebglStatePayload
+  /** Optional callback receiving browser-reported FPS & active backend telemetry. */
+  readonly onClientTelemetry?: (fps: number, backend: Live2dRenderBackend) => void
+  /** Optional callback invoked when an unlocked interactive client reports window movement. */
+  readonly onClientWindowMoved?: (event: Live2dWindowMovedEvent) => void
+  /** Optional callback invoked when an unlocked interactive client reports stage/transform edits. */
+  readonly onClientStageChanged?: (event: Live2dStageChangedEvent) => void
+}
+
+interface TrackedWsClient {
+  readonly socket: WebSocket
+  slowDrops: number
+}
+
+function isTokenEqualTimingSafe(candidate: string, expected: string): boolean {
+  if (candidate.length === 0 || expected.length === 0) return false
+  const a = Buffer.from(candidate, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  if (a.byteLength !== b.byteLength) return false
+  return timingSafeEqual(a, b)
+}
+
+function readHeaderString(
+  headers: Readonly<Record<string, string | readonly string[] | undefined>> | Headers,
+  key: string,
+): string | undefined {
+  if (headers instanceof Headers) {
+    return headers.get(key) ?? undefined
+  }
+  const value = headers[key] ?? headers[key.toLowerCase()]
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value[0]
+  return undefined
+}
+
+function extractTokenFromWsSubprotocols(protocolHeader: string | undefined): string {
+  if (protocolHeader === undefined) return ''
+  for (const rawPart of protocolHeader.split(',')) {
+    const trimmed = rawPart.trim()
+    if (trimmed.startsWith(WS_PROTOCOL_PREFIX)) {
+      return trimmed.slice(WS_PROTOCOL_PREFIX.length)
+    }
+  }
+  return ''
+}
+
+function extractTokenFromRequest(
+  url: URL,
+  headers: Readonly<Record<string, string | readonly string[] | undefined>> | Headers,
+): string {
+  const queryToken = url.searchParams.get('token')?.trim() ?? ''
+  if (queryToken.length > 0) return queryToken
+  const headerToken = readHeaderString(headers, LIVE2D_TOKEN_HEADER)?.trim() ?? ''
+  if (headerToken.length > 0) return headerToken
+  return extractTokenFromWsSubprotocols(readHeaderString(headers, 'sec-websocket-protocol'))
+}
+
+function decodeRawWsData(raw: RawData): string {
+  if (typeof raw === 'string') return raw
+  if (Buffer.isBuffer(raw)) return raw.toString('utf8')
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8')
+  return Buffer.from(raw).toString('utf8')
+}
+
+function decodeSafeSubpath(rawSubpath: string): string | null {
+  try {
+    const decoded = rawSubpath
+      .split('/')
+      .filter((seg) => seg.length > 0)
+      .map((seg) => decodeURIComponent(seg))
+      .join('/')
+    return decoded.length > 0 ? decoded : null
+  } catch {
+    return null
+  }
+}
+
+function writeUpgradeError(
+  socket: Live2dWsUpgradeContext['socket'],
+  status: number,
+  reason: string,
+): void {
+  socket.write(
+    `HTTP/1.1 ${String(status)} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+  )
+  socket.destroy()
+}
+
+function buildTextResponse(status: number, body: string, contentType: string): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}
+
+function buildBinaryResponse(bytes: Buffer, contentType: string): Response {
+  return new Response(new Uint8Array(bytes), {
+    status: HTTP_STATUS_OK,
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}
+
+/**
+ * Cross-platform WebGL2 Live2D stage server managing HTTP assets, WebSocket broadcast fan-out,
+ * and optional standalone loopback hosting.
+ */
+export class Live2dWebglHub {
+  private readonly options: Live2dWebglHubOptions
+  private readonly wsServer: WebSocketServer
+  private readonly clients = new Set<TrackedWsClient>()
+  private standaloneServer: Server | null = null
+  private standaloneBoundPort = 0
+  private standaloneHost = DEFAULT_LIVE2D_HOST
+
+  constructor(options: Live2dWebglHubOptions) {
+    this.options = options
+    this.wsServer = new WebSocketServer({
+      noServer: true,
+      maxPayload: MAX_LIVE2D_WS_INBOUND_BYTES,
+      handleProtocols(protocols) {
+        if (protocols.has(WS_PROTOCOL_NAME)) return WS_PROTOCOL_NAME
+        return false
+      },
+    })
+    this.wsServer.on('connection', (socket) => this.handleWsConnection(socket))
+  }
+
+  /** Number of currently connected browser/OBS WebGL viewer sockets. */
+  get clientCount(): number {
+    return this.clients.size
+  }
+
+  /** Concrete bound TCP port of the standalone loopback server, or `0` when not running. */
+  get boundPort(): number {
+    return this.standaloneBoundPort
+  }
+
+  /** Direct standalone loopback URL with token, or `null` when standalone server is not active. */
+  get standaloneUrl(): string | null {
+    if (this.standaloneServer === null || this.standaloneBoundPort <= 0) return null
+    return `http://${this.standaloneHost}:${String(this.standaloneBoundPort)}/?token=${encodeURIComponent(this.options.token)}`
+  }
+
+  /**
+   * Create a Fetch-standard sub-app compatible with `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)`.
+   */
+  createPublicFetchApp(basePath: string = LIVE2D_PUBLIC_BASE_PATH): Live2dPublicFetchApp {
+    return {
+      fetch: (request: Request) => this.handleFetchRequest(request, basePath),
+    }
+  }
+
+  /**
+   * Serve a confined static Live2D renderer script, model/background asset, or optional Cubism SDK
+   * file by sub-route path for pre-authenticated in-process callers (such as `/overlay/live2d`).
+   *
+   * Enforces identical path-traversal blocking, MIME whitelisting, and `fstat`-confined bounded
+   * reads as direct `/public/plugin-live2d` requests.
+   *
+   * @param routePath - Sub-route path (`/renderer.js`, `/assets/model/*`, `/assets/bg/*`, `/sdk/*`).
+   * @returns Fetch-standard {@link Response}.
+   */
+  async serveAssetByRoutePath(routePath: string): Promise<Response> {
+    if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(routePath)) {
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', 'text/plain')
+    }
+    const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`
+    if (normalizedPath === '/renderer.js') {
+      return new Response(LIVE2D_WEBGL_RENDERER_SCRIPT, {
+        status: HTTP_STATUS_OK,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+    if (normalizedPath.startsWith('/assets/model/')) {
+      return this.serveConfinedStaticAsset(
+        this.options.modelsDir,
+        normalizedPath.slice('/assets/model/'.length),
+      )
+    }
+    if (normalizedPath.startsWith('/assets/bg/')) {
+      return this.serveConfinedStaticAsset(
+        this.options.stageBackgroundDir,
+        normalizedPath.slice('/assets/bg/'.length),
+      )
+    }
+    if (normalizedPath === `/sdk/${CUBISM_CORE_JS_FILENAME}`) {
+      return this.serveConfinedStaticAsset(this.options.sdkDir, CUBISM_CORE_JS_FILENAME)
+    }
+    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')
+  }
+
+  /**
+   * Handle an incoming HTTP WebSocket upgrade request from either `ctx.webui` `onUpgrade`
+   * or the standalone loopback HTTP server.
+   */
+  handleUpgrade(upgradeCtx: Live2dWsUpgradeContext): void {
+    const rawUrl = upgradeCtx.request.url ?? '/'
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(rawUrl, DUMMY_LOOPBACK_ORIGIN)
+    } catch {
+      writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_BAD_REQUEST, 'Bad Request')
+      return
+    }
+
+    const normalizedPath = upgradeCtx.pathname.replace(/\/+$/, '')
+    if (!normalizedPath.endsWith('/ws')) {
+      writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_NOT_FOUND, 'Not Found')
+      return
+    }
+
+    const candidateToken = extractTokenFromRequest(parsedUrl, upgradeCtx.request.headers)
+    if (!isTokenEqualTimingSafe(candidateToken, this.options.token)) {
+      writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_UNAUTHORIZED, 'Unauthorized')
+      return
+    }
+
+    if (this.clients.size >= MAX_LIVE2D_WS_CLIENTS) {
+      writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_TOO_MANY_REQUESTS, 'Too Many Requests')
+      return
+    }
+
+    this.wsServer.handleUpgrade(
+      upgradeCtx.request as IncomingMessage,
+      upgradeCtx.socket as unknown as Duplex,
+      Buffer.from(upgradeCtx.head),
+      (socket) => {
+        this.wsServer.emit('connection', socket, upgradeCtx.request)
+      },
+    )
+  }
+
+  /**
+   * Broadcast a JSON frame to all connected WebGL viewers with backpressure shedding.
+   *
+   * @param frame - Authoritative Live2D state or 30Hz lip-sync push frame.
+   */
+  broadcastFrame(frame: Live2dWebglPushFrame): void {
+    if (this.clients.size === 0) return
+    const serialized = JSON.stringify(frame)
+    for (const client of [...this.clients]) {
+      if (client.socket.readyState !== client.socket.OPEN) continue
+      if (client.socket.bufferedAmount > MAX_LIVE2D_WS_BUFFERED_BYTES) {
+        client.slowDrops += 1
+        if (client.slowDrops >= MAX_CONSECUTIVE_SLOW_DROPS) {
+          client.socket.close(LIVE2D_WS_CLOSE_SLOW_CONSUMER, 'Slow consumer')
+          this.clients.delete(client)
+        }
+        continue
+      }
+      client.slowDrops = 0
+      client.socket.send(serialized)
+    }
+  }
+
+  /**
+   * Start an optional standalone loopback HTTP/WS server for setups running without `ctx.webui`.
+   */
+  async startStandalone(host: string, port: number): Promise<number> {
+    if (this.standaloneServer !== null) return this.standaloneBoundPort
+    const server = createServer((req, res) => {
+      void this.handleNodeHttpRequest(req, res)
+    })
+    server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+      const parsed = new URL(request.url ?? '/', DUMMY_LOOPBACK_ORIGIN)
+      this.handleUpgrade({
+        request,
+        socket,
+        head,
+        pathname: parsed.pathname,
+      })
+    })
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen)
+      server.listen(port, host, () => {
+        server.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+    const addr = server.address() as AddressInfo
+    this.standaloneServer = server
+    this.standaloneHost = host
+    this.standaloneBoundPort = addr.port
+    return addr.port
+  }
+
+  /** Close all WebGL viewer sockets and shut down any standalone loopback server cleanly. */
+  async close(): Promise<void> {
+    for (const client of [...this.clients]) {
+      try {
+        client.socket.close(LIVE2D_WS_CLOSE_GOING_AWAY, 'Live2D hub shutting down')
+      } catch {
+        client.socket.terminate()
+      }
+    }
+    this.clients.clear()
+
+    await new Promise<void>((resolveWs) => this.wsServer.close(() => resolveWs()))
+    if (this.standaloneServer !== null) {
+      const serverToClose = this.standaloneServer
+      this.standaloneServer = null
+      this.standaloneBoundPort = 0
+      await new Promise<void>((resolveHttp) => serverToClose.close(() => resolveHttp()))
+    }
+  }
+
+  private handleWsConnection(socket: WebSocket): void {
+    const tracked: TrackedWsClient = { socket, slowDrops: 0 }
+    this.clients.add(tracked)
+
+    socket.on('close', () => {
+      this.clients.delete(tracked)
+    })
+    socket.on('error', () => {
+      this.clients.delete(tracked)
+    })
+    socket.on('message', (rawData) => {
+      this.handleInboundClientMessage(decodeRawWsData(rawData))
+    })
+
+    const initialFrame: Live2dWebglPushFrame = {
+      type: 'snapshot',
+      state: this.options.getState(),
+    }
+    if (socket.readyState === socket.OPEN) {
+      socket.send(JSON.stringify(initialFrame))
+    }
+  }
+
+  private handleInboundClientMessage(rawText: string): void {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText)
+    } catch {
+      return
+    }
+    if (!isPlainRecord(parsed) || typeof parsed.type !== 'string') return
+
+    if (parsed.type === 'client.telemetry') {
+      const fps = typeof parsed.fps === 'number' && Number.isFinite(parsed.fps) ? parsed.fps : 0
+      const backend = parsed.backend === 'webgl-cubism' ? 'webgl-cubism' : 'webgl-preview'
+      this.options.onClientTelemetry?.(Math.max(0, Math.round(fps)), backend)
+      return
+    }
+
+    const currentState = this.options.getState()
+    if (currentState.window.locked) return
+
+    if (parsed.type === 'window.moved' && isPlainRecord(parsed.window)) {
+      try {
+        const validated = parseWindowPatch(parsed.window)
+        this.options.onClientWindowMoved?.({
+          ...(validated.x !== undefined ? { x: validated.x } : {}),
+          ...(validated.y !== undefined ? { y: validated.y } : {}),
+          ...(validated.width !== undefined ? { width: validated.width } : {}),
+          ...(validated.height !== undefined ? { height: validated.height } : {}),
+        })
+      } catch {
+        // Ignore invalid untrusted client window coordinates.
+      }
+      return
+    }
+
+    if (parsed.type === 'stage.changed') {
+      try {
+        const stage = isPlainRecord(parsed.stage) ? parseStagePatch(parsed.stage) : undefined
+        const transform = isPlainRecord(parsed.transform)
+          ? parseTransformPatch(parsed.transform)
+          : undefined
+        if (stage !== undefined || transform !== undefined) {
+          this.options.onClientStageChanged?.({ stage, transform })
+        }
+      } catch {
+        // Ignore invalid untrusted client stage mutations.
+      }
+    }
+  }
+
+  private async handleFetchRequest(request: Request, basePath: string): Promise<Response> {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return buildTextResponse(HTTP_STATUS_METHOD_NOT_ALLOWED, 'Method Not Allowed', 'text/plain')
+    }
+
+    const url = new URL(request.url)
+    const pathname = url.pathname
+
+    if (pathname === '/renderer.js') {
+      return this.serveAssetByRoutePath(pathname)
+    }
+
+    const candidateToken = extractTokenFromRequest(url, request.headers)
+    if (!isTokenEqualTimingSafe(candidateToken, this.options.token)) {
+      return buildTextResponse(HTTP_STATUS_UNAUTHORIZED, 'Unauthorized', 'text/plain')
+    }
+
+    if (pathname === '/' || pathname === '' || pathname === '/index.html') {
+      const normalizedBase = basePath === '/' ? '' : basePath.replace(/\/$/, '')
+      const scriptHref =
+        normalizedBase.length > 0 ? `${normalizedBase}/renderer.js` : '/renderer.js'
+      return new Response(buildLive2dWebglHtml(scriptHref, normalizedBase || '.'), {
+        status: HTTP_STATUS_OK,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': LIVE2D_WEBGL_CSP_HEADER,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+
+    if (pathname === '/snapshot') {
+      return buildTextResponse(
+        HTTP_STATUS_OK,
+        JSON.stringify(this.options.getState()),
+        'application/json; charset=utf-8',
+      )
+    }
+
+    if (
+      pathname.startsWith('/assets/model/') ||
+      pathname.startsWith('/assets/bg/') ||
+      pathname === `/sdk/${CUBISM_CORE_JS_FILENAME}`
+    ) {
+      return this.serveAssetByRoutePath(pathname)
+    }
+
+    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')
+  }
+
+  private async serveConfinedStaticAsset(rootDir: string, rawSubpath: string): Promise<Response> {
+    const relativePath = decodeSafeSubpath(rawSubpath)
+    if (relativePath === null) {
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', 'text/plain')
+    }
+
+    const ext = path.extname(relativePath).toLowerCase()
+    const mimeRule = STATIC_MIME_AND_CAP_BY_EXT[ext]
+    if (mimeRule === undefined) {
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Unsupported Live2D asset type', 'text/plain')
+    }
+
+    const maxBytes =
+      ext === '.json' && !relativePath.toLowerCase().endsWith('.model3.json')
+        ? MAX_EXTRA_JSON_BYTES
+        : mimeRule.maxBytes
+    const loaded = await readConfinedFileBounded(rootDir, relativePath, maxBytes)
+    if (!loaded.isOk) {
+      const status =
+        loaded.errorKind === 'path_escape' ? HTTP_STATUS_FORBIDDEN : HTTP_STATUS_NOT_FOUND
+      return buildTextResponse(status, loaded.errorMessage, 'text/plain')
+    }
+    return buildBinaryResponse(loaded.bytes, mimeRule.mime)
+  }
+
+  private async handleNodeHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const rawReqUrl = req.url ?? '/'
+      if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(rawReqUrl)) {
+        res.statusCode = HTTP_STATUS_FORBIDDEN
+        res.setHeader('Content-Type', 'text/plain')
+        res.end('Forbidden')
+        return
+      }
+      const reqUrl = new URL(rawReqUrl, DUMMY_LOOPBACK_ORIGIN)
+      const headers = new Headers()
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string') headers.set(key, value)
+        else if (Array.isArray(value) && value[0] !== undefined) headers.set(key, value[0])
+      }
+      const response = await this.handleFetchRequest(
+        new Request(reqUrl.href, { method: req.method ?? 'GET', headers }),
+        '/',
+      )
+      res.statusCode = response.status
+      response.headers.forEach((value, key) => {
+        res.setHeader(key, value)
+      })
+      const bodyBuffer = Buffer.from(await response.arrayBuffer())
+      res.end(bodyBuffer)
+    } catch {
+      if (!res.headersSent) {
+        res.statusCode = 500
+        res.end('Internal Server Error')
+      }
+    }
+  }
+}

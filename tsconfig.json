@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": ["vitest.config.ts", "playwright.config.ts", "tests/**/*.ts"],
+  "references": [
+    { "path": "./plugins/plugin-audio" },
+    { "path": "./plugins/adapter-bililive" },
+    { "path": "./plugins/plugin-live2d" },
+    { "path": "./plugins/plugin-jukebox" },
+    { "path": "./plugins/plugin-live-studio" }
+  ]
+}
