@@ -4,11 +4,19 @@
  *
  * Converts all `@elysia-ai/*` dependency entries across a repository's root and workspace
  * `package.json` manifests between:
- * - `--mode=file`: local sibling `file:<relative-path>` links across `Elysia-AI`,
- *   `Elysia-Plugins`, and `Elysia-Vtuber` (offline-installable via `pnpm install --frozen-lockfile`)
+ * - `--mode=link`: live OS symlinks (`link:<relative-path>`) for cross-repo sibling packages
+ *   and `workspace:*` for same-repo packages (zero stale snapshots; offline `--frozen-lockfile`)
+ * - `--mode=file`: local sibling `file:<relative-path>` copies across `Elysia-AI`,
+ *   `Elysia-Plugins`, and `Elysia-Vtuber`
  * - `--mode=semver`: registry semver ranges (default `^0.1.0`) for npm publishing
  *
+ * Exit codes:
+ * - `0`: Success (or `--check` found zero drift)
+ * - `1`: Invalid CLI arguments or runtime error
+ * - `2`: `--check` detected dependency mode drift
+ *
  * Usage:
+ *   node scripts/switch-dep-mode.mjs --mode=link [--root <repo-dir>] [--dry-run] [--check]
  *   node scripts/switch-dep-mode.mjs --mode=file [--root <repo-dir>] [--dry-run] [--check]
  *   node scripts/switch-dep-mode.mjs --mode=semver [--version ^0.1.0] [--root <repo-dir>] [--dry-run] [--check]
  */
@@ -21,14 +29,21 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, '..')
 
 const CLI_ARGS_OFFSET = 2
-const EXIT_OK = 0
-const EXIT_ERROR = 1
 const JSON_INDENT_SPACES = 2
 
-const MODE_FILE = 'file'
-const MODE_SEMVER = 'semver'
+export const EXIT_OK = 0
+export const EXIT_ERROR = 1
+export const EXIT_DRIFT = 2
+
+export const MODE_LINK = 'link'
+export const MODE_FILE = 'file'
+export const MODE_SEMVER = 'semver'
+
+const VALID_MODES = new Set([MODE_LINK, MODE_FILE, MODE_SEMVER])
 const DEFAULT_SEMVER_RANGE = '^0.1.0'
 const FILE_PROTOCOL_PREFIX = 'file:'
+const LINK_PROTOCOL_PREFIX = 'link:'
+const WORKSPACE_PROTOCOL_SPEC = 'workspace:*'
 const MANIFEST_FILENAME = 'package.json'
 const WORKSPACE_CONTAINERS = ['packages', 'plugins', 'apps']
 const DEPENDENCY_FIELDS = [
@@ -85,6 +100,11 @@ function toPosixPath(rawPath) {
   return rawPath.split(path.sep).join('/')
 }
 
+function formatRelativeSpecifier(prefix, fromDir, toDir) {
+  const rel = toPosixPath(path.relative(fromDir, toDir))
+  return `${prefix}${rel.startsWith('.') ? rel : `./${rel}`}`
+}
+
 function collectManifestPaths(rootDir) {
   const paths = []
   const rootManifest = path.join(rootDir, MANIFEST_FILENAME)
@@ -117,30 +137,41 @@ function discoverLocalPackageDirs(rootDir, manifestPaths) {
   return localByName
 }
 
-function resolveTargetSpecifier(depName, manifestDir, rootDir, localByName, mode, semverRange) {
+function resolveTargetSpecifier(
+  depName,
+  field,
+  manifestDir,
+  rootDir,
+  localByName,
+  mode,
+  semverRange,
+) {
+  // Optional peerDependencies (such as @elysia-ai/webui -> @elysia-ai/webui-client) keep wildcard ranges.
+  if (field === 'peerDependencies') {
+    return mode === MODE_SEMVER ? semverRange : null
+  }
   if (mode === MODE_SEMVER) {
     return semverRange
   }
   const localTargetDir = localByName.get(depName)
   if (localTargetDir !== undefined) {
-    if (manifestDir === rootDir) {
-      return 'workspace:*'
+    if (mode === MODE_LINK || manifestDir === rootDir) {
+      return WORKSPACE_PROTOCOL_SPEC
     }
-    const rel = toPosixPath(path.relative(manifestDir, localTargetDir))
-    return `${FILE_PROTOCOL_PREFIX}${rel.startsWith('.') ? rel : `./${rel}`}`
+    return formatRelativeSpecifier(FILE_PROTOCOL_PREFIX, manifestDir, localTargetDir)
   }
   const externalLocation = PACKAGE_LOCATIONS.get(depName)
   if (externalLocation === undefined) return null
   const parentOfRepos = path.dirname(rootDir)
   const targetAbsDir = path.join(parentOfRepos, externalLocation.repo, externalLocation.relDir)
-  const rel = toPosixPath(path.relative(manifestDir, targetAbsDir))
-  return `${FILE_PROTOCOL_PREFIX}${rel.startsWith('.') ? rel : `./${rel}`}`
+  const protocolPrefix = mode === MODE_LINK ? LINK_PROTOCOL_PREFIX : FILE_PROTOCOL_PREFIX
+  return formatRelativeSpecifier(protocolPrefix, manifestDir, targetAbsDir)
 }
 
 /**
- * Switch `@elysia-ai/*` dependency specifiers in a repository between `file:` and `semver` modes.
+ * Switch `@elysia-ai/*` dependency specifiers in a repository between `link`, `file`, and `semver` modes.
  *
- * @param {{ rootDir?: string, mode: 'file' | 'semver', semverRange?: string, dryRun?: boolean }} options
+ * @param {{ rootDir?: string, mode: 'link' | 'file' | 'semver', semverRange?: string, dryRun?: boolean }} options
  * @returns {{ changedFiles: string[], changes: Array<{ file: string, field: string, dep: string, from: string, to: string }> }}
  */
 export function switchDependencyMode(options) {
@@ -149,9 +180,9 @@ export function switchDependencyMode(options) {
   const semverRange = options.semverRange ?? DEFAULT_SEMVER_RANGE
   const dryRun = options.dryRun === true
 
-  if (mode !== MODE_FILE && mode !== MODE_SEMVER) {
+  if (!VALID_MODES.has(mode)) {
     throw new Error(
-      `Unsupported mode "${String(mode)}"; expected "${MODE_FILE}" or "${MODE_SEMVER}"`,
+      `Unsupported mode "${String(mode)}"; expected "${MODE_LINK}", "${MODE_FILE}", or "${MODE_SEMVER}"`,
     )
   }
 
@@ -174,6 +205,7 @@ export function switchDependencyMode(options) {
         if (!PACKAGE_LOCATIONS.has(depName)) continue
         const nextSpec = resolveTargetSpecifier(
           depName,
+          field,
           manifestDir,
           rootDir,
           localByName,
@@ -243,11 +275,17 @@ function parseCliArgs(argv) {
   return { rootDir, mode, semverRange, dryRun, checkOnly }
 }
 
+/**
+ * CLI entrypoint for switching or auditing `@elysia-ai/*` dependency specifiers.
+ *
+ * @param {readonly string[]} [argv] - CLI arguments excluding node and script path.
+ * @returns {number} Exit code (`0` = ok, `1` = usage/runtime error, `2` = drift detected in `--check`).
+ */
 export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) {
   const parsed = parseCliArgs(argv)
-  if (parsed.mode !== MODE_FILE && parsed.mode !== MODE_SEMVER) {
+  if (!VALID_MODES.has(parsed.mode)) {
     console.error(
-      'Usage: node scripts/switch-dep-mode.mjs --mode=file|semver [--version ^0.1.0] [--root <dir>] [--dry-run] [--check]',
+      'Usage: node scripts/switch-dep-mode.mjs --mode=link|file|semver [--version ^0.1.0] [--root <dir>] [--dry-run] [--check]',
     )
     return EXIT_ERROR
   }
@@ -272,7 +310,7 @@ export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) 
     console.log(`  ${change.file} (${change.field}) ${change.dep}: ${change.from} -> ${change.to}`)
   }
 
-  return parsed.checkOnly ? EXIT_ERROR : EXIT_OK
+  return parsed.checkOnly ? EXIT_DRIFT : EXIT_OK
 }
 
 const isMainModule =

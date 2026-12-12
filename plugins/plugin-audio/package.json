@@ -43,7 +43,7 @@
     }
   },
   "dependencies": {
-    "@elysia-ai/kernel": "file:../../../Elysia-AI/packages/kernel",
+    "@elysia-ai/kernel": "link:../../../Elysia-AI/packages/kernel",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
   },

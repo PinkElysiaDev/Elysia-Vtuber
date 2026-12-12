@@ -56,12 +56,12 @@
     }
   },
   "dependencies": {
-    "@elysia-ai/agent": "file:../../../Elysia-AI/packages/agent",
-    "@elysia-ai/bot-agent": "file:../../../Elysia-AI/packages/bot-agent",
-    "@elysia-ai/database": "file:../../../Elysia-AI/packages/database",
-    "@elysia-ai/kernel": "file:../../../Elysia-AI/packages/kernel",
-    "@elysia-ai/protocol": "file:../../../Elysia-AI/packages/protocol",
-    "@elysia-ai/runtime": "file:../../../Elysia-AI/packages/runtime",
+    "@elysia-ai/agent": "link:../../../Elysia-AI/packages/agent",
+    "@elysia-ai/bot-agent": "link:../../../Elysia-AI/packages/bot-agent",
+    "@elysia-ai/database": "link:../../../Elysia-AI/packages/database",
+    "@elysia-ai/kernel": "link:../../../Elysia-AI/packages/kernel",
+    "@elysia-ai/protocol": "link:../../../Elysia-AI/packages/protocol",
+    "@elysia-ai/runtime": "link:../../../Elysia-AI/packages/runtime",
     "hono": "^4.13.24",
     "kysely": "^0.29.9",
     "ws": "^8.23.1",

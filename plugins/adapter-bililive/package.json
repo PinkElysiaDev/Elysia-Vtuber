@@ -50,10 +50,10 @@
     }
   },
   "dependencies": {
-    "@elysia-ai/database": "file:../../../Elysia-AI/packages/database",
-    "@elysia-ai/kernel": "file:../../../Elysia-AI/packages/kernel",
-    "@elysia-ai/protocol": "file:../../../Elysia-AI/packages/protocol",
-    "@elysia-ai/runtime": "file:../../../Elysia-AI/packages/runtime",
+    "@elysia-ai/database": "link:../../../Elysia-AI/packages/database",
+    "@elysia-ai/kernel": "link:../../../Elysia-AI/packages/kernel",
+    "@elysia-ai/protocol": "link:../../../Elysia-AI/packages/protocol",
+    "@elysia-ai/runtime": "link:../../../Elysia-AI/packages/runtime",
     "kysely": "^0.29.9",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
