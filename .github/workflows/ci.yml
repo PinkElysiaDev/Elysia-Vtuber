@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Optional git ref/SHA override for sibling Elysia-AI core repository
+        required: false
+        type: string
+      plugins_ref:
+        description: Optional git ref/SHA override for sibling Elysia-Plugins repository
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,16 +34,35 @@ jobs:
         with:
           path: Elysia-Vtuber
 
+      - name: Resolve pinned sibling refs
+        id: sibling-refs
+        run: |
+          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
+          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          if [ -z "${CORE_REF}" ]; then
+            CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
+          fi
+          if [ -z "${PLUGINS_REF}" ]; then
+            PLUGINS_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-Plugins']) process.exit(1); console.log(r['Elysia-Plugins'])")"
+          fi
+          echo "core_ref=${CORE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved sibling refs: Elysia-AI=${CORE_REF}, Elysia-Plugins=${PLUGINS_REF}"
+
       - name: Checkout sibling Elysia-AI core
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
+          ref: ${{ steps.sibling-refs.outputs.core_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
+          ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-Plugins
 
       - name: Setup pnpm
@@ -59,6 +87,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm run build
+          pnpm run build:capabilities-manifest
 
       - name: Install Elysia-Vtuber dependencies
         working-directory: Elysia-Vtuber
@@ -116,16 +145,34 @@ jobs:
         with:
           path: Elysia-Vtuber
 
+      - name: Resolve pinned sibling refs
+        id: sibling-refs
+        run: |
+          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
+          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          if [ -z "${CORE_REF}" ]; then
+            CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
+          fi
+          if [ -z "${PLUGINS_REF}" ]; then
+            PLUGINS_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-Plugins']) process.exit(1); console.log(r['Elysia-Plugins'])")"
+          fi
+          echo "core_ref=${CORE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout sibling Elysia-AI core
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
+          ref: ${{ steps.sibling-refs.outputs.core_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
+          ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-Plugins
 
       - name: Setup pnpm
@@ -199,16 +246,34 @@ jobs:
         with:
           path: Elysia-Vtuber
 
+      - name: Resolve pinned sibling refs
+        id: sibling-refs
+        run: |
+          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
+          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          if [ -z "${CORE_REF}" ]; then
+            CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
+          fi
+          if [ -z "${PLUGINS_REF}" ]; then
+            PLUGINS_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-Plugins']) process.exit(1); console.log(r['Elysia-Plugins'])")"
+          fi
+          echo "core_ref=${CORE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout sibling Elysia-AI core
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
+          ref: ${{ steps.sibling-refs.outputs.core_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
+          ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
+          token: ${{ secrets.ELYSIA_CROSS_REPO_TOKEN || github.token }}
           path: Elysia-Plugins
 
       - name: Setup pnpm
