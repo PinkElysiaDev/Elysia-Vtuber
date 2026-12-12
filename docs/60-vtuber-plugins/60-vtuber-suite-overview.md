@@ -1,6 +1,6 @@
 # 60 · B 站直播 Vtuber 官方插件套件总览（Bilibili Live Plugin Suite）
 
-> **一句话定位**：本套件不是另一套独立框架，而是建立在 **Elysia-AI（L0–L5 统一底座）** 之上的 **6 个标准 L6 官方插件 + 1 个 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形执行器依赖）——把 B 站直播接入、双通道混音播放、跨平台 WebGL2 Live2D、多音源点歌台、多通道 TTS 与高密度直播认知/OBS 5 路叠加层拆解为可按需自由拼装的乐高积木。
+> **一句话定位**：本套件不是另一套独立框架，而是建立在 **Elysia-AI（L0–L5 核心底座）** 与 **Elysia-Plugins（通用能力仓，提供 `plugin-tts` / `plugin-memory` 等）** 之上的 **5 个标准 L6 直播插件 + 1 个 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形执行器依赖）——把 B 站直播接入、双通道混音播放、跨平台 WebGL2 Live2D、多音源点歌台与高密度直播认知/OBS 5 路叠加层拆解为可按需自由拼装的乐高积木，并可与 `Elysia-Plugins` 中的 `@elysia-ai/plugin-tts` / `@elysia-ai/plugin-memory` 无缝协作。
 
 ---
 
@@ -11,15 +11,15 @@
 - **配置热更新、密钥保险箱、插件生命周期** → 直接用 `ctx.config`、`ctx.loader`、`ctx.effect`；
 - **跨平台用户身份归并** → 直接用 `ctx.identity`（`users` + `identities`）；
 - **弹幕指令与 Agent 工具单一真相源** → 直接用 `ctx.commands`（`exposeAsTool: true`）与 `ctx.fusion`；
-- **LLM 流式推理、事件溯源、长期记忆、MCP 与安全护栏** → 直接用 `ctx.llm`、`ctx.agent`（`agent_sessions` / `agent_events` / `agent_memories`）；
-- **Kysely 数据库（SQLite WAL / PostgreSQL）** → 插件按 `<plugin_short_name>__<table>` 独立迁移，绝不污染 12 张核心表；
+- **LLM 流式推理、事件溯源、长期记忆、MCP 与安全护栏** → 直接用核心 `ctx.llm`、`ctx.agent`（`agent_sessions` / `agent_events`）与通用插件仓 `ctx.memory`（`memory__entries` / `memory__extraction_cursors`）；
+- **Kysely 数据库（SQLite WAL / PostgreSQL）** → 插件按 `<plugin_short_name>__<table>` 独立迁移，绝不污染 Core 的 11 张核心表；
 - **React 19 常驻控制平面** → 直接通过 `ctx.webui` 挂载 RPC、SlotCore 视图与 OBS 只读路由。
 
 > **跨平台联动红利**：同一实例可以同时挂载 **B 站直播间** 与 **QQ / Telegram / Discord 粉丝群**。粉丝通过 `ctx.identity` 绑定账号后，在 QQ 群里和 AI 聊过的梗、设定的称呼、拥有的房管权限，晚上开播到直播间发弹幕时 AI 能直接无感承接。
 
 ---
 
-## 二、套件组成与分层拓扑（6 个 L6 插件 + 1 个原生音频执行器）
+## 二、套件组成与分层拓扑（5 个 VTuber 插件 + 1 个原生音频执行器，协同 `Elysia-Plugins` TTS/Memory）
 
 ```mermaid
 flowchart TB
@@ -38,7 +38,7 @@ flowchart TB
 
   subgraph CORE["L0–L5 Elysia-AI 核心底座（零修改）"]
     C_PROTO["ctx.protocol / ctx.runtime\nctx.commands / ctx.identity / ctx.permissions"]
-    C_AGENT["ctx.llm / ctx.agent / ctx.fusion\nagent_sessions · agent_events · agent_memories"]
+    C_AGENT["ctx.llm / ctx.agent / ctx.fusion\nagent_sessions · agent_events (+ ctx.memory)"]
     C_DB["ctx.db (Kysely SQLite/PG)"]
     C_UI["ctx.webui (Hono/WS + React 19 Studio)"]
   end
@@ -71,7 +71,7 @@ flowchart TB
 | 2 | `@elysia-ai/plugin-audio` | `plugins/plugin-audio/` | `ctx.audio` | `['config']` | `webui` | [62-plugin-audio.md](./62-plugin-audio.md) |
 | 3 | `@elysia-ai/plugin-live2d` | `plugins/plugin-live2d/` | `ctx.live2d` | `['config']` | `audio`、`commands`、`agent`、`webui` | [63-plugin-live2d.md](./63-plugin-live2d.md) |
 | 4 | `@elysia-ai/plugin-jukebox` | `plugins/plugin-jukebox/` | `ctx.jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | `bililive`、`agent`、`webui` | [64-plugin-jukebox.md](./64-plugin-jukebox.md) |
-| 5 | `@elysia-ai/plugin-tts` | `plugins/plugin-tts/` | `ctx.tts` | `['audio', 'db']` | `commands`、`agent`、`webui` | [65-plugin-tts.md](./65-plugin-tts.md) |
+| 5 | `@elysia-ai/plugin-tts`（归属 `Elysia-Plugins`） | `Elysia-Plugins/plugins/plugin-tts/` | `ctx.tts` | `['db']` | `audio`、`filters`、`commands`、`agent`、`webui` | `Elysia-Plugins/docs/65-plugin-tts.md` |
 | 6 | `@elysia-ai/plugin-live-studio` | `plugins/plugin-live-studio/` | `ctx.liveStudio` | `['runtime', 'db']` | `bililive`、`agent`、`fusion`、`audio`、`live2d`、`tts`、`jukebox`、`webui` | [66-plugin-live-studio.md](./66-plugin-live-studio.md) |
 
 ---
@@ -94,20 +94,20 @@ flowchart TB
 
 ### 4.1 数据库：Kysely 单一底座 + 插件表双下划线物理隔离
 
-本套件 **0 修改、0 新增** Elysia-AI 的 12 张核心表（30-database-schema.md (`Elysia-AI/docs/30-data/30-database-schema.md`)）：
-- 对话、工具轨迹与长期记忆 100% 复用核心 `agent_sessions`、`agent_events`、`agent_memories`；
+本套件 **0 修改、0 新增** Elysia-AI 的 11 张核心表（30-database-schema.md (`Elysia-AI/docs/30-data/30-database-schema.md`)）：
+- 对话与工具轨迹 100% 复用核心 `agent_sessions`、`agent_events`，长期记忆复用通用能力仓 `@elysia-ai/plugin-memory` 的 `memory__entries` / `memory__extraction_cursors`（`Elysia-Plugins/docs/61-plugin-memory.md`）；
 - 自然人身份与跨平台绑定 100% 复用核心 `users`、`identities`（经 `ctx.identity` 访问）；
 - WebUI 鉴权与配对 100% 复用 `data/webui-auth.json`（不落库、不破坏红线 3）。
 
-直播领域独有的 **11 张插件表**全部通过 `ctx.db.registerPluginMigrations(shortName, migrations)` 注册，严格遵守 31-storage-and-migrations.md (`Elysia-AI/docs/30-data/31-storage-and-migrations.md`) 的 `<plugin_short_name>__<table>` 命名规范、单一写入属主（红线 6）以及 **SQLite WAL + PostgreSQL 16+ 双库兼容**：
+本仓直播领域独有的 **10 张插件表**（另加 `Elysia-Plugins` 的 `tts__channels` 1 张）全部通过 `ctx.db.registerPluginMigrations(shortName, migrations)` 注册，严格遵守 31-storage-and-migrations.md (`Elysia-AI/docs/30-data/31-storage-and-migrations.md`) 的 `<plugin_short_name>__<table>` 命名规范、单一写入属主（红线 6）以及 **SQLite WAL + PostgreSQL 16+ 双库兼容**：
 
 | 迁移 Scope | 唯一写入属主插件 | 表清单 | 表数 |
 |---|---|---|---|
 | `plugin:bililive` | `@elysia-ai/adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 |
 | `plugin:jukebox` | `@elysia-ai/plugin-jukebox` | `jukebox__queue`、`jukebox__playlists`、`jukebox__playlist_items`、`jukebox__play_history`、`jukebox__blocks` | 5 |
-| `plugin:tts` | `@elysia-ai/plugin-tts` | `tts__channels` | 1 |
 | `plugin:live_studio` | `@elysia-ai/plugin-live-studio` | `live_studio__instant_rules`、`live_studio__overlay_tokens` | 2 |
 | — | `@elysia-ai/plugin-audio` / `@elysia-ai/plugin-live2d` | **0 张表**（纯静态配置 + 运行态内存/执行器同步） | 0 |
+| `plugin:tts`（外部联动） | `@elysia-ai/plugin-tts`（`Elysia-Plugins`） | `tts__channels` | 1（归属 `Elysia-Plugins`） |
 
 > **跨插件逻辑引用铁律**：例如 `jukebox__play_history.live_session_id` 引用 `bililive__sessions.id`、或 `bililive__viewer_stats.user_id` 关联核心 `users.id` 时，**严禁跨写入域添加物理外键 `REFERENCES`**，保持松耦合，确保任意单个插件独立启停或卸载时不引发跨表级联破坏。
 

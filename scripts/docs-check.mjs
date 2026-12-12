@@ -3,10 +3,10 @@
  * Elysia-AI 文档一致性自动化自检脚本（零第三方依赖，纯 ESM，Node >= 24.9）
  *
  * 检查项：
- *   1. 相对 Markdown 链接完整性（忽略外链与纯锚点）
+ *   1. 相对 Markdown 链接与跨仓路径引用完整性（忽略外链与纯锚点；兄弟仓在盘时严格校验存在性）
  *   2. docs/40-modules/<domain>/<module>.md 全部 19 份子模块页深度与核心章节完整性
  *   3. TS 代码块语法红线（erasableSyntaxOnly / 构造函数参数属性 / Zod v4 .default({}) / 纯 ESM / 无通配符事件）
- *   4. 权威服务键（ctx.<key>）与 12 张核心数据库表名一致性校验
+ *   4. 权威服务键（ctx.<key>）与 11 张核心数据库表名一致性校验
  *   5. 半成品占位词扫描（智能排除规则说明与上游源码引注）
  *   6. 结构化汇总输出（有 FAIL 退出码 1，全通过退出码 0）
  *
@@ -134,7 +134,7 @@ const FORBIDDEN_CTX_ALIASES = new Map([
   ['sessions', 'agent'],
 ])
 
-/** 12 张权威核心数据库表 */
+/** 11 张权威核心数据库表（长期记忆归属 Elysia-Plugins 的 memory__entries / memory__extraction_cursors） */
 const CORE_TABLES = new Set([
   'schema_migrations',
   'users',
@@ -146,9 +146,12 @@ const CORE_TABLES = new Set([
   'agent_sessions',
   'agent_events',
   'agent_approvals',
-  'agent_memories',
   'config_revisions',
 ])
+
+const SIBLING_REPO_NAMES = new Set(['Elysia-AI', 'Elysia-Plugins', 'Elysia-Vtuber'])
+const CROSS_REPO_PATH_PATTERN =
+  /(?<![A-Za-z0-9._/-])(Elysia-AI|Elysia-Plugins|Elysia-Vtuber)\/([A-Za-z0-9._/-]+\.(?:md|ts|tsx|mjs|json|yml|yaml|sql))\b/g
 
 const EXPECTED_MODULE_COUNT = 19
 const MIN_MODULE_LINES = 80
@@ -438,6 +441,20 @@ function decodeLinkPath(pathWithoutHash) {
   }
 }
 
+function isPathInsideDir(targetPath, rootDir) {
+  const rel = path.relative(rootDir, targetPath)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+function resolveSiblingRootForExternalTarget(targetPath) {
+  const parentDir = path.dirname(REPO_ROOT)
+  const relFromParent = path.relative(parentDir, targetPath)
+  if (relFromParent.startsWith('..') || path.isAbsolute(relFromParent)) return null
+  const firstSegment = relFromParent.split(path.sep)[0]
+  if (!SIBLING_REPO_NAMES.has(firstSegment)) return null
+  return path.join(parentDir, firstSegment)
+}
+
 function verifyRelativeLinkTarget(doc, lineNo, rawMatch, failures) {
   const rawTarget = extractRawLinkTarget(rawMatch)
   if (isExternalOrAnchorTarget(rawTarget)) return false
@@ -447,10 +464,35 @@ function verifyRelativeLinkTarget(doc, lineNo, rawMatch, failures) {
 
   const decoded = decodeLinkPath(pathWithoutHash)
   const resolved = path.resolve(path.dirname(doc.absPath), decoded)
+  if (!isPathInsideDir(resolved, REPO_ROOT)) {
+    const siblingRoot = resolveSiblingRootForExternalTarget(resolved)
+    if (siblingRoot !== null && !fs.existsSync(siblingRoot)) {
+      return false
+    }
+  }
   if (!fs.existsSync(resolved)) {
     failures.push(`${doc.relPath}:${lineNo} -> 断链 "${rawTarget}"`)
   }
   return true
+}
+
+function checkDocCrossRepoReferences(doc, failures) {
+  let checkedCount = 0
+  const parentDir = path.dirname(REPO_ROOT)
+  for (const { lineNo, text } of doc.proseLines) {
+    for (const match of text.matchAll(CROSS_REPO_PATH_PATTERN)) {
+      const repoName = match[1]
+      const subPath = match[2]
+      const siblingRoot = path.join(parentDir, repoName)
+      if (!fs.existsSync(siblingRoot)) continue
+      checkedCount += 1
+      const targetPath = path.join(siblingRoot, subPath)
+      if (!fs.existsSync(targetPath)) {
+        failures.push(`${doc.relPath}:${lineNo} -> 跨仓断链 "${repoName}/${subPath}"`)
+      }
+    }
+  }
+  return checkedCount
 }
 
 function checkDocRelativeLinks(doc, failures) {
@@ -463,11 +505,12 @@ function checkDocRelativeLinks(doc, failures) {
       }
     }
   }
+  checkedCount += checkDocCrossRepoReferences(doc, failures)
   return checkedCount
 }
 
 /**
- * 检查 1：相对 Markdown 链接完整性
+ * 检查 1：相对 Markdown 链接与跨仓路径引用完整性
  */
 function checkRelativeLinks(docs) {
   const failures = []
@@ -478,9 +521,9 @@ function checkRelativeLinks(docs) {
   }
 
   return {
-    name: '1. 相对链接完整性',
+    name: '1. 相对与跨仓链接完整性',
     status: resolveCheckStatus(failures, []),
-    summary: `共校验 ${checkedCount} 条相对链接，发现 ${failures.length} 处断链`,
+    summary: `共校验 ${checkedCount} 条相对/跨仓链接，发现 ${failures.length} 处断链`,
     failures,
     warnings: [],
   }
@@ -545,6 +588,17 @@ function validateSingleModuleDoc(doc, failures) {
  * 检查 2：docs/40-modules/<domain>/<module>.md 全部 19 份子模块页结构完整性
  */
 function checkModuleDocs(docs) {
+  const hasCoreModulesDir = fs.existsSync(path.join(DOCS_DIR, '40-modules'))
+  if (!IS_STRICT_MODULES && !hasCoreModulesDir) {
+    return {
+      name: '2. 子模块页结构完整性',
+      status: 'PASS',
+      summary: '非 Core 仓（无 docs/40-modules/），跳过 19 份核心子模块页校验',
+      failures: [],
+      warnings: [],
+    }
+  }
+
   const failures = []
   const warnings = []
   const moduleDocs = docs.filter(isModuleDoc)
@@ -878,7 +932,7 @@ function scanSqlLineTables(doc, lineNo, text, warnings) {
     if (isKnownTable) continue
 
     warnings.push(
-      `${doc.relPath}:${lineNo} SQL 代码块引用了非核心 12 表名 "${tableName}"（若为插件示例表建议使用 <plugin>__<table>）`,
+      `${doc.relPath}:${lineNo} SQL 代码块引用了非核心 11 表名 "${tableName}"（若为插件示例表建议使用 <plugin>__<table>）`,
     )
   }
 }
@@ -920,7 +974,7 @@ function appendServiceAndTableWarnings(state) {
 }
 
 /**
- * 检查 4：权威服务键（ctx.<key>）与 12 张核心数据库表一致性校验
+ * 检查 4：权威服务键（ctx.<key>）与 11 张核心数据库表一致性校验
  */
 function checkServicesAndTables(docs) {
   const state = {
@@ -944,7 +998,7 @@ function checkServicesAndTables(docs) {
   return {
     name: '4. 权威服务键与核心表名一致性',
     status: resolveCheckStatus(state.failures, state.warnings),
-    summary: `15 业务服务覆盖 ${serviceTotal - unreferencedServices.length}/${serviceTotal}，12 核心表覆盖 ${tableTotal - unreferencedTables.length}/${tableTotal}，${state.failures.length} 处错误，${state.warnings.length} 条告警`,
+    summary: `15 业务服务覆盖 ${serviceTotal - unreferencedServices.length}/${serviceTotal}，11 核心表覆盖 ${tableTotal - unreferencedTables.length}/${tableTotal}，${state.failures.length} 处错误，${state.warnings.length} 条告警`,
     failures: state.failures,
     warnings: state.warnings,
   }

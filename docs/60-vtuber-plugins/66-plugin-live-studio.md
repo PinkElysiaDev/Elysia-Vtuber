@@ -27,7 +27,7 @@
 | **强依赖（`inject`）** | `['runtime', 'db'] as const` |
 | **可选软探测（子插件隔离）** | `bililive`、`agent`、`fusion`、`audio`、`live2d`、`tts`、`jukebox`、`webui`（**全部缺谁降级谁**，例如没装 Live2D 时依然能跑弹幕+TTS+OBS 字幕！） |
 | **写入属主表（2 张）** | `live_studio__instant_rules`、`live_studio__overlay_tokens`（迁移 Scope：`plugin:live_studio`） |
-| **核心复用铁律** | **零重复建会话/记忆/鉴权表**——AI 直播对话直接写入核心 `agent_sessions` + `agent_events`（路由键 `live:bililive:<roomId>:<liveSessionId>`），记忆直接走 `ctx.agent` 四维 `agent_memories`（直播间群梗进 `channel`，跨平台老粉进 `user`）！ |
+| **核心复用铁律** | **零重复建会话/记忆/鉴权表**——AI 直播对话直接写入核心 `agent_sessions` + `agent_events`（路由键 `live:bililive:<roomId>:<liveSessionId>`），长期记忆直接走 `Elysia-Plugins` 的 `ctx.memory` 四维 `memory__entries`（直播间群梗进 `channel`，跨平台老粉进 `user`，公共直播间默认隔离私人 `user` 记忆）！ |
 
 ---
 
