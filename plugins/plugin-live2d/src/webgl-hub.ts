@@ -49,6 +49,20 @@ export const LIVE2D_WS_CLOSE_SLOW_CONSUMER = 4_008
 /** Standard WebSocket close code sent during graceful shutdown. */
 export const LIVE2D_WS_CLOSE_GOING_AWAY = 1_001
 
+/** Standard WebSocket close code sent when a client floods inbound messages past rate limits (`R4-N11`). */
+export const LIVE2D_WS_CLOSE_POLICY_VIOLATION = 1_008
+
+/** Default steady-state inbound WS message rate limit per connection (messages/second). */
+export const DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC = 60
+
+/** Default inbound WS token-bucket burst allowance per connection. */
+export const DEFAULT_LIVE2D_WS_INBOUND_BURST = 120
+
+/** Consecutive dropped inbound frames over rate limit before closing the abusive socket. */
+export const DEFAULT_LIVE2D_WS_MAX_RATE_DROPS = 20
+
+const MS_PER_SECOND = 1_000
+
 /** Hard ceiling on simultaneous WebGL Live2D viewer WebSocket sessions. */
 export const MAX_LIVE2D_WS_CLIENTS = 32
 
@@ -126,11 +140,22 @@ export interface Live2dWebglHubOptions {
   readonly onClientWindowMoved?: (event: Live2dWindowMovedEvent) => void
   /** Optional callback invoked when an unlocked interactive client reports stage/transform edits. */
   readonly onClientStageChanged?: (event: Live2dStageChangedEvent) => void
+  /** Optional steady-state inbound WS messages/sec ceiling per connection (defaults to `60`). */
+  readonly inboundRatePerSec?: number
+  /** Optional inbound WS burst token bucket capacity per connection (defaults to `120`). */
+  readonly inboundBurst?: number
+  /** Optional consecutive over-limit drops before closing socket with `1008` (defaults to `20`). */
+  readonly maxInboundRateDrops?: number
+  /** Optional injectable wall-clock returning UTC epoch milliseconds for deterministic tests. */
+  readonly now?: () => number
 }
 
 interface TrackedWsClient {
   readonly socket: WebSocket
   slowDrops: number
+  inboundTokens: number
+  lastRefillMs: number
+  rateLimitDrops: number
 }
 
 function isTokenEqualTimingSafe(candidate: string, expected: string): boolean {
@@ -439,7 +464,15 @@ export class Live2dWebglHub {
   }
 
   private handleWsConnection(socket: WebSocket): void {
-    const tracked: TrackedWsClient = { socket, slowDrops: 0 }
+    const nowMs = this.now()
+    const burst = this.resolveInboundBurst()
+    const tracked: TrackedWsClient = {
+      socket,
+      slowDrops: 0,
+      inboundTokens: burst,
+      lastRefillMs: nowMs,
+      rateLimitDrops: 0,
+    }
     this.clients.add(tracked)
 
     socket.on('close', () => {
@@ -449,6 +482,9 @@ export class Live2dWebglHub {
       this.clients.delete(tracked)
     })
     socket.on('message', (rawData) => {
+      if (!this.consumeInboundMessageToken(tracked)) {
+        return
+      }
       this.handleInboundClientMessage(decodeRawWsData(rawData))
     })
 
@@ -459,6 +495,50 @@ export class Live2dWebglHub {
     if (socket.readyState === socket.OPEN) {
       socket.send(JSON.stringify(initialFrame))
     }
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  private resolveInboundRatePerSec(): number {
+    const raw = this.options.inboundRatePerSec ?? DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC
+  }
+
+  private resolveInboundBurst(): number {
+    const raw = this.options.inboundBurst ?? DEFAULT_LIVE2D_WS_INBOUND_BURST
+    return Number.isFinite(raw) && raw >= 1 ? raw : DEFAULT_LIVE2D_WS_INBOUND_BURST
+  }
+
+  private resolveMaxRateDrops(): number {
+    const raw = this.options.maxInboundRateDrops ?? DEFAULT_LIVE2D_WS_MAX_RATE_DROPS
+    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : DEFAULT_LIVE2D_WS_MAX_RATE_DROPS
+  }
+
+  private consumeInboundMessageToken(client: TrackedWsClient): boolean {
+    const nowMs = this.now()
+    const ratePerSec = this.resolveInboundRatePerSec()
+    const burst = this.resolveInboundBurst()
+    const elapsedMs = Math.max(0, nowMs - client.lastRefillMs)
+    if (elapsedMs > 0) {
+      client.inboundTokens = Math.min(
+        burst,
+        client.inboundTokens + (elapsedMs / MS_PER_SECOND) * ratePerSec,
+      )
+      client.lastRefillMs = nowMs
+    }
+    if (client.inboundTokens >= 1) {
+      client.inboundTokens -= 1
+      client.rateLimitDrops = 0
+      return true
+    }
+    client.rateLimitDrops += 1
+    if (client.rateLimitDrops >= this.resolveMaxRateDrops()) {
+      client.socket.close(LIVE2D_WS_CLOSE_POLICY_VIOLATION, 'Inbound message rate limit exceeded')
+      this.clients.delete(client)
+    }
+    return false
   }
 
   private handleInboundClientMessage(rawText: string): void {

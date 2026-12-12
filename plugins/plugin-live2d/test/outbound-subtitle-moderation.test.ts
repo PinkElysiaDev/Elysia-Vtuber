@@ -77,9 +77,7 @@ describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => 
         durationMs: 5_000,
       })
       const redactedSubtitle = live2d.getWebglState().subtitle
-      expect(redactedSubtitle?.text).toBe(
-        `Subtitle with ${VALUE_REDACTED_MARKER} and [MASKED]`,
-      )
+      expect(redactedSubtitle?.text).toBe(`Subtitle with ${VALUE_REDACTED_MARKER} and [MASKED]`)
 
       // Switching to block mode must suppress the subtitle and clear previous subtitle state.
       moderationAction = 'block'
