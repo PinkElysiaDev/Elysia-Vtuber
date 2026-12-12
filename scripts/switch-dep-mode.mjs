@@ -123,6 +123,9 @@ function resolveTargetSpecifier(depName, manifestDir, rootDir, localByName, mode
   }
   const localTargetDir = localByName.get(depName)
   if (localTargetDir !== undefined) {
+    if (manifestDir === rootDir) {
+      return 'workspace:*'
+    }
     const rel = toPosixPath(path.relative(manifestDir, localTargetDir))
     return `${FILE_PROTOCOL_PREFIX}${rel.startsWith('.') ? rel : `./${rel}`}`
   }

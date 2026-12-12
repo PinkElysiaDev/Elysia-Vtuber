@@ -12,7 +12,7 @@ importers:
         specifier: ^2.6.10
         version: 2.6.10
       '@elysia-ai/adapter-bililive':
-        specifier: file:./plugins/adapter-bililive
+        specifier: workspace:*
         version: link:plugins/adapter-bililive
       '@elysia-ai/agent':
         specifier: file:../Elysia-AI/packages/agent
@@ -30,16 +30,16 @@ importers:
         specifier: file:../Elysia-AI/packages/kernel
         version: file:../Elysia-AI/packages/kernel
       '@elysia-ai/plugin-audio':
-        specifier: file:./plugins/plugin-audio
+        specifier: workspace:*
         version: link:plugins/plugin-audio
       '@elysia-ai/plugin-jukebox':
-        specifier: file:./plugins/plugin-jukebox
+        specifier: workspace:*
         version: link:plugins/plugin-jukebox
       '@elysia-ai/plugin-live-studio':
-        specifier: file:./plugins/plugin-live-studio
+        specifier: workspace:*
         version: link:plugins/plugin-live-studio
       '@elysia-ai/plugin-live2d':
-        specifier: file:./plugins/plugin-live2d
+        specifier: workspace:*
         version: link:plugins/plugin-live2d
       '@elysia-ai/plugin-memory':
         specifier: file:../Elysia-Plugins/plugins/plugin-memory
