@@ -51,6 +51,7 @@ describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => 
     }
 
     const kernel = await createKernel({
+      rootDir: workspace.rootDir,
       logLevel: LogLevel.ERROR,
       logDestination: { write() {} },
     })
@@ -88,7 +89,7 @@ describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => 
       })
       expect(live2d.getWebglState().subtitle).toBeNull()
     } finally {
-      await kernel.shutdown(ShutdownReason.MANUAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
       await workspace.cleanup()
     }
   })

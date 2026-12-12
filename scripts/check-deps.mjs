@@ -111,7 +111,7 @@ const CORE_PACKAGE_LAYERS = new Map([
 const EXTENSION_LAYER = 6
 
 const TABLE_WRITER_OWNERS = new Map([
-  // 12 core tables
+  // 11 core tables
   ['schema_migrations', DATABASE_PACKAGE],
   ['config_revisions', DATABASE_PACKAGE],
   ['users', RUNTIME_PACKAGE],
@@ -123,8 +123,7 @@ const TABLE_WRITER_OWNERS = new Map([
   ['agent_sessions', AGENT_PACKAGE],
   ['agent_events', AGENT_PACKAGE],
   ['agent_approvals', AGENT_PACKAGE],
-  ['agent_memories', AGENT_PACKAGE],
-  // 11 plugin tables (verified against plugins/*/src/migrations.ts)
+  // 13 plugin tables (3 Elysia-Plugins + 10 Elysia-Vtuber)
   ['bililive__sessions', ADAPTER_BILILIVE_PACKAGE],
   ['bililive__viewer_stats', ADAPTER_BILILIVE_PACKAGE],
   ['bililive__event_log', ADAPTER_BILILIVE_PACKAGE],
