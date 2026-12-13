@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present run build",
+    "postbuild": "node scripts/ensure-built.mjs --write-stamps",
     "pretypecheck": "node scripts/ensure-built.mjs",
     "typecheck": "tsc --noEmit && pnpm -r --if-present run typecheck",
     "lint": "biome check .",

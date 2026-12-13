@@ -13,6 +13,7 @@
  * 用法：
  *   node scripts/docs-check.mjs
  *   node scripts/docs-check.mjs --strict-modules   # 强制要求 19 份子模块页全部存在
+ *   node scripts/docs-check.mjs --require-siblings # 缺失兄弟仓跨仓引用时强制 FAIL
  */
 
 import fs from 'node:fs'
@@ -25,6 +26,7 @@ const REPO_ROOT = path.resolve(__dirname, '..')
 const DOCS_DIR = path.join(REPO_ROOT, 'docs')
 
 const IS_STRICT_MODULES = process.argv.includes('--strict-modules')
+const IS_REQUIRE_SIBLINGS = process.argv.includes('--require-siblings')
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 权威白名单定义（单一真相来源对齐 20-plugin-and-service-api.md & 30-database-schema.md）
@@ -455,7 +457,7 @@ function resolveSiblingRootForExternalTarget(targetPath) {
   return path.join(parentDir, firstSegment)
 }
 
-function verifyRelativeLinkTarget(doc, lineNo, rawMatch, failures) {
+function verifyRelativeLinkTarget(doc, lineNo, rawMatch, state) {
   const rawTarget = extractRawLinkTarget(rawMatch)
   if (isExternalOrAnchorTarget(rawTarget)) return false
 
@@ -467,16 +469,24 @@ function verifyRelativeLinkTarget(doc, lineNo, rawMatch, failures) {
   if (!isPathInsideDir(resolved, REPO_ROOT)) {
     const siblingRoot = resolveSiblingRootForExternalTarget(resolved)
     if (siblingRoot !== null && !fs.existsSync(siblingRoot)) {
+      const siblingRepoName = path.basename(siblingRoot)
+      state.skippedSiblingRefs += 1
+      state.missingSiblingRepos.add(siblingRepoName)
+      if (IS_REQUIRE_SIBLINGS) {
+        state.failures.push(
+          `${doc.relPath}:${lineNo} -> 缺失兄弟仓 "${siblingRepoName}"，无法校验跨仓链接 "${rawTarget}"`,
+        )
+      }
       return false
     }
   }
   if (!fs.existsSync(resolved)) {
-    failures.push(`${doc.relPath}:${lineNo} -> 断链 "${rawTarget}"`)
+    state.failures.push(`${doc.relPath}:${lineNo} -> 断链 "${rawTarget}"`)
   }
   return true
 }
 
-function checkDocCrossRepoReferences(doc, failures) {
+function checkDocCrossRepoReferences(doc, state) {
   let checkedCount = 0
   const parentDir = path.dirname(REPO_ROOT)
   for (const { lineNo, text } of doc.proseLines) {
@@ -484,28 +494,37 @@ function checkDocCrossRepoReferences(doc, failures) {
       const repoName = match[1]
       const subPath = match[2]
       const siblingRoot = path.join(parentDir, repoName)
-      if (!fs.existsSync(siblingRoot)) continue
+      if (!fs.existsSync(siblingRoot)) {
+        state.skippedSiblingRefs += 1
+        state.missingSiblingRepos.add(repoName)
+        if (IS_REQUIRE_SIBLINGS) {
+          state.failures.push(
+            `${doc.relPath}:${lineNo} -> 缺失兄弟仓 "${repoName}"，无法校验跨仓路径 "${repoName}/${subPath}"`,
+          )
+        }
+        continue
+      }
       checkedCount += 1
       const targetPath = path.join(siblingRoot, subPath)
       if (!fs.existsSync(targetPath)) {
-        failures.push(`${doc.relPath}:${lineNo} -> 跨仓断链 "${repoName}/${subPath}"`)
+        state.failures.push(`${doc.relPath}:${lineNo} -> 跨仓断链 "${repoName}/${subPath}"`)
       }
     }
   }
   return checkedCount
 }
 
-function checkDocRelativeLinks(doc, failures) {
+function checkDocRelativeLinks(doc, state) {
   let checkedCount = 0
   for (const { lineNo, text } of doc.proseLines) {
     const cleaned = stripInlineCode(text)
     for (const match of cleaned.matchAll(MD_LINK_PATTERN)) {
-      if (verifyRelativeLinkTarget(doc, lineNo, match[1], failures)) {
+      if (verifyRelativeLinkTarget(doc, lineNo, match[1], state)) {
         checkedCount += 1
       }
     }
   }
-  checkedCount += checkDocCrossRepoReferences(doc, failures)
+  checkedCount += checkDocCrossRepoReferences(doc, state)
   return checkedCount
 }
 
@@ -513,19 +532,36 @@ function checkDocRelativeLinks(doc, failures) {
  * 检查 1：相对 Markdown 链接与跨仓路径引用完整性
  */
 function checkRelativeLinks(docs) {
-  const failures = []
+  const state = {
+    failures: [],
+    warnings: [],
+    skippedSiblingRefs: 0,
+    missingSiblingRepos: new Set(),
+  }
   let checkedCount = 0
 
   for (const doc of docs) {
-    checkedCount += checkDocRelativeLinks(doc, failures)
+    checkedCount += checkDocRelativeLinks(doc, state)
   }
+
+  if (state.skippedSiblingRefs > 0 && !IS_REQUIRE_SIBLINGS) {
+    const missingList = [...state.missingSiblingRepos].sort().join(', ')
+    state.warnings.push(
+      `跳过 ${state.skippedSiblingRefs} 条跨仓链接/路径校验（缺失同级兄弟仓：${missingList}；传 --require-siblings 可强制阻断）`,
+    )
+  }
+
+  const skippedSuffix =
+    state.skippedSiblingRefs > 0
+      ? `，跳过 ${state.skippedSiblingRefs} 条（缺失兄弟仓：${[...state.missingSiblingRepos].sort().join(', ')}）`
+      : ''
 
   return {
     name: '1. 相对与跨仓链接完整性',
-    status: resolveCheckStatus(failures, []),
-    summary: `共校验 ${checkedCount} 条相对/跨仓链接，发现 ${failures.length} 处断链`,
-    failures,
-    warnings: [],
+    status: resolveCheckStatus(state.failures, state.warnings),
+    summary: `共校验 ${checkedCount} 条相对/跨仓链接${skippedSuffix}，发现 ${state.failures.length} 处断链`,
+    failures: state.failures,
+    warnings: state.warnings,
   }
 }
 

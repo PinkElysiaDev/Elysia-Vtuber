@@ -1,23 +1,23 @@
 #!/usr/bin/env node
 /**
- * Hardened static AST capability consistency auditor (`check:capabilities`, `R3-N6` / `R4-N3`).
+ * Hardened static AST capability consistency auditor (`check:capabilities`, `R3-N6` / `R4-N3` / `R5`).
  *
  * Prevents fail-closed `UNKNOWN_CAPABILITY` regressions by verifying that:
- * 1. Every `requiredCapabilities` element across `packages/` and `plugins/` resolves via
- *    scope-aware static analysis (literals, template strings, concatenation, `const` & `let`
- *    bindings, property accesses on const objects, ternary branches, `||` / `??`, spreads,
- *    and `Object.freeze([...])`).
- * 2. Local variables bound to unanalyzable initializers (`const caps = buildCaps()`), shorthand
- *    properties referencing unanalyzable locals (`{ requiredCapabilities }`), and property
- *    accesses on non-parameter locals (`meta.requiredCapabilities`) all fail closed
- *    (`CAPABILITY/unanalyzable`) unless explicitly annotated with `check-capabilities: dynamic`.
- *    Only genuine enclosing function/method parameters (and their property accesses) count as
- *    transparent forwarding passthroughs.
- * 3. A capability ID counts as registered ONLY when passed to a **reachable**
- *    `registerCapability(...)` call using a file-local or explicitly imported catalog symbol
- *    (eliminating cross-file same-name collisions), a reachable tiered command registration
- *    (`{ requiredCapabilities, defaultTier }`), or a valid external `--manifest <path>` JSON file.
- * 4. Any missing or malformed `--manifest <path>` fails closed (`CAPABILITY/missing-manifest`).
+ * 1. Every `requiredCapabilities` write site across `packages/` and `plugins/` is inspected across
+ *    all 5 TypeScript shapes: object literal properties (direct, shorthand, computed `[KEY]`,
+ *    nested spreads), class property declarations, and property/element assignments.
+ * 2. Enclosing function/method parameter forwarding (direct `caps`, destructured `{ requiredCapabilities }`,
+ *    property access `meta.requiredCapabilities`, or local parameter aliases) is NOT blindly excused:
+ *    it is traced interprocedurally across same-file and cross-file ESM call sites. Uncalled
+ *    forwarding functions without explicit `check-capabilities: dynamic` fail closed.
+ * 3. A capability ID counts as registered ONLY via:
+ *    - a reachable `registerCapability(...)` call resolving its catalog symbol strictly through
+ *      nearest enclosing lexical scope (never merging same-file block-shadowed declarations) or
+ *      explicit ESM import/re-export edges;
+ *    - a reachable command registration call (`*.register(...)` / `*.registerCommand(...)`) passing
+ *      an object literal with both `requiredCapabilities` and `defaultTier` (floating objects never
+ *      self-certify registration);
+ *    - a valid external `--manifest <path>` JSON file (missing/malformed manifests fail closed).
  */
 
 import fs from 'node:fs'
@@ -34,6 +34,7 @@ const FIRST_LINE_OFFSET = 1
 const EXIT_OK = 0
 const EXIT_VIOLATION = 1
 const MAX_CONST_PASSES = 6
+const MAX_INTERPROCEDURAL_DEPTH = 8
 
 const SCAN_ROOT_DIRS = ['packages', 'plugins']
 const SOURCE_DIR_NAME = 'src'
@@ -43,6 +44,7 @@ const REQUIRED_CAPABILITIES_PROP = 'requiredCapabilities'
 const DEFAULT_TIER_PROP = 'defaultTier'
 const ID_PROP = 'id'
 const REGISTER_CAPABILITY_METHOD = 'registerCapability'
+const COMMAND_REGISTER_METHODS = new Set(['register', 'registerCommand'])
 const DYNAMIC_ALLOW_MARKER = 'check-capabilities: dynamic'
 const ITERATION_ARRAY_METHODS = new Set(['map', 'forEach', 'flatMap', 'filter'])
 const TS_IMPORT_EXTENSIONS = ['.ts', '.tsx', '.mts', '/index.ts', '/index.tsx', '/index.mts']
@@ -62,12 +64,21 @@ function getNodeLine(sourceFile, node) {
 }
 
 function hasDynamicAllowComment(sourceFile, node) {
+  if (node === undefined) return false
   const fullText = sourceFile.getFullText()
   const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line
   const lineStart = sourceFile.getPositionOfLineAndCharacter(line, 0)
   const prevLineStart = line > 0 ? sourceFile.getPositionOfLineAndCharacter(line - 1, 0) : lineStart
   const snippet = fullText.slice(prevLineStart, node.getEnd())
   return snippet.includes(DYNAMIC_ALLOW_MARKER)
+}
+
+function hasDynamicMarkerOnSink(sourceFile, expr, sinkNode) {
+  return (
+    hasDynamicAllowComment(sourceFile, expr) ||
+    hasDynamicAllowComment(sourceFile, sinkNode) ||
+    hasDynamicAllowComment(sourceFile, sinkNode?.parent)
+  )
 }
 
 function unwrapExpression(node) {
@@ -112,9 +123,29 @@ function discoverPackageSourceFiles(rootDir) {
   return files
 }
 
-function getPropertyKeyName(nameNode) {
+function getStaticPropertyKeyName(nameNode) {
   if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode)) return nameNode.text
   if (ts.isNoSubstitutionTemplateLiteral(nameNode)) return nameNode.text
+  return null
+}
+
+function resolvePropertyKeyName(nameNode, localBindings, globalStrings, globalObjects) {
+  const direct = getStaticPropertyKeyName(nameNode)
+  if (direct !== null) return direct
+  if (ts.isComputedPropertyName(nameNode)) {
+    const evaluated = tryEvalStringSet(
+      nameNode.expression,
+      localBindings,
+      globalStrings,
+      globalObjects,
+    )
+    if (evaluated.values.has(REQUIRED_CAPABILITIES_PROP)) {
+      return REQUIRED_CAPABILITIES_PROP
+    }
+    if (evaluated.values.size === 1) {
+      return [...evaluated.values][0] ?? null
+    }
+  }
   return null
 }
 
@@ -126,11 +157,14 @@ function hasPrivateModifier(node) {
   return Boolean(node.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.PrivateKeyword))
 }
 
-function readObjectProps(objLiteral) {
+function readObjectProps(objLiteral, localBindings, globalStrings, globalObjects) {
   const props = new Map()
   for (const prop of objLiteral.properties) {
     if (ts.isPropertyAssignment(prop)) {
-      const key = getPropertyKeyName(prop.name)
+      const key =
+        localBindings !== undefined
+          ? resolvePropertyKeyName(prop.name, localBindings, globalStrings, globalObjects)
+          : getStaticPropertyKeyName(prop.name)
       if (key !== null) props.set(key, prop.initializer)
     } else if (ts.isShorthandPropertyAssignment(prop)) {
       props.set(prop.name.text, prop.name)
@@ -169,47 +203,165 @@ function unwrapFrozenObject(expr) {
   return null
 }
 
-function collectBindingPatternNames(nameNode, out) {
-  if (ts.isIdentifier(nameNode)) {
-    out.add(nameNode.text)
-    return
-  }
-  if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
-    for (const element of nameNode.elements) {
-      if (ts.isBindingElement(element)) {
-        collectBindingPatternNames(element.name, out)
-      }
-    }
-  }
+function isFunctionLikeNode(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node)
+  )
 }
 
-function collectEnclosingParameterNames(node) {
-  const params = new Set()
-  let cursor = node.parent
+function getFunctionCallableInfo(fnNode, filePath) {
+  if (ts.isFunctionDeclaration(fnNode) && fnNode.name !== undefined) {
+    return { kind: 'function', filePath, name: fnNode.name.text }
+  }
+  if (
+    (ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode)) &&
+    fnNode.parent !== undefined &&
+    ts.isVariableDeclaration(fnNode.parent) &&
+    ts.isIdentifier(fnNode.parent.name)
+  ) {
+    return { kind: 'function', filePath, name: fnNode.parent.name.text }
+  }
+  if (ts.isMethodDeclaration(fnNode) && ts.isIdentifier(fnNode.name)) {
+    return { kind: 'method', filePath, name: fnNode.name.text }
+  }
+  return null
+}
+
+function findBindingPathInPattern(nameNode, targetName, prefix = []) {
+  if (ts.isIdentifier(nameNode)) {
+    return nameNode.text === targetName ? prefix : null
+  }
+  if (ts.isObjectBindingPattern(nameNode)) {
+    for (const element of nameNode.elements) {
+      if (!ts.isBindingElement(element)) continue
+      const propKey =
+        element.propertyName !== undefined
+          ? getStaticPropertyKeyName(element.propertyName)
+          : ts.isIdentifier(element.name)
+            ? element.name.text
+            : null
+      if (propKey === null) continue
+      const found = findBindingPathInPattern(element.name, targetName, [...prefix, propKey])
+      if (found !== null) return found
+    }
+  }
+  return null
+}
+
+function findEnclosingParameterBinding(startNode, identName) {
+  let cursor = startNode.parent
   while (cursor !== undefined) {
-    if (
-      ts.isFunctionDeclaration(cursor) ||
-      ts.isFunctionExpression(cursor) ||
-      ts.isArrowFunction(cursor) ||
-      ts.isMethodDeclaration(cursor) ||
-      ts.isConstructorDeclaration(cursor)
-    ) {
-      for (const param of cursor.parameters) {
-        collectBindingPatternNames(param.name, params)
+    if (isFunctionLikeNode(cursor)) {
+      for (let paramIndex = 0; paramIndex < cursor.parameters.length; paramIndex += 1) {
+        const param = cursor.parameters[paramIndex]
+        const propPath = findBindingPathInPattern(param.name, identName, [])
+        if (propPath !== null) {
+          return {
+            fnNode: cursor,
+            paramIndex,
+            propPath,
+            defaultInitializer: param.initializer,
+          }
+        }
       }
     }
     cursor = cursor.parent
   }
-  return params
+  return null
 }
 
-function getRootIdentifierName(expr) {
+function splitPropertyChain(expr) {
+  const parts = []
   let cursor = unwrapExpression(expr)
-  while (ts.isPropertyAccessExpression(cursor) || ts.isElementAccessExpression(cursor)) {
+  while (ts.isPropertyAccessExpression(cursor)) {
+    parts.unshift(cursor.name.text)
     cursor = unwrapExpression(cursor.expression)
   }
-  if (ts.isIdentifier(cursor)) return cursor.text
-  if (cursor.kind === ts.SyntaxKind.ThisKeyword) return 'this'
+  if (!ts.isIdentifier(cursor)) return null
+  return { rootName: cursor.text, trailingProps: parts }
+}
+
+function findLexicalDeclarationNode(usageNode, symbolName) {
+  let cursor = usageNode.parent
+  while (cursor !== undefined) {
+    const statements =
+      ts.isBlock(cursor) || ts.isSourceFile(cursor) || ts.isModuleBlock(cursor)
+        ? cursor.statements
+        : ts.isCaseClause(cursor) || ts.isDefaultClause(cursor)
+          ? cursor.statements
+          : null
+
+    if (statements !== null) {
+      for (const stmt of statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name) && decl.name.text === symbolName) {
+              return { kind: 'var', node: decl }
+            }
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === symbolName) {
+          return { kind: 'fn', node: stmt }
+        }
+      }
+    }
+    if (isFunctionLikeNode(cursor)) {
+      for (const param of cursor.parameters) {
+        if (findBindingPathInPattern(param.name, symbolName, []) !== null) {
+          return { kind: 'param', node: param, fnNode: cursor }
+        }
+      }
+    }
+    cursor = cursor.parent
+  }
+  return null
+}
+
+function findTopLevelDeclarationNode(sourceFile, symbolName) {
+  for (const stmt of sourceFile.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === symbolName) {
+          return { kind: 'var', node: decl }
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === symbolName) {
+      return { kind: 'fn', node: stmt }
+    }
+  }
+  return null
+}
+
+function resolveParameterForwardRef(expr, usageNode) {
+  const target = unwrapExpression(expr)
+  const chain = splitPropertyChain(target)
+  if (chain === null) return null
+
+  const lexical = findLexicalDeclarationNode(usageNode, chain.rootName)
+  if (lexical?.kind === 'param') {
+    const binding = findEnclosingParameterBinding(usageNode, chain.rootName)
+    if (binding === null) return null
+    return {
+      fnNode: binding.fnNode,
+      paramIndex: binding.paramIndex,
+      propPath: [...binding.propPath, ...chain.trailingProps],
+      defaultInitializer: binding.defaultInitializer,
+    }
+  }
+
+  // Follow a single local alias referencing an enclosing parameter (e.g. `const caps = meta.requiredCapabilities`).
+  if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
+    const innerRef = resolveParameterForwardRef(lexical.node.initializer, lexical.node)
+    if (innerRef !== null) {
+      return {
+        ...innerRef,
+        propPath: [...innerRef.propPath, ...chain.trailingProps],
+      }
+    }
+  }
   return null
 }
 
@@ -272,10 +424,8 @@ function collectFileValueBindings(sourceFile) {
   const objectBindings = new Map()
   const arrayBindings = new Map()
   const topFunctions = new Map()
-  const localDeclaredNames = new Set()
 
   const recordBinding = (name, expr) => {
-    localDeclaredNames.add(name)
     if (!varBindings.has(name)) varBindings.set(name, [])
     varBindings.get(name).push(expr)
     const obj = unwrapFrozenObject(expr)
@@ -285,11 +435,8 @@ function collectFileValueBindings(sourceFile) {
   }
 
   const visit = (node) => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-      localDeclaredNames.add(node.name.text)
-      if (node.initializer) {
-        recordBinding(node.name.text, node.initializer)
-      }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      recordBinding(node.name.text, node.initializer)
     } else if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -303,7 +450,7 @@ function collectFileValueBindings(sourceFile) {
   }
   visit(sourceFile)
 
-  return { varBindings, objectBindings, arrayBindings, topFunctions, localDeclaredNames }
+  return { varBindings, objectBindings, arrayBindings, topFunctions }
 }
 
 function tryEvalStringSet(expr, localBindings, globalStrings, globalObjects, visited = new Set()) {
@@ -349,8 +496,10 @@ function tryEvalStringSet(expr, localBindings, globalStrings, globalObjects, vis
       globalObjects,
       visited,
     )
-    const merged = new Set([...left.values, ...right.values])
-    return { values: merged, isUnanalyzable: left.isUnanalyzable || right.isUnanalyzable }
+    return {
+      values: new Set([...left.values, ...right.values]),
+      isUnanalyzable: left.isUnanalyzable || right.isUnanalyzable,
+    }
   }
   if (ts.isBinaryExpression(node)) {
     const op = node.operatorToken.kind
@@ -497,17 +646,13 @@ function resolveGlobalSymbols(parsedFiles) {
 
 function computeReachableUnits(sourceFile) {
   const topDeclMap = new Map()
-  const exportedDecls = new Set()
   const reachableNodes = new Set()
   const privateMethodsByClass = new Map()
 
   for (const stmt of sourceFile.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
       topDeclMap.set(stmt.name.text, stmt)
-      if (hasExportModifier(stmt)) {
-        exportedDecls.add(stmt.name.text)
-        reachableNodes.add(stmt)
-      }
+      if (hasExportModifier(stmt)) reachableNodes.add(stmt)
       continue
     }
     if (ts.isVariableStatement(stmt)) {
@@ -521,26 +666,18 @@ function computeReachableUnits(sourceFile) {
             ts.isFunctionExpression(unwrapExpression(decl.initializer)))
         ) {
           topDeclMap.set(decl.name.text, decl)
-          if (isExported) {
-            exportedDecls.add(decl.name.text)
-            reachableNodes.add(decl)
-          }
+          if (isExported) reachableNodes.add(decl)
         } else {
           hasFunctionOnlyDecl = false
         }
       }
-      if (!hasFunctionOnlyDecl || isExported) {
-        reachableNodes.add(stmt)
-      }
+      if (!hasFunctionOnlyDecl || isExported) reachableNodes.add(stmt)
       continue
     }
     if (ts.isClassDeclaration(stmt)) {
       if (stmt.name !== undefined) {
         topDeclMap.set(stmt.name.text, stmt)
-        if (hasExportModifier(stmt)) {
-          exportedDecls.add(stmt.name.text)
-          reachableNodes.add(stmt)
-        }
+        if (hasExportModifier(stmt)) reachableNodes.add(stmt)
       } else if (hasExportModifier(stmt)) {
         reachableNodes.add(stmt)
       }
@@ -555,10 +692,6 @@ function computeReachableUnits(sourceFile) {
         }
       }
       privateMethodsByClass.set(stmt, privMethods)
-      continue
-    }
-    if (ts.isExportAssignment(stmt) || ts.isExportDeclaration(stmt)) {
-      reachableNodes.add(stmt)
       continue
     }
     reachableNodes.add(stmt)
@@ -581,7 +714,6 @@ function computeReachableUnits(sourceFile) {
 
   const worklist = [...reachableNodes]
   const visitedWork = new Set()
-
   const enqueue = (node) => {
     if (visitedWork.has(node)) return
     visitedWork.add(node)
@@ -606,9 +738,7 @@ function computeReachableUnits(sourceFile) {
       }
       if (ts.isIdentifier(node)) {
         const target = topDeclMap.get(node.text)
-        if (target !== undefined && target !== current) {
-          enqueue(target)
-        }
+        if (target !== undefined && target !== current) enqueue(target)
       }
       if (
         enclosingClass !== null &&
@@ -665,7 +795,7 @@ function extractCapabilitySpecIdsFromNode(rootNode, bindings, globalStrings, glo
   const ids = new Set()
   const visit = (node) => {
     if (ts.isObjectLiteralExpression(node)) {
-      const props = readObjectProps(node)
+      const props = readObjectProps(node, bindings, globalStrings, globalObjects)
       const idExpr = props.get(ID_PROP)
       const defaultTierExpr = props.get(DEFAULT_TIER_PROP)
       if (idExpr !== undefined && defaultTierExpr !== undefined) {
@@ -681,68 +811,24 @@ function extractCapabilitySpecIdsFromNode(rootNode, bindings, globalStrings, glo
   return ids
 }
 
-function collectFileScopedCatalogs(parsedFiles, globalStrings, globalObjects) {
-  const catalogsByFile = new Map()
-
-  for (const parsed of parsedFiles) {
-    const fileMap = new Map()
-    for (const [name, exprs] of parsed.bindings.varBindings.entries()) {
-      for (const expr of exprs) {
-        const ids = extractCapabilitySpecIdsFromNode(
-          expr,
-          parsed.bindings,
-          globalStrings,
-          globalObjects,
-        )
-        if (ids.size > 0) {
-          if (!fileMap.has(name)) fileMap.set(name, new Set())
-          for (const id of ids) fileMap.get(name).add(id)
-        }
-      }
-    }
-    for (const [fnName, fnDecl] of parsed.bindings.topFunctions.entries()) {
-      const ids = extractCapabilitySpecIdsFromNode(
-        fnDecl,
-        parsed.bindings,
-        globalStrings,
-        globalObjects,
-      )
-      if (ids.size > 0) {
-        if (!fileMap.has(fnName)) fileMap.set(fnName, new Set())
-        for (const id of ids) fileMap.get(fnName).add(id)
-      }
-    }
-    catalogsByFile.set(parsed.filePath, fileMap)
-  }
-
-  return catalogsByFile
-}
-
-function resolveCatalogIdsForSymbol(
-  filePath,
-  symbolName,
-  catalogsByFile,
-  parsedByPath,
-  visited = new Set(),
-) {
-  const visitKey = `${filePath}::${symbolName}`
-  if (visited.has(visitKey)) return new Set()
-  visited.add(visitKey)
-
-  const localSet = catalogsByFile.get(filePath)?.get(symbolName)
-  if (localSet !== undefined && localSet.size > 0) {
-    return localSet
-  }
+function resolveImportedSymbolTarget(filePath, symbolName, parsedByPath, visited = new Set()) {
+  const key = `${filePath}::${symbolName}`
+  if (visited.has(key)) return null
+  visited.add(key)
 
   const parsed = parsedByPath.get(filePath)
-  if (parsed === undefined) return new Set()
+  if (parsed === undefined) return null
+
+  const localTop = findTopLevelDeclarationNode(parsed.sourceFile, symbolName)
+  if (localTop !== null) {
+    return { filePath, symbolName, decl: localTop, parsed }
+  }
 
   const imported = parsed.imports.namedImports.get(symbolName)
   if (imported !== undefined) {
-    return resolveCatalogIdsForSymbol(
+    return resolveImportedSymbolTarget(
       imported.sourceFile,
       imported.exportedName,
-      catalogsByFile,
       parsedByPath,
       visited,
     )
@@ -750,38 +836,83 @@ function resolveCatalogIdsForSymbol(
 
   const reExported = parsed.imports.reExports.get(symbolName)
   if (reExported !== undefined) {
-    return resolveCatalogIdsForSymbol(
+    return resolveImportedSymbolTarget(
       reExported.sourceFile,
       reExported.exportedName,
-      catalogsByFile,
       parsedByPath,
       visited,
     )
   }
 
   for (const starFile of parsed.imports.starReExportFiles) {
-    const resolved = resolveCatalogIdsForSymbol(
-      starFile,
-      symbolName,
-      catalogsByFile,
-      parsedByPath,
-      visited,
-    )
-    if (resolved.size > 0) return resolved
+    const resolved = resolveImportedSymbolTarget(starFile, symbolName, parsedByPath, visited)
+    if (resolved !== null) return resolved
   }
 
-  return new Set()
+  return null
+}
+
+function resolveLexicalCatalogIds(
+  usageNode,
+  symbolName,
+  filePath,
+  parsedByPath,
+  globalStrings,
+  globalObjects,
+) {
+  const parsed = parsedByPath.get(filePath)
+  if (parsed === undefined) return new Set()
+
+  // Strict lexical scope lookup first: never merge inner-block shadowed declarations into outer scope.
+  const localDecl = findLexicalDeclarationNode(usageNode, symbolName)
+  if (localDecl !== null) {
+    if (localDecl.kind === 'var' && localDecl.node.initializer !== undefined) {
+      return extractCapabilitySpecIdsFromNode(
+        localDecl.node.initializer,
+        parsed.bindings,
+        globalStrings,
+        globalObjects,
+      )
+    }
+    if (localDecl.kind === 'fn') {
+      return extractCapabilitySpecIdsFromNode(
+        localDecl.node,
+        parsed.bindings,
+        globalStrings,
+        globalObjects,
+      )
+    }
+    return new Set()
+  }
+
+  const imported = parsed.imports.namedImports.get(symbolName)
+  if (imported === undefined) return new Set()
+  const resolved = resolveImportedSymbolTarget(
+    imported.sourceFile,
+    imported.exportedName,
+    parsedByPath,
+  )
+  if (resolved === null) return new Set()
+  const targetNode =
+    resolved.decl.kind === 'var' ? resolved.decl.node.initializer : resolved.decl.node
+  if (targetNode === undefined) return new Set()
+  return extractCapabilitySpecIdsFromNode(
+    targetNode,
+    resolved.parsed.bindings,
+    globalStrings,
+    globalObjects,
+  )
 }
 
 function collectEnclosingCollectionsForArg(callNode, argIdentName) {
-  const collectionNames = new Set()
+  const collectionRefs = []
   let cursor = callNode.parent
   while (cursor !== undefined) {
     if (ts.isForOfStatement(cursor) && ts.isVariableDeclarationList(cursor.initializer)) {
       const decl = cursor.initializer.declarations[0]
       if (decl && ts.isIdentifier(decl.name) && decl.name.text === argIdentName) {
         const expr = unwrapExpression(cursor.expression)
-        if (ts.isIdentifier(expr)) collectionNames.add(expr.text)
+        if (ts.isIdentifier(expr)) collectionRefs.push({ name: expr.text, usageNode: expr })
       }
     }
     if (
@@ -794,36 +925,39 @@ function collectEnclosingCollectionsForArg(callNode, argIdentName) {
       ITERATION_ARRAY_METHODS.has(cursor.parent.expression.name.text)
     ) {
       const target = unwrapExpression(cursor.parent.expression.expression)
-      if (ts.isIdentifier(target)) collectionNames.add(target.text)
+      if (ts.isIdentifier(target)) collectionRefs.push({ name: target.text, usageNode: target })
     }
     cursor = cursor.parent
   }
-  return collectionNames
+  return collectionRefs
 }
 
-function collectTransitiveCollectionSources(seedNames, reachability) {
-  const resolvedNames = new Set(seedNames)
-  const queue = [...seedNames]
-  const paramIndexToFn = new Map()
-  const fnDeclsByName = new Map()
+function collectTransitiveCollectionSources(seedRefs, reachability) {
+  /** @type {Map<unknown, { name: string, usageNode: ts.Node }>} */
+  const resolvedRefs = new Map()
+  const queue = []
 
-  const addSource = (candidateName) => {
-    if (!resolvedNames.has(candidateName)) {
-      resolvedNames.add(candidateName)
-      queue.push(candidateName)
+  const addSource = (candidateName, usageNode) => {
+    const lexicalDecl = findLexicalDeclarationNode(usageNode, candidateName)
+    const key = lexicalDecl?.node ?? `symbol:${candidateName}`
+    if (!resolvedRefs.has(key)) {
+      resolvedRefs.set(key, { name: candidateName, usageNode })
+      queue.push({ name: candidateName, usageNode, lexicalDecl })
     }
   }
+
+  for (const seed of seedRefs) addSource(seed.name, seed.usageNode)
 
   const collectRefsFromExpr = (rawExpr) => {
     const expr = unwrapExpression(rawExpr)
     if (ts.isIdentifier(expr)) {
-      addSource(expr.text)
+      addSource(expr.text, expr)
       return
     }
     if (ts.isCallExpression(expr)) {
       const callee = unwrapExpression(expr.expression)
       if (ts.isIdentifier(callee)) {
-        addSource(callee.text)
+        addSource(callee.text, callee)
       } else if (
         ts.isPropertyAccessExpression(callee) &&
         callee.name.text === 'freeze' &&
@@ -840,6 +974,8 @@ function collectTransitiveCollectionSources(seedNames, reachability) {
     }
   }
 
+  const paramIndexToFn = new Map()
+  const fnDeclsByName = new Map()
   visitReachableAst(reachability, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name !== undefined) {
       fnDeclsByName.set(node.name.text, node)
@@ -854,27 +990,31 @@ function collectTransitiveCollectionSources(seedNames, reachability) {
   })
 
   while (queue.length > 0) {
-    const name = queue.pop()
-    const fnDecl = fnDeclsByName.get(name)
-    if (fnDecl !== undefined) {
+    const { name, lexicalDecl } = queue.pop()
+    if (lexicalDecl?.kind === 'var' && lexicalDecl.node.initializer !== undefined) {
+      collectRefsFromExpr(lexicalDecl.node.initializer)
+    } else if (lexicalDecl?.kind === 'fn') {
       const scanFnBody = (node) => {
         if (ts.isReturnStatement(node) && node.expression !== undefined) {
           collectRefsFromExpr(node.expression)
         }
         ts.forEachChild(node, scanFnBody)
       }
-      scanFnBody(fnDecl)
+      scanFnBody(lexicalDecl.node)
+    } else {
+      const fnDecl = fnDeclsByName.get(name)
+      if (fnDecl !== undefined) {
+        const scanFnBody = (node) => {
+          if (ts.isReturnStatement(node) && node.expression !== undefined) {
+            collectRefsFromExpr(node.expression)
+          }
+          ts.forEachChild(node, scanFnBody)
+        }
+        scanFnBody(fnDecl)
+      }
     }
 
     visitReachableAst(reachability, (node) => {
-      if (
-        ts.isVariableDeclaration(node) &&
-        ts.isIdentifier(node.name) &&
-        node.name.text === name &&
-        node.initializer
-      ) {
-        collectRefsFromExpr(node.initializer)
-      }
       if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
@@ -882,8 +1022,11 @@ function collectTransitiveCollectionSources(seedNames, reachability) {
         node.expression.expression.text === name &&
         node.expression.name.text === 'push'
       ) {
-        for (const arg of node.arguments) {
-          collectRefsFromExpr(ts.isSpreadElement(arg) ? arg.expression : arg)
+        const pushTargetDecl = findLexicalDeclarationNode(node.expression.expression, name)
+        if (lexicalDecl === null || pushTargetDecl?.node === lexicalDecl.node) {
+          for (const arg of node.arguments) {
+            collectRefsFromExpr(ts.isSpreadElement(arg) ? arg.expression : arg)
+          }
         }
       }
       const paramMetas = paramIndexToFn.get(name)
@@ -895,16 +1038,91 @@ function collectTransitiveCollectionSources(seedNames, reachability) {
         for (const paramMeta of paramMetas) {
           if (node.expression.text === paramMeta.fnName) {
             const argExpr = node.arguments[paramMeta.idx]
-            if (argExpr !== undefined) {
-              collectRefsFromExpr(argExpr)
-            }
+            if (argExpr !== undefined) collectRefsFromExpr(argExpr)
           }
         }
       }
     })
   }
 
-  return resolvedNames
+  return [...resolvedRefs.values()]
+}
+
+function buildCallSiteIndex(parsedFiles, parsedByPath) {
+  /** @type {Map<string, Array<{ callerFile: object, callNode: ts.CallExpression }>>} */
+  const callsByTarget = new Map()
+  const recordCall = (targetKey, callerFile, callNode) => {
+    if (!callsByTarget.has(targetKey)) callsByTarget.set(targetKey, [])
+    callsByTarget.get(targetKey).push({ callerFile, callNode })
+  }
+
+  for (const callerFile of parsedFiles) {
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapExpression(node.expression)
+        if (ts.isIdentifier(callee)) {
+          const localDecl = findLexicalDeclarationNode(callee, callee.text)
+          if (localDecl !== null) {
+            recordCall(`fn:${callerFile.filePath}::${callee.text}`, callerFile, node)
+          } else {
+            const target = resolveImportedSymbolTarget(
+              callerFile.filePath,
+              callee.text,
+              parsedByPath,
+            )
+            if (target !== null) {
+              recordCall(`fn:${target.filePath}::${target.symbolName}`, callerFile, node)
+            }
+          }
+        } else if (ts.isPropertyAccessExpression(callee)) {
+          recordCall(`method:${callerFile.filePath}::${callee.name.text}`, callerFile, node)
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(callerFile.sourceFile)
+  }
+
+  return callsByTarget
+}
+
+function resolvePropertyPathOnExpr(
+  rawExpr,
+  propPath,
+  callerFile,
+  globalStrings,
+  globalObjects,
+  visited = new Set(),
+) {
+  let cursor = unwrapExpression(rawExpr)
+  for (const propName of propPath) {
+    const objLiteral = unwrapFrozenObject(cursor)
+    if (objLiteral !== null) {
+      const props = readObjectProps(objLiteral, callerFile.bindings, globalStrings, globalObjects)
+      const next = props.get(propName)
+      if (next === undefined) return null
+      cursor = unwrapExpression(next)
+      continue
+    }
+    if (ts.isIdentifier(cursor)) {
+      const key = `${cursor.text}.${propName}`
+      if (visited.has(key)) return null
+      visited.add(key)
+      const lexical = findLexicalDeclarationNode(cursor, cursor.text)
+      if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
+        const initObj = unwrapFrozenObject(lexical.node.initializer)
+        if (initObj !== null) {
+          const props = readObjectProps(initObj, callerFile.bindings, globalStrings, globalObjects)
+          const next = props.get(propName)
+          if (next === undefined) return null
+          cursor = unwrapExpression(next)
+          continue
+        }
+      }
+    }
+    return null
+  }
+  return cursor
 }
 
 function tryResolveLocalObjectArrayProp(propAccess, bindings) {
@@ -914,53 +1132,30 @@ function tryResolveLocalObjectArrayProp(propAccess, bindings) {
   return propExpr ? unwrapFrozenArray(propExpr) : null
 }
 
-function isTransparentParameterForwarding(target, expr, bindings) {
-  const enclosingParams = collectEnclosingParameterNames(expr)
-  if (ts.isIdentifier(target)) {
-    // Only treat as transparent passthrough if it is a genuine enclosing function parameter
-    // and NOT shadowed by an unanalyzable local variable initializer in this file.
-    return enclosingParams.has(target.text) && !bindings.varBindings.has(target.text)
-  }
-  if (ts.isPropertyAccessExpression(target)) {
-    const rootName = getRootIdentifierName(target)
-    if (rootName === null) return false
-    if (rootName === 'this') return false
-    return enclosingParams.has(rootName) && !bindings.varBindings.has(rootName)
-  }
-  return false
-}
-
-function extractRequiredCapabilities(
-  expr,
-  sourceFile,
-  relFile,
-  bindings,
-  globalStrings,
-  globalObjects,
-) {
+function extractRequiredCapabilities(expr, sinkNode, parsedFile, context, depth = 0) {
+  const { sourceFile, relFile, bindings } = parsedFile
+  const { globalStrings, globalObjects } = context
   const target = unwrapExpression(expr)
   const line = getNodeLine(sourceFile, expr)
-  let arrayNode = unwrapFrozenArray(target)
 
+  if (hasDynamicMarkerOnSink(sourceFile, expr, sinkNode)) {
+    return { capabilities: [], unanalyzable: [] }
+  }
+
+  let arrayNode = unwrapFrozenArray(target)
   if (arrayNode === null && ts.isIdentifier(target)) {
-    const resolvedArray = bindings.arrayBindings.get(target.text)
-    if (resolvedArray !== undefined) {
-      arrayNode = resolvedArray
-    } else if (isTransparentParameterForwarding(target, expr, bindings)) {
-      return { capabilities: [], unanalyzable: [] }
+    const lexical = findLexicalDeclarationNode(target, target.text)
+    if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
+      arrayNode = unwrapFrozenArray(lexical.node.initializer)
     }
   } else if (arrayNode === null && ts.isPropertyAccessExpression(target)) {
-    const resolvedPropArray = tryResolveLocalObjectArrayProp(target, bindings)
-    if (resolvedPropArray !== null) {
-      arrayNode = resolvedPropArray
-    } else if (isTransparentParameterForwarding(target, expr, bindings)) {
-      return { capabilities: [], unanalyzable: [] }
-    }
+    arrayNode = tryResolveLocalObjectArrayProp(target, bindings)
   }
 
   if (arrayNode === null) {
-    if (hasDynamicAllowComment(sourceFile, expr)) {
-      return { capabilities: [], unanalyzable: [] }
+    const paramRef = resolveParameterForwardRef(target, expr)
+    if (paramRef !== null && depth < MAX_INTERPROCEDURAL_DEPTH) {
+      return resolveForwardedParameterAtCallSites(paramRef, expr, parsedFile, context, depth + 1)
     }
     return {
       capabilities: [],
@@ -974,28 +1169,38 @@ function extractRequiredCapabilities(
   const inspectElement = (element) => {
     if (ts.isSpreadElement(element)) {
       const spreadTarget = unwrapExpression(element.expression)
-      const spreadArray =
-        unwrapFrozenArray(spreadTarget) ??
-        (ts.isIdentifier(spreadTarget)
-          ? (bindings.arrayBindings.get(spreadTarget.text) ?? null)
-          : ts.isPropertyAccessExpression(spreadTarget)
-            ? tryResolveLocalObjectArrayProp(spreadTarget, bindings)
-            : null)
+      let spreadArray = unwrapFrozenArray(spreadTarget)
+      if (spreadArray === null && ts.isIdentifier(spreadTarget)) {
+        const lexical = findLexicalDeclarationNode(spreadTarget, spreadTarget.text)
+        if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
+          spreadArray = unwrapFrozenArray(lexical.node.initializer)
+        }
+      } else if (spreadArray === null && ts.isPropertyAccessExpression(spreadTarget)) {
+        spreadArray = tryResolveLocalObjectArrayProp(spreadTarget, bindings)
+      }
       if (spreadArray !== null) {
         for (const innerEl of spreadArray.elements) inspectElement(innerEl)
         return
       }
-      const isParamFallbackSpread =
+      if (hasDynamicAllowComment(sourceFile, element)) return
+
+      const candidateParamExpr =
         ts.isBinaryExpression(spreadTarget) &&
         (spreadTarget.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
-          spreadTarget.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
-        isTransparentParameterForwarding(unwrapExpression(spreadTarget.left), element, bindings)
-      if (
-        isTransparentParameterForwarding(spreadTarget, element, bindings) ||
-        isParamFallbackSpread ||
-        hasDynamicAllowComment(sourceFile, element) ||
-        hasDynamicAllowComment(sourceFile, expr)
-      ) {
+          spreadTarget.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+          ? unwrapExpression(spreadTarget.left)
+          : spreadTarget
+      const paramRef = resolveParameterForwardRef(candidateParamExpr, element)
+      if (paramRef !== null && depth < MAX_INTERPROCEDURAL_DEPTH) {
+        const forwarded = resolveForwardedParameterAtCallSites(
+          paramRef,
+          element,
+          parsedFile,
+          context,
+          depth + 1,
+        )
+        capabilities.push(...forwarded.capabilities)
+        unanalyzable.push(...forwarded.unanalyzable)
         return
       }
       unanalyzable.push({ file: relFile, line, snippet: element.getText(sourceFile) })
@@ -1007,9 +1212,7 @@ function extractRequiredCapabilities(
       if (val.length > 0) capabilities.push(val)
     }
     if (evaluated.isUnanalyzable) {
-      if (hasDynamicAllowComment(sourceFile, element) || hasDynamicAllowComment(sourceFile, expr)) {
-        return
-      }
+      if (hasDynamicAllowComment(sourceFile, element)) return
       unanalyzable.push({ file: relFile, line, snippet: element.getText(sourceFile) })
     }
   }
@@ -1021,104 +1224,222 @@ function extractRequiredCapabilities(
   return { capabilities, unanalyzable }
 }
 
-function collectCapabilitiesFromFile(
-  parsedFile,
-  globalStrings,
-  globalObjects,
-  catalogsByFile,
-  parsedByPath,
-  required,
-  unanalyzable,
-  registered,
-) {
-  const { filePath, sourceFile, relFile, bindings, reachability } = parsedFile
+function resolveForwardedParameterAtCallSites(paramRef, originExpr, parsedFile, context, depth) {
+  const { sourceFile, relFile, filePath } = parsedFile
+  const { globalStrings, globalObjects, callsByTarget } = context
+  const originLine = getNodeLine(sourceFile, originExpr)
+  const callable = getFunctionCallableInfo(paramRef.fnNode, filePath)
+  const targetKey =
+    callable === null
+      ? null
+      : `${callable.kind === 'method' ? 'method' : 'fn'}:${callable.filePath}::${callable.name}`
+  const callSites = targetKey !== null ? (callsByTarget.get(targetKey) ?? []) : []
 
-  // 1. Collect all `requiredCapabilities` declarations across the file.
-  const scanRequired = (node) => {
+  if (callSites.length === 0) {
+    // Fail-closed: uncalled parameter-forwarding helper without `check-capabilities: dynamic`
+    // cannot be statically proved safe (blocks M6c/M6d blind passthrough bypasses).
+    return {
+      capabilities: [],
+      unanalyzable: [{ file: relFile, line: originLine, snippet: originExpr.getText(sourceFile) }],
+    }
+  }
+
+  const capabilities = []
+  const unanalyzable = []
+
+  for (const { callerFile, callNode } of callSites) {
+    const rawArg = callNode.arguments[paramRef.paramIndex]
+    const argExpr = rawArg ?? paramRef.defaultInitializer
+    if (argExpr === undefined) continue
+
+    const effectiveFile = rawArg !== undefined ? callerFile : parsedFile
+    const resolvedExpr =
+      paramRef.propPath.length > 0
+        ? resolvePropertyPathOnExpr(
+            argExpr,
+            paramRef.propPath,
+            effectiveFile,
+            globalStrings,
+            globalObjects,
+          )
+        : argExpr
+
+    if (resolvedExpr === null) {
+      const argParamRef = resolveParameterForwardRef(argExpr, argExpr)
+      if (argParamRef !== null && depth < MAX_INTERPROCEDURAL_DEPTH) {
+        const chained = resolveForwardedParameterAtCallSites(
+          { ...argParamRef, propPath: [...argParamRef.propPath, ...paramRef.propPath] },
+          argExpr,
+          effectiveFile,
+          context,
+          depth + 1,
+        )
+        capabilities.push(...chained.capabilities)
+        unanalyzable.push(...chained.unanalyzable)
+      } else {
+        unanalyzable.push({
+          file: effectiveFile.relFile,
+          line: getNodeLine(effectiveFile.sourceFile, argExpr),
+          snippet: argExpr.getText(effectiveFile.sourceFile),
+        })
+      }
+      continue
+    }
+
+    const evaluated = extractRequiredCapabilities(
+      resolvedExpr,
+      callNode,
+      effectiveFile,
+      context,
+      depth,
+    )
+    capabilities.push(...evaluated.capabilities)
+    unanalyzable.push(...evaluated.unanalyzable)
+  }
+
+  return { capabilities, unanalyzable }
+}
+
+function collectRequiredSinksInFile(parsedFile, context) {
+  const { sourceFile, bindings } = parsedFile
+  const { globalStrings, globalObjects } = context
+  const sinks = []
+
+  const visit = (node) => {
     if (ts.isObjectLiteralExpression(node)) {
-      const props = readObjectProps(node)
-      const requiredCapsExpr = props.get(REQUIRED_CAPABILITIES_PROP)
-      if (requiredCapsExpr !== undefined) {
-        const extracted = extractRequiredCapabilities(
-          requiredCapsExpr,
-          sourceFile,
-          relFile,
+      for (const prop of node.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+          const key = resolvePropertyKeyName(prop.name, bindings, globalStrings, globalObjects)
+          if (key === REQUIRED_CAPABILITIES_PROP) {
+            sinks.push({ expr: prop.initializer, sinkNode: prop })
+          }
+        } else if (
+          ts.isShorthandPropertyAssignment(prop) &&
+          prop.name.text === REQUIRED_CAPABILITIES_PROP
+        ) {
+          sinks.push({ expr: prop.name, sinkNode: prop })
+        }
+      }
+    } else if (ts.isPropertyDeclaration(node) && node.initializer !== undefined) {
+      const key = resolvePropertyKeyName(node.name, bindings, globalStrings, globalObjects)
+      if (key === REQUIRED_CAPABILITIES_PROP) {
+        sinks.push({ expr: node.initializer, sinkNode: node })
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = unwrapExpression(node.left)
+      if (ts.isPropertyAccessExpression(lhs) && lhs.name.text === REQUIRED_CAPABILITIES_PROP) {
+        sinks.push({ expr: node.right, sinkNode: node })
+      } else if (ts.isElementAccessExpression(lhs) && lhs.argumentExpression !== undefined) {
+        const keyEval = tryEvalStringSet(
+          lhs.argumentExpression,
           bindings,
           globalStrings,
           globalObjects,
         )
-        const line = getNodeLine(sourceFile, requiredCapsExpr)
-        for (const cap of extracted.capabilities) {
-          required.push({ capability: cap, file: relFile, line })
-        }
-        for (const bad of extracted.unanalyzable) {
-          unanalyzable.push(bad)
+        if (keyEval.values.has(REQUIRED_CAPABILITIES_PROP)) {
+          sinks.push({ expr: node.right, sinkNode: node })
         }
       }
     }
-    ts.forEachChild(node, scanRequired)
+    ts.forEachChild(node, visit)
   }
-  scanRequired(sourceFile)
+  visit(sourceFile)
+  return sinks
+}
 
-  // 2. Collect ONLY reachable registrations (direct registerCapability calls, file-scoped or
-  //    explicitly imported catalog symbols, or reachable tiered command registrations).
+function isCommandRegistrationCall(callNode) {
+  const callee = unwrapExpression(callNode.expression)
+  return ts.isPropertyAccessExpression(callee) && COMMAND_REGISTER_METHODS.has(callee.name.text)
+}
+
+function collectCapabilitiesFromFile(parsedFile, context, required, unanalyzable, registered) {
+  const { filePath, sourceFile, relFile, bindings, reachability } = parsedFile
+  const { globalStrings, globalObjects, parsedByPath } = context
+
+  // 1. Collect all `requiredCapabilities` write sites across all 5 TypeScript shapes.
+  for (const { expr, sinkNode } of collectRequiredSinksInFile(parsedFile, context)) {
+    const extracted = extractRequiredCapabilities(expr, sinkNode, parsedFile, context)
+    const line = getNodeLine(sourceFile, expr)
+    for (const cap of extracted.capabilities) {
+      required.push({ capability: cap, file: relFile, line })
+    }
+    for (const bad of extracted.unanalyzable) {
+      unanalyzable.push(bad)
+    }
+  }
+
+  // 2. Collect ONLY reachable registrations:
+  //    (a) `registerCapability(...)` calls with strict lexical/import catalog resolution;
+  //    (b) tiered command specs passed directly to reachable `*.register(...)` / `*.registerCommand(...)`.
   visitReachableAst(reachability, (node) => {
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapExpression(node.expression)
-      if (
-        ts.isPropertyAccessExpression(callee) &&
-        callee.name.text === REGISTER_CAPABILITY_METHOD &&
-        node.arguments[0] !== undefined
-      ) {
-        const arg = unwrapExpression(node.arguments[0])
-        if (ts.isObjectLiteralExpression(arg)) {
-          const idExpr = readObjectProps(arg).get(ID_PROP)
-          if (idExpr !== undefined) {
-            const evaluated = tryEvalStringSet(idExpr, bindings, globalStrings, globalObjects)
-            for (const idVal of evaluated.values) {
-              if (idVal.length > 0) registered.add(idVal)
-            }
-          }
-        } else if (ts.isIdentifier(arg)) {
-          const directCatalog = resolveCatalogIdsForSymbol(
-            filePath,
-            arg.text,
-            catalogsByFile,
-            parsedByPath,
-          )
-          for (const id of directCatalog) registered.add(id)
+    if (!ts.isCallExpression(node) || node.arguments[0] === undefined) return
+    const callee = unwrapExpression(node.expression)
 
-          const seedCollections = collectEnclosingCollectionsForArg(node, arg.text)
-          const tracedSources = collectTransitiveCollectionSources(seedCollections, reachability)
-          for (const sourceName of tracedSources) {
-            const specs = resolveCatalogIdsForSymbol(
-              filePath,
-              sourceName,
-              catalogsByFile,
-              parsedByPath,
-            )
-            for (const id of specs) registered.add(id)
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === REGISTER_CAPABILITY_METHOD) {
+      const arg = unwrapExpression(node.arguments[0])
+      if (ts.isObjectLiteralExpression(arg)) {
+        const idExpr = readObjectProps(arg, bindings, globalStrings, globalObjects).get(ID_PROP)
+        if (idExpr !== undefined) {
+          const evaluated = tryEvalStringSet(idExpr, bindings, globalStrings, globalObjects)
+          for (const idVal of evaluated.values) {
+            if (idVal.length > 0) registered.add(idVal)
           }
         }
+      } else if (ts.isIdentifier(arg)) {
+        const directCatalog = resolveLexicalCatalogIds(
+          arg,
+          arg.text,
+          filePath,
+          parsedByPath,
+          globalStrings,
+          globalObjects,
+        )
+        for (const id of directCatalog) registered.add(id)
+
+        const seedRefs = collectEnclosingCollectionsForArg(node, arg.text)
+        const tracedSources = collectTransitiveCollectionSources(seedRefs, reachability)
+        for (const { name: sourceName, usageNode } of tracedSources) {
+          const specs = resolveLexicalCatalogIds(
+            usageNode,
+            sourceName,
+            filePath,
+            parsedByPath,
+            globalStrings,
+            globalObjects,
+          )
+          for (const id of specs) registered.add(id)
+        }
       }
+      return
     }
 
-    if (ts.isObjectLiteralExpression(node)) {
-      const props = readObjectProps(node)
+    if (isCommandRegistrationCall(node)) {
+      const arg = unwrapExpression(node.arguments[0])
+      const objLiteral =
+        unwrapFrozenObject(arg) ??
+        (ts.isIdentifier(arg)
+          ? (() => {
+              const decl = findLexicalDeclarationNode(arg, arg.text)
+              return decl?.kind === 'var' && decl.node.initializer !== undefined
+                ? unwrapFrozenObject(decl.node.initializer)
+                : null
+            })()
+          : null)
+      if (objLiteral === null) return
+      const props = readObjectProps(objLiteral, bindings, globalStrings, globalObjects)
       const defaultTierExpr = props.get(DEFAULT_TIER_PROP)
       const requiredCapsExpr = props.get(REQUIRED_CAPABILITIES_PROP)
       if (defaultTierExpr !== undefined && requiredCapsExpr !== undefined) {
         const extracted = extractRequiredCapabilities(
           requiredCapsExpr,
-          sourceFile,
-          relFile,
-          bindings,
-          globalStrings,
-          globalObjects,
+          objLiteral,
+          parsedFile,
+          context,
         )
-        for (const cap of extracted.capabilities) {
-          registered.add(cap)
-        }
+        for (const cap of extracted.capabilities) registered.add(cap)
       }
     }
   })
@@ -1198,9 +1519,10 @@ export function auditCapabilities(rootDir = DEFAULT_REPO_ROOT, options = {}) {
     }
   })
   const parsedByPath = new Map(parsedFiles.map((entry) => [entry.filePath, entry]))
-
   const { globalStrings, globalObjects } = resolveGlobalSymbols(parsedFiles)
-  const catalogsByFile = collectFileScopedCatalogs(parsedFiles, globalStrings, globalObjects)
+  const callsByTarget = buildCallSiteIndex(parsedFiles, parsedByPath)
+  const context = { globalStrings, globalObjects, parsedByPath, callsByTarget }
+
   const required = []
   const unanalyzable = []
   const { externalRegistered, manifestViolations } = loadExternalManifestCapabilities(
@@ -1210,16 +1532,7 @@ export function auditCapabilities(rootDir = DEFAULT_REPO_ROOT, options = {}) {
   const registered = new Set(externalRegistered)
 
   for (const parsedFile of parsedFiles) {
-    collectCapabilitiesFromFile(
-      parsedFile,
-      globalStrings,
-      globalObjects,
-      catalogsByFile,
-      parsedByPath,
-      required,
-      unanalyzable,
-      registered,
-    )
+    collectCapabilitiesFromFile(parsedFile, context, required, unanalyzable, registered)
   }
 
   const violations = [...manifestViolations]

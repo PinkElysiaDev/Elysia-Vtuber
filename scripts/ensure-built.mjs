@@ -1,23 +1,28 @@
 #!/usr/bin/env node
 /**
- * Fresh-clone, stale-dist, and cross-repository sibling build freshness guard.
+ * Fresh-clone, stale-dist, build-stamp, and cross-repository sibling build freshness guard.
  *
  * 1. Inspects all cross-repo `link:` / `file:` `@elysia-ai/*` sibling dependencies declared
  *    in this repository's root and workspace manifests:
  *    - Fails closed if a referenced sibling package directory is missing.
- *    - Fails closed if a sibling package's `dist/` outputs are missing or older than its `src/`
- *      (unless `--build-siblings` is passed, in which case stale sibling repos are built first).
+ *    - Fails closed if a sibling package's `dist/` outputs are missing, older than its inputs,
+ *      or drifted from its content-hash `.elysia-build-stamp.json` (unless `--build-siblings`
+ *      is passed, in which case stale sibling repos are built first).
  *    - For `file:` snapshot copies (where installed `node_modules` realpath differs from the
- *      sibling directory realpath), compares SHA-256 digests of every declared output artifact
- *      and fails closed on any snapshot drift (preventing silent false-green test runs).
+ *      sibling directory realpath), compares SHA-256 digests of `package.json` and every file
+ *      under `dist/**` (including detecting missing or extra stray files) and fails closed on
+ *      any snapshot drift.
  * 2. Inspects every buildable workspace package under `packages/*`, `plugins/*`, and `apps/*`.
- *    When any local package is missing declared `dist/` entry artifacts or has newer source /
- *    manifest timestamps than its build outputs, runs `pnpm run build` automatically.
+ *    When any local package is missing declared `dist/` entry artifacts, has a mismatched or
+ *    corrupt `.elysia-build-stamp.json` (catching timestamp-preserving edits, missing non-entry
+ *    chunks, or half-built dist directories), or has newer source/config timestamps than its
+ *    outputs, runs `pnpm run build` automatically and refreshes content-hash build stamps.
  *
  * Usage:
  *   node scripts/ensure-built.mjs
  *   node scripts/ensure-built.mjs --force
  *   node scripts/ensure-built.mjs --build-siblings
+ *   node scripts/ensure-built.mjs --write-stamps
  *   node scripts/ensure-built.mjs --root <workspace-dir>
  */
 
@@ -37,6 +42,7 @@ const EXIT_FAIL = 1
 
 const FORCE_FLAG = '--force'
 const BUILD_SIBLINGS_FLAG = '--build-siblings'
+const WRITE_STAMPS_FLAG = '--write-stamps'
 const ROOT_FLAG = '--root'
 const SKIP_ENV_VAR = 'ELYSIA_SKIP_ENSURE_BUILD'
 const SKIP_ENV_VALUE = '1'
@@ -57,15 +63,33 @@ const WORKSPACE_MANIFEST_FILENAME = 'pnpm-workspace.yaml'
 const NODE_MODULES_DIRNAME = 'node_modules'
 const SRC_DIRNAME = 'src'
 const DIST_DIRNAME = 'dist'
+const SCRIPTS_DIRNAME = 'scripts'
+const PATCHES_DIRNAME = 'patches'
 const TSBUILDINFO_SUFFIX = '.tsbuildinfo'
-const PACKAGE_ROOT_INPUT_FILES = [MANIFEST_FILENAME, 'index.html', 'vite.config.ts']
+const BUILD_STAMP_FILENAME = '.elysia-build-stamp.json'
+const BUILD_STAMP_VERSION = 1
+const PACKAGE_ROOT_INPUT_FILES = [
+  MANIFEST_FILENAME,
+  'tsconfig.json',
+  'tsconfig.build.json',
+  'tsdown.config.ts',
+  'tsdown.config.mjs',
+  'vite.config.ts',
+  'vite.config.mjs',
+  'index.html',
+]
 const MAX_REPORTED_REASONS = 5
 const SHA256_ALGORITHM = 'sha256'
+const MAX_REPO_ASCENT_DEPTH = 6
 
 const SIBLING_REPO_BUILD_ORDER = ['Elysia-AI', 'Elysia-Plugins', 'Elysia-Vtuber']
 
+function toPosix(rawPath) {
+  return rawPath.split(path.sep).join('/')
+}
+
 function formatRelPath(rootDir, filePath) {
-  return path.relative(rootDir, filePath).split(path.sep).join('/')
+  return toPosix(path.relative(rootDir, filePath))
 }
 
 function isPathInsideDir(candidatePath, dirPath) {
@@ -105,11 +129,11 @@ function collectFilesRecursively(dirPath, isIgnoredFile = null, collected = []) 
   return collected
 }
 
-function isTsBuildInfoFile(filename) {
-  return filename.endsWith(TSBUILDINFO_SUFFIX)
+function isIgnoredDistFile(filename) {
+  return filename.endsWith(TSBUILDINFO_SUFFIX) || filename === BUILD_STAMP_FILENAME
 }
 
-function collectPackageOutputPaths(pkgDir, manifest) {
+function collectPackageDeclaredTargets(pkgDir, manifest) {
   const declaredTargets = new Set()
   if (manifest.exports !== undefined) {
     collectStringTargets(manifest.exports, declaredTargets)
@@ -117,23 +141,80 @@ function collectPackageOutputPaths(pkgDir, manifest) {
   if (manifest.bin !== undefined) {
     collectStringTargets(manifest.bin, declaredTargets)
   }
-  if (declaredTargets.size > 0) {
-    return Array.from(declaredTargets, (target) => path.resolve(pkgDir, target))
-  }
-  return collectFilesRecursively(path.join(pkgDir, DIST_DIRNAME), isTsBuildInfoFile)
+  return Array.from(declaredTargets, (target) => path.resolve(pkgDir, target))
 }
 
-function findNewestInputMtimeMs(pkgDir) {
-  let newestMtimeMs = 0
+function collectPackageDistOutputs(pkgDir, manifest) {
+  const distDir = path.join(pkgDir, DIST_DIRNAME)
+  const declaredDistTargets = collectPackageDeclaredTargets(pkgDir, manifest).filter((absPath) =>
+    isPathInsideDir(absPath, distDir),
+  )
+  if (declaredDistTargets.length > 0) {
+    return declaredDistTargets
+  }
+  return collectFilesRecursively(distDir, isIgnoredDistFile)
+}
+
+function collectPackageInputFiles(pkgDir, repoRoot) {
+  const inputs = []
   for (const filename of PACKAGE_ROOT_INPUT_FILES) {
     const filePath = path.join(pkgDir, filename)
-    if (!fs.existsSync(filePath)) continue
-    newestMtimeMs = Math.max(newestMtimeMs, fs.statSync(filePath).mtimeMs)
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      inputs.push({ label: filename, filePath })
+    }
   }
+  for (const filePath of collectFilesRecursively(path.join(pkgDir, SRC_DIRNAME))) {
+    inputs.push({ label: formatRelPath(pkgDir, filePath), filePath })
+  }
+  for (const filePath of collectFilesRecursively(path.join(pkgDir, SCRIPTS_DIRNAME))) {
+    inputs.push({ label: formatRelPath(pkgDir, filePath), filePath })
+  }
+  const patchesDir = path.join(repoRoot, PATCHES_DIRNAME)
+  for (const filePath of collectFilesRecursively(patchesDir)) {
+    inputs.push({ label: `repo:${formatRelPath(repoRoot, filePath)}`, filePath })
+  }
+  inputs.sort((left, right) => left.label.localeCompare(right.label))
+  return inputs
+}
 
-  const srcFiles = collectFilesRecursively(path.join(pkgDir, SRC_DIRNAME))
-  for (const filePath of srcFiles) {
-    newestMtimeMs = Math.max(newestMtimeMs, fs.statSync(filePath).mtimeMs)
+function hashFileContents(filePath) {
+  return createHash(SHA256_ALGORITHM).update(fs.readFileSync(filePath)).digest('hex')
+}
+
+function computeInputsDigest(pkgDir, repoRoot) {
+  const hash = createHash(SHA256_ALGORITHM)
+  for (const item of collectPackageInputFiles(pkgDir, repoRoot)) {
+    hash.update(item.label)
+    hash.update('\0')
+    hash.update(fs.readFileSync(item.filePath))
+    hash.update('\n')
+  }
+  return hash.digest('hex')
+}
+
+function computeOutputsManifest(pkgDir) {
+  const distDir = path.join(pkgDir, DIST_DIRNAME)
+  const distFiles = collectFilesRecursively(distDir, isIgnoredDistFile)
+    .map((filePath) => ({ relPath: formatRelPath(pkgDir, filePath), filePath }))
+    .sort((left, right) => left.relPath.localeCompare(right.relPath))
+
+  const combinedHash = createHash(SHA256_ALGORITHM)
+  const files = {}
+  for (const entry of distFiles) {
+    const fileHash = hashFileContents(entry.filePath)
+    files[entry.relPath] = fileHash
+    combinedHash.update(entry.relPath)
+    combinedHash.update('\0')
+    combinedHash.update(fileHash)
+    combinedHash.update('\n')
+  }
+  return { files, digest: combinedHash.digest('hex'), count: distFiles.length }
+}
+
+function findNewestInputMtimeMs(pkgDir, repoRoot) {
+  let newestMtimeMs = 0
+  for (const item of collectPackageInputFiles(pkgDir, repoRoot)) {
+    newestMtimeMs = Math.max(newestMtimeMs, fs.statSync(item.filePath).mtimeMs)
   }
   return newestMtimeMs
 }
@@ -174,14 +255,100 @@ function discoverBuildablePackages(rootDir) {
   return packages
 }
 
+/**
+ * Write `.elysia-build-stamp.json` content-hash stamps into every built workspace package's
+ * `dist/` directory so subsequent freshness checks detect timestamp-preserving edits, deleted
+ * non-entry chunks, and half-built output trees.
+ *
+ * @param {string} [rootDir] - Absolute path to the workspace root directory.
+ * @returns {number} Number of package stamps written.
+ */
+export function writeWorkspaceBuildStamps(rootDir = DEFAULT_REPO_ROOT) {
+  let writtenCount = 0
+  for (const pkg of discoverBuildablePackages(rootDir)) {
+    const distDir = path.join(pkg.dir, DIST_DIRNAME)
+    if (!fs.existsSync(distDir) || !fs.statSync(distDir).isDirectory()) continue
+    const inputDigest = computeInputsDigest(pkg.dir, rootDir)
+    const outputs = computeOutputsManifest(pkg.dir)
+    if (outputs.count === 0) continue
+    const stampPath = path.join(distDir, BUILD_STAMP_FILENAME)
+    const payload = {
+      version: BUILD_STAMP_VERSION,
+      packageName: pkg.name,
+      inputDigest,
+      outputDigest: outputs.digest,
+      outputCount: outputs.count,
+    }
+    fs.writeFileSync(stampPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    writtenCount += 1
+  }
+  return writtenCount
+}
+
+function validateBuildStampIfPresent(pkg, baseDir) {
+  const stampPath = path.join(pkg.dir, DIST_DIRNAME, BUILD_STAMP_FILENAME)
+  if (!fs.existsSync(stampPath)) return { hasStamp: false, issue: null }
+
+  let stamp
+  try {
+    stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'))
+  } catch {
+    return { hasStamp: true, issue: { name: pkg.name, reason: 'corrupt .elysia-build-stamp.json' } }
+  }
+
+  if (
+    stamp === null ||
+    typeof stamp !== 'object' ||
+    stamp.version !== BUILD_STAMP_VERSION ||
+    typeof stamp.inputDigest !== 'string' ||
+    typeof stamp.outputDigest !== 'string'
+  ) {
+    return { hasStamp: true, issue: { name: pkg.name, reason: 'invalid build stamp schema' } }
+  }
+
+  const currentInputDigest = computeInputsDigest(pkg.dir, baseDir)
+  if (currentInputDigest !== stamp.inputDigest) {
+    return {
+      hasStamp: true,
+      issue: {
+        name: pkg.name,
+        reason: 'source or config content digest changed compared to build stamp',
+      },
+    }
+  }
+
+  const currentOutputs = computeOutputsManifest(pkg.dir)
+  if (currentOutputs.digest !== stamp.outputDigest) {
+    return {
+      hasStamp: true,
+      issue: {
+        name: pkg.name,
+        reason: 'dist/ artifacts incomplete or modified compared to build stamp',
+      },
+    }
+  }
+
+  return { hasStamp: true, issue: null }
+}
+
 function evaluatePackageBuildState(pkg, baseDir) {
-  const outputPaths = collectPackageOutputPaths(pkg.dir, pkg.manifest)
-  if (outputPaths.length === 0) {
+  const declaredTargets = collectPackageDeclaredTargets(pkg.dir, pkg.manifest)
+  for (const targetPath of declaredTargets) {
+    if (!fs.existsSync(targetPath)) {
+      return { name: pkg.name, reason: `missing ${formatRelPath(baseDir, targetPath)}` }
+    }
+    if (!fs.statSync(targetPath).isFile()) {
+      return { name: pkg.name, reason: `non-file artifact ${formatRelPath(baseDir, targetPath)}` }
+    }
+  }
+
+  const distOutputPaths = collectPackageDistOutputs(pkg.dir, pkg.manifest)
+  if (distOutputPaths.length === 0) {
     return { name: pkg.name, reason: `missing ${DIST_DIRNAME}/ artifacts` }
   }
 
   let oldestOutputMtimeMs = Number.POSITIVE_INFINITY
-  for (const outputPath of outputPaths) {
+  for (const outputPath of distOutputPaths) {
     if (!fs.existsSync(outputPath)) {
       return { name: pkg.name, reason: `missing ${formatRelPath(baseDir, outputPath)}` }
     }
@@ -192,7 +359,12 @@ function evaluatePackageBuildState(pkg, baseDir) {
     oldestOutputMtimeMs = Math.min(oldestOutputMtimeMs, stat.mtimeMs)
   }
 
-  const newestInputMtimeMs = findNewestInputMtimeMs(pkg.dir)
+  const stampCheck = validateBuildStampIfPresent(pkg, baseDir)
+  if (stampCheck.hasStamp) {
+    return stampCheck.issue
+  }
+
+  const newestInputMtimeMs = findNewestInputMtimeMs(pkg.dir, baseDir)
   if (newestInputMtimeMs > oldestOutputMtimeMs) {
     return { name: pkg.name, reason: 'source or manifest newer than dist output' }
   }
@@ -201,7 +373,7 @@ function evaluatePackageBuildState(pkg, baseDir) {
 
 function findEnclosingRepoRoot(pkgDir) {
   let cursor = path.resolve(pkgDir)
-  for (let depth = 0; depth < 6; depth += 1) {
+  for (let depth = 0; depth < MAX_REPO_ASCENT_DEPTH; depth += 1) {
     if (fs.existsSync(path.join(cursor, WORKSPACE_MANIFEST_FILENAME))) {
       return cursor
     }
@@ -210,10 +382,6 @@ function findEnclosingRepoRoot(pkgDir) {
     cursor = parent
   }
   return path.dirname(path.dirname(pkgDir))
-}
-
-function hashFileContents(filePath) {
-  return createHash(SHA256_ALGORITHM).update(fs.readFileSync(filePath)).digest('hex')
 }
 
 function resolveInstalledPackageDir(consumerDir, rootDir, depName) {
@@ -225,22 +393,35 @@ function resolveInstalledPackageDir(consumerDir, rootDir, depName) {
   return null
 }
 
-function compareFileSnapshotArtifacts(siblingDir, installedDir, outputPaths) {
-  for (const siblingFile of outputPaths) {
-    const relFromPkg = path.relative(siblingDir, siblingFile)
-    const installedFile = path.join(installedDir, relFromPkg)
-    if (!fs.existsSync(installedFile)) {
-      return `installed snapshot missing ${toPosix(relFromPkg)}`
-    }
-    if (hashFileContents(siblingFile) !== hashFileContents(installedFile)) {
-      return `installed file: snapshot drifted from sibling ${toPosix(relFromPkg)}`
+function compareFileSnapshotArtifacts(siblingDir, installedDir) {
+  const siblingManifestPath = path.join(siblingDir, MANIFEST_FILENAME)
+  const installedManifestPath = path.join(installedDir, MANIFEST_FILENAME)
+  if (fs.existsSync(siblingManifestPath) && fs.existsSync(installedManifestPath)) {
+    if (hashFileContents(siblingManifestPath) !== hashFileContents(installedManifestPath)) {
+      return `installed file: snapshot drifted from sibling ${MANIFEST_FILENAME}`
     }
   }
-  return null
-}
 
-function toPosix(rawPath) {
-  return rawPath.split(path.sep).join('/')
+  const siblingOutputs = computeOutputsManifest(siblingDir)
+  const installedOutputs = computeOutputsManifest(installedDir)
+
+  for (const [relPath, expectedHash] of Object.entries(siblingOutputs.files)) {
+    const installedHash = installedOutputs.files[relPath]
+    if (installedHash === undefined) {
+      return `installed snapshot missing ${relPath}`
+    }
+    if (installedHash !== expectedHash) {
+      return `installed file: snapshot drifted from sibling ${relPath}`
+    }
+  }
+
+  for (const installedRelPath of Object.keys(installedOutputs.files)) {
+    if (!(installedRelPath in siblingOutputs.files)) {
+      return `installed file: snapshot retains extra stale file ${installedRelPath}`
+    }
+  }
+
+  return null
 }
 
 function discoverExternalSiblingRefs(rootDir) {
@@ -346,8 +527,7 @@ export function findStaleSiblingDependencies(rootDir = DEFAULT_REPO_ROOT) {
     if (reportedSnapshotKeys.has(snapshotKey)) continue
     reportedSnapshotKeys.add(snapshotKey)
 
-    const outputPaths = collectPackageOutputPaths(ref.siblingDir, siblingManifest)
-    const driftReason = compareFileSnapshotArtifacts(ref.siblingDir, realInstalled, outputPaths)
+    const driftReason = compareFileSnapshotArtifacts(ref.siblingDir, realInstalled)
     if (driftReason !== null) {
       issues.push({
         name: ref.name,
@@ -409,7 +589,11 @@ function runWorkspaceBuild(rootDir, env) {
     console.error(`[ensure-built] Failed to invoke workspace build: ${result.error.message}`)
     return EXIT_FAIL
   }
-  return result.status ?? EXIT_FAIL
+  const exitCode = result.status ?? EXIT_FAIL
+  if (exitCode === EXIT_OK) {
+    writeWorkspaceBuildStamps(rootDir)
+  }
+  return exitCode
 }
 
 function sortSiblingRepoRoots(repoRoots) {
@@ -422,12 +606,22 @@ function sortSiblingRepoRoots(repoRoots) {
   })
 }
 
-function reportSiblingIssues(issues) {
+function reportSiblingIssues(issues, rootDir) {
   console.error(
     `[ensure-built] FAIL: ${issues.length} cross-repository sibling dependency issue(s) detected:`,
   )
   for (const issue of issues) {
     console.error(`  - [${issue.kind}] ${issue.name}: ${issue.reason}`)
+  }
+  const missingRepos = sortSiblingRepoRoots(
+    new Set(
+      issues.filter((item) => item.kind === 'missing-sibling').map((item) => item.siblingRepoRoot),
+    ),
+  )
+  if (missingRepos.length > 0) {
+    console.error(
+      `[ensure-built] Remediation: clone missing sibling repository (${missingRepos.map((dir) => path.basename(dir)).join(', ')}) alongside ${path.basename(rootDir)} or switch dependency mode ("pnpm run switch:semver").`,
+    )
   }
   const staleRepos = sortSiblingRepoRoots(
     new Set(
@@ -491,7 +685,7 @@ export function ensureWorkspaceBuilt(options = {}) {
   }
 
   if (siblingIssues.length > 0) {
-    reportSiblingIssues(siblingIssues)
+    reportSiblingIssues(siblingIssues, rootDir)
     return {
       status: 'sibling-stale',
       stalePackages: [],
@@ -518,19 +712,25 @@ export function ensureWorkspaceBuilt(options = {}) {
 function parseCliArgs(argv) {
   const isForce = argv.includes(FORCE_FLAG)
   const shouldBuildSiblings = argv.includes(BUILD_SIBLINGS_FLAG)
+  const shouldWriteStamps = argv.includes(WRITE_STAMPS_FLAG)
   const rootFlagIndex = argv.indexOf(ROOT_FLAG)
   const hasRootArg = rootFlagIndex !== NOT_FOUND_INDEX && rootFlagIndex + 1 < argv.length
   const rootDir = hasRootArg ? path.resolve(argv[rootFlagIndex + 1]) : DEFAULT_REPO_ROOT
-  return { rootDir, isForce, shouldBuildSiblings }
+  return { rootDir, isForce, shouldBuildSiblings, shouldWriteStamps }
 }
 
 const isMainModule =
   process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isMainModule) {
-  const { rootDir, isForce, shouldBuildSiblings } = parseCliArgs(
+  const { rootDir, isForce, shouldBuildSiblings, shouldWriteStamps } = parseCliArgs(
     process.argv.slice(CLI_ARGS_OFFSET),
   )
+  if (shouldWriteStamps) {
+    const count = writeWorkspaceBuildStamps(rootDir)
+    console.log(`[ensure-built] Wrote ${count} package build stamp(s).`)
+    process.exit(EXIT_OK)
+  }
   const outcome = ensureWorkspaceBuilt({ rootDir, isForce, shouldBuildSiblings })
   process.exit(outcome.exitCode)
 }

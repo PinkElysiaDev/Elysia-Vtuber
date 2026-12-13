@@ -10,17 +10,22 @@
  *   `Elysia-Plugins`, and `Elysia-Vtuber`
  * - `--mode=semver`: registry semver ranges (default `^0.1.0`) for npm publishing
  *
+ * Options:
+ * - `--sync-lockfile`: invoke `pnpm install --lockfile-only --no-frozen-lockfile` after applying
+ *   changes (skipped in `--dry-run` / `--check` mode)
+ *
  * Exit codes:
  * - `0`: Success (or `--check` found zero drift)
  * - `1`: Invalid CLI arguments or runtime error
  * - `2`: `--check` detected dependency mode drift
  *
  * Usage:
- *   node scripts/switch-dep-mode.mjs --mode=link [--root <repo-dir>] [--dry-run] [--check]
- *   node scripts/switch-dep-mode.mjs --mode=file [--root <repo-dir>] [--dry-run] [--check]
- *   node scripts/switch-dep-mode.mjs --mode=semver [--version ^0.1.0] [--root <repo-dir>] [--dry-run] [--check]
+ *   node scripts/switch-dep-mode.mjs --mode=link [--root <repo-dir>] [--dry-run] [--check] [--sync-lockfile]
+ *   node scripts/switch-dep-mode.mjs --mode=file [--root <repo-dir>] [--dry-run] [--check] [--sync-lockfile]
+ *   node scripts/switch-dep-mode.mjs --mode=semver [--version ^0.1.0] [--root <repo-dir>] [--dry-run] [--check] [--sync-lockfile]
  */
 
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +35,7 @@ const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, '..')
 
 const CLI_ARGS_OFFSET = 2
 const JSON_INDENT_SPACES = 2
+const MAX_REPO_ASCENT_DEPTH = 6
 
 export const EXIT_OK = 0
 export const EXIT_ERROR = 1
@@ -45,6 +51,7 @@ const FILE_PROTOCOL_PREFIX = 'file:'
 const LINK_PROTOCOL_PREFIX = 'link:'
 const WORKSPACE_PROTOCOL_SPEC = 'workspace:*'
 const MANIFEST_FILENAME = 'package.json'
+const WORKSPACE_MANIFEST_FILENAME = 'pnpm-workspace.yaml'
 const WORKSPACE_CONTAINERS = ['packages', 'plugins', 'apps']
 const DEPENDENCY_FIELDS = [
   'dependencies',
@@ -56,6 +63,14 @@ const DEPENDENCY_FIELDS = [
 const CORE_REPO_DIR = 'Elysia-AI'
 const PLUGINS_REPO_DIR = 'Elysia-Plugins'
 const VTUBER_REPO_DIR = 'Elysia-Vtuber'
+const KNOWN_REPO_DIR_NAMES = new Set([CORE_REPO_DIR, PLUGINS_REPO_DIR, VTUBER_REPO_DIR])
+
+const WINDOWS_PLATFORM = 'win32'
+const DEFAULT_WINDOWS_SHELL = 'cmd.exe'
+const WINDOWS_SHELL_FLAGS = ['/d', '/s', '/c']
+const WINDOWS_SYNC_LOCKFILE_CMD = 'pnpm.cmd install --lockfile-only --no-frozen-lockfile'
+const POSIX_PNPM_BIN = 'pnpm'
+const POSIX_SYNC_LOCKFILE_ARGS = ['install', '--lockfile-only', '--no-frozen-lockfile']
 
 /**
  * Authoritative package-to-(repo, relativeDir) registry across the 3-repository ecosystem.
@@ -105,6 +120,22 @@ function formatRelativeSpecifier(prefix, fromDir, toDir) {
   return `${prefix}${rel.startsWith('.') ? rel : `./${rel}`}`
 }
 
+function findEnclosingRepoRoot(startDir) {
+  let cursor = path.resolve(startDir)
+  for (let depth = 0; depth < MAX_REPO_ASCENT_DEPTH; depth += 1) {
+    if (
+      fs.existsSync(path.join(cursor, WORKSPACE_MANIFEST_FILENAME)) ||
+      KNOWN_REPO_DIR_NAMES.has(path.basename(cursor))
+    ) {
+      return cursor
+    }
+    const parent = path.dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return path.resolve(startDir)
+}
+
 function collectManifestPaths(rootDir) {
   const paths = []
   const rootManifest = path.join(rootDir, MANIFEST_FILENAME)
@@ -125,10 +156,10 @@ function collectManifestPaths(rootDir) {
   return paths
 }
 
-function discoverLocalPackageDirs(rootDir, manifestPaths) {
+function discoverLocalPackageDirs(repoRoot, manifestPaths) {
   const localByName = new Map()
   for (const manifestPath of manifestPaths) {
-    if (path.dirname(manifestPath) === rootDir) continue
+    if (path.dirname(manifestPath) === repoRoot) continue
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
     if (typeof manifest.name === 'string' && manifest.name.length > 0) {
       localByName.set(manifest.name, path.dirname(manifestPath))
@@ -141,7 +172,7 @@ function resolveTargetSpecifier(
   depName,
   field,
   manifestDir,
-  rootDir,
+  repoRoot,
   localByName,
   mode,
   semverRange,
@@ -155,14 +186,14 @@ function resolveTargetSpecifier(
   }
   const localTargetDir = localByName.get(depName)
   if (localTargetDir !== undefined) {
-    if (mode === MODE_LINK || manifestDir === rootDir) {
+    if (mode === MODE_LINK || manifestDir === repoRoot) {
       return WORKSPACE_PROTOCOL_SPEC
     }
     return formatRelativeSpecifier(FILE_PROTOCOL_PREFIX, manifestDir, localTargetDir)
   }
   const externalLocation = PACKAGE_LOCATIONS.get(depName)
   if (externalLocation === undefined) return null
-  const parentOfRepos = path.dirname(rootDir)
+  const parentOfRepos = path.dirname(repoRoot)
   const targetAbsDir = path.join(parentOfRepos, externalLocation.repo, externalLocation.relDir)
   const protocolPrefix = mode === MODE_LINK ? LINK_PROTOCOL_PREFIX : FILE_PROTOCOL_PREFIX
   return formatRelativeSpecifier(protocolPrefix, manifestDir, targetAbsDir)
@@ -171,11 +202,14 @@ function resolveTargetSpecifier(
 /**
  * Switch `@elysia-ai/*` dependency specifiers in a repository between `link`, `file`, and `semver` modes.
  *
+ * Correctly resolves enclosing repository roots even when `rootDir` points to a workspace subdirectory.
+ *
  * @param {{ rootDir?: string, mode: 'link' | 'file' | 'semver', semverRange?: string, dryRun?: boolean }} options
  * @returns {{ changedFiles: string[], changes: Array<{ file: string, field: string, dep: string, from: string, to: string }> }}
  */
 export function switchDependencyMode(options) {
   const rootDir = path.resolve(options.rootDir ?? DEFAULT_REPO_ROOT)
+  const repoRoot = findEnclosingRepoRoot(rootDir)
   const mode = options.mode
   const semverRange = options.semverRange ?? DEFAULT_SEMVER_RANGE
   const dryRun = options.dryRun === true
@@ -187,7 +221,8 @@ export function switchDependencyMode(options) {
   }
 
   const manifestPaths = collectManifestPaths(rootDir)
-  const localByName = discoverLocalPackageDirs(rootDir, manifestPaths)
+  const repoManifestPaths = repoRoot === rootDir ? manifestPaths : collectManifestPaths(repoRoot)
+  const localByName = discoverLocalPackageDirs(repoRoot, repoManifestPaths)
   const changedFiles = []
   const changes = []
 
@@ -207,7 +242,7 @@ export function switchDependencyMode(options) {
           depName,
           field,
           manifestDir,
-          rootDir,
+          repoRoot,
           localByName,
           mode,
           semverRange,
@@ -240,12 +275,33 @@ export function switchDependencyMode(options) {
   return { changedFiles, changes }
 }
 
+function runLockfileSync(repoRoot) {
+  const isWindows = process.platform === WINDOWS_PLATFORM
+  const result = isWindows
+    ? spawnSync(
+        process.env.ComSpec ?? DEFAULT_WINDOWS_SHELL,
+        [...WINDOWS_SHELL_FLAGS, WINDOWS_SYNC_LOCKFILE_CMD],
+        { cwd: repoRoot, env: process.env, stdio: 'inherit' },
+      )
+    : spawnSync(POSIX_PNPM_BIN, POSIX_SYNC_LOCKFILE_ARGS, {
+        cwd: repoRoot,
+        env: process.env,
+        stdio: 'inherit',
+      })
+  if (result.error) {
+    console.error(`[switch-dep-mode] Failed to sync lockfile: ${result.error.message}`)
+    return EXIT_ERROR
+  }
+  return result.status ?? EXIT_ERROR
+}
+
 function parseCliArgs(argv) {
   let rootDir = DEFAULT_REPO_ROOT
   let mode = null
   let semverRange = DEFAULT_SEMVER_RANGE
   let dryRun = false
   let checkOnly = false
+  let shouldSyncLockfile = false
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -269,10 +325,12 @@ function parseCliArgs(argv) {
     } else if (arg === '--check') {
       checkOnly = true
       dryRun = true
+    } else if (arg === '--sync-lockfile') {
+      shouldSyncLockfile = true
     }
   }
 
-  return { rootDir, mode, semverRange, dryRun, checkOnly }
+  return { rootDir, mode, semverRange, dryRun, checkOnly, shouldSyncLockfile }
 }
 
 /**
@@ -285,7 +343,7 @@ export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) 
   const parsed = parseCliArgs(argv)
   if (!VALID_MODES.has(parsed.mode)) {
     console.error(
-      'Usage: node scripts/switch-dep-mode.mjs --mode=link|file|semver [--version ^0.1.0] [--root <dir>] [--dry-run] [--check]',
+      'Usage: node scripts/switch-dep-mode.mjs --mode=link|file|semver [--version ^0.1.0] [--root <dir>] [--dry-run] [--check] [--sync-lockfile]',
     )
     return EXIT_ERROR
   }
@@ -310,7 +368,24 @@ export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) 
     console.log(`  ${change.file} (${change.field}) ${change.dep}: ${change.from} -> ${change.to}`)
   }
 
-  return parsed.checkOnly ? EXIT_DRIFT : EXIT_OK
+  if (parsed.checkOnly) {
+    return EXIT_DRIFT
+  }
+
+  if (!parsed.dryRun) {
+    if (parsed.shouldSyncLockfile) {
+      const repoRoot = findEnclosingRepoRoot(parsed.rootDir)
+      console.log(`[switch-dep-mode] Refreshing pnpm-lock.yaml in ${repoRoot}...`)
+      return runLockfileSync(repoRoot)
+    }
+    if (parsed.mode === MODE_SEMVER) {
+      console.warn(
+        '[switch-dep-mode] Reminder: manifests switched to semver; run "pnpm install --lockfile-only --no-frozen-lockfile" (or pass --sync-lockfile) to refresh pnpm-lock.yaml.',
+      )
+    }
+  }
+
+  return EXIT_OK
 }
 
 const isMainModule =
