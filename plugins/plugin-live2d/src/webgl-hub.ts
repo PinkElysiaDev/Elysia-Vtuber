@@ -7,7 +7,7 @@
  * AND/OR run as a standalone loopback HTTP/WS server when `ctx.webui` is absent.
  */
 
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
@@ -62,6 +62,10 @@ export const DEFAULT_LIVE2D_WS_INBOUND_BURST = 120
 export const DEFAULT_LIVE2D_WS_MAX_RATE_DROPS = 20
 
 const MS_PER_SECOND = 1_000
+const RATE_BUCKET_IDLE_TTL_MS = 5 * 60_000
+const MAX_TRACKED_RATE_BUCKETS = 256
+const TOKEN_FINGERPRINT_HEX_LENGTH = 16
+const IPV4_MAPPED_PREFIX = '::ffff:'
 
 /** Hard ceiling on simultaneous WebGL Live2D viewer WebSocket sessions. */
 export const MAX_LIVE2D_WS_CLIENTS = 32
@@ -150,12 +154,32 @@ export interface Live2dWebglHubOptions {
   readonly now?: () => number
 }
 
+interface SharedInboundRateBucket {
+  tokens: number
+  lastRefillMs: number
+  lastSeenMs: number
+}
+
 interface TrackedWsClient {
   readonly socket: WebSocket
+  readonly rateBucket: SharedInboundRateBucket
   slowDrops: number
-  inboundTokens: number
-  lastRefillMs: number
   rateLimitDrops: number
+}
+
+function normalizeRemoteAddress(rawAddress: string | undefined): string {
+  if (!rawAddress) return 'local'
+  return rawAddress.startsWith(IPV4_MAPPED_PREFIX)
+    ? rawAddress.slice(IPV4_MAPPED_PREFIX.length)
+    : rawAddress
+}
+
+function buildRateBucketKey(token: string, remoteAddress: string | undefined): string {
+  const tokenFingerprint = createHash('sha256')
+    .update(token)
+    .digest('hex')
+    .slice(0, TOKEN_FINGERPRINT_HEX_LENGTH)
+  return `${normalizeRemoteAddress(remoteAddress)}|${tokenFingerprint}`
 }
 
 function isTokenEqualTimingSafe(candidate: string, expected: string): boolean {
@@ -262,6 +286,7 @@ export class Live2dWebglHub {
   private readonly options: Live2dWebglHubOptions
   private readonly wsServer: WebSocketServer
   private readonly clients = new Set<TrackedWsClient>()
+  private readonly sharedRateBuckets = new Map<string, SharedInboundRateBucket>()
   private standaloneServer: Server | null = null
   private standaloneBoundPort = 0
   private standaloneHost = DEFAULT_LIVE2D_HOST
@@ -276,7 +301,9 @@ export class Live2dWebglHub {
         return false
       },
     })
-    this.wsServer.on('connection', (socket) => this.handleWsConnection(socket))
+    this.wsServer.on('connection', (socket, request?: IncomingMessage) =>
+      this.handleWsConnection(socket, request),
+    )
   }
 
   /** Number of currently connected browser/OBS WebGL viewer sockets. */
@@ -453,6 +480,7 @@ export class Live2dWebglHub {
       }
     }
     this.clients.clear()
+    this.sharedRateBuckets.clear()
 
     await new Promise<void>((resolveWs) => this.wsServer.close(() => resolveWs()))
     if (this.standaloneServer !== null) {
@@ -463,14 +491,41 @@ export class Live2dWebglHub {
     }
   }
 
-  private handleWsConnection(socket: WebSocket): void {
+  private getOrCreateRateBucket(request: IncomingMessage | undefined): SharedInboundRateBucket {
     const nowMs = this.now()
-    const burst = this.resolveInboundBurst()
+    for (const [key, bucket] of this.sharedRateBuckets) {
+      if (nowMs - bucket.lastSeenMs >= RATE_BUCKET_IDLE_TTL_MS) {
+        this.sharedRateBuckets.delete(key)
+      }
+    }
+
+    const remoteAddress = request?.socket?.remoteAddress
+    const key = buildRateBucketKey(this.options.token, remoteAddress)
+    const existing = this.sharedRateBuckets.get(key)
+    if (existing !== undefined) {
+      existing.lastSeenMs = nowMs
+      return existing
+    }
+
+    if (this.sharedRateBuckets.size >= MAX_TRACKED_RATE_BUCKETS) {
+      const oldestKey = this.sharedRateBuckets.keys().next().value
+      if (oldestKey !== undefined) this.sharedRateBuckets.delete(oldestKey)
+    }
+
+    const created: SharedInboundRateBucket = {
+      tokens: this.resolveInboundBurst(),
+      lastRefillMs: nowMs,
+      lastSeenMs: nowMs,
+    }
+    this.sharedRateBuckets.set(key, created)
+    return created
+  }
+
+  private handleWsConnection(socket: WebSocket, request?: IncomingMessage): void {
     const tracked: TrackedWsClient = {
       socket,
+      rateBucket: this.getOrCreateRateBucket(request),
       slowDrops: 0,
-      inboundTokens: burst,
-      lastRefillMs: nowMs,
       rateLimitDrops: 0,
     }
     this.clients.add(tracked)
@@ -520,16 +575,15 @@ export class Live2dWebglHub {
     const nowMs = this.now()
     const ratePerSec = this.resolveInboundRatePerSec()
     const burst = this.resolveInboundBurst()
-    const elapsedMs = Math.max(0, nowMs - client.lastRefillMs)
+    const bucket = client.rateBucket
+    bucket.lastSeenMs = nowMs
+    const elapsedMs = Math.max(0, nowMs - bucket.lastRefillMs)
     if (elapsedMs > 0) {
-      client.inboundTokens = Math.min(
-        burst,
-        client.inboundTokens + (elapsedMs / MS_PER_SECOND) * ratePerSec,
-      )
-      client.lastRefillMs = nowMs
+      bucket.tokens = Math.min(burst, bucket.tokens + (elapsedMs / MS_PER_SECOND) * ratePerSec)
+      bucket.lastRefillMs = nowMs
     }
-    if (client.inboundTokens >= 1) {
-      client.inboundTokens -= 1
+    if (bucket.tokens >= 1) {
+      bucket.tokens -= 1
       client.rateLimitDrops = 0
       return true
     }

@@ -99,6 +99,28 @@ describe('Live2dWebglHub per-socket inbound WebSocket rate limiter (R4-N11)', ()
       // Flooded frames must not have reached telemetry callback.
       expect(receivedTelemetry).toEqual([10, 20, 30, 60, 59])
       expect(hub.clientCount).toBe(0)
+
+      // Immediate reconnect from the same client without advancing time must NOT reset burst tokens (VT5).
+      const reconnectWs = new WebSocket(
+        `ws://127.0.0.1:${String(port)}/ws?token=ws-rate-limit-token`,
+        ['elysia-live2d'],
+      )
+      await new Promise<void>((resolve, reject) => {
+        reconnectWs.once('open', () => resolve())
+        reconnectWs.once('error', reject)
+      })
+      const reconnectClose = new Promise<number>((resolve) => {
+        reconnectWs.once('close', (code) => resolve(code))
+      })
+      for (let i = 0; i < 6; i += 1) {
+        if (reconnectWs.readyState === WebSocket.OPEN) {
+          reconnectWs.send(
+            JSON.stringify({ type: 'client.telemetry', fps: 77, backend: 'webgl-preview' }),
+          )
+        }
+      }
+      expect(await reconnectClose).toBe(LIVE2D_WS_CLOSE_POLICY_VIOLATION)
+      expect(receivedTelemetry).toEqual([10, 20, 30, 60, 59])
     } finally {
       await hub.close()
       await workspace.cleanup()
