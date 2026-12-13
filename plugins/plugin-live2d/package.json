@@ -55,5 +55,5 @@
   "devDependencies": {
     "@types/ws": "^8.18.2"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

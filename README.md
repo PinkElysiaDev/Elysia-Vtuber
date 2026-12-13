@@ -42,3 +42,7 @@ To switch between local `link:` sibling links and npm semver ranges (`^0.1.0`) f
 pnpm run switch:semver -- --dry-run
 pnpm run switch:link
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). Third-party native library notices are documented in [native/third_party/THIRD_PARTY_NOTICES.md](native/third_party/THIRD_PARTY_NOTICES.md).

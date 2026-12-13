@@ -62,5 +62,5 @@
     "vitest": "^4.1.12",
     "zod": "^4.6.7"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }
