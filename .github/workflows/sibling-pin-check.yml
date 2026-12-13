@@ -1,0 +1,43 @@
+name: Sibling Pin Freshness Check
+
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-sibling-pins:
+    name: Check sibling-refs.json Freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Elysia-Vtuber
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Compare sibling-refs.json against remote main HEADs
+        run: |
+          set +e
+          OUTPUT="$(node scripts/sync-sibling-refs.mjs --check --source=remote 2>&1)"
+          CODE=$?
+          set -e
+          echo "${OUTPUT}"
+          {
+            echo "### Sibling Pin Freshness Report"
+            echo ""
+            echo '```text'
+            echo "${OUTPUT}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${CODE}" -eq 2 ]; then
+            echo "::warning::Elysia-Vtuber/sibling-refs.json is behind sibling main. Run 'node scripts/sync-sibling-refs.mjs --write' to sync."
+            exit 2
+          fi
+          exit "${CODE}"

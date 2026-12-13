@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  repository_dispatch:
+    types: [sibling-updated]
   workflow_dispatch:
     inputs:
       core_ref:
@@ -30,15 +32,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout Elysia-Vtuber
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: Elysia-Vtuber
 
       - name: Resolve pinned sibling refs
         id: sibling-refs
         run: |
-          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
-          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          CORE_REF="${{ inputs.core_ref }}"
+          PLUGINS_REF="${{ inputs.plugins_ref }}"
           if [ -z "${CORE_REF}" ]; then
             CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
           fi
@@ -49,8 +51,20 @@ jobs:
           echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
           echo "Resolved sibling refs: Elysia-AI=${CORE_REF}, Elysia-Plugins=${PLUGINS_REF}"
 
+      - name: Report pinned sibling ref freshness (non-blocking notice)
+        working-directory: Elysia-Vtuber
+        run: |
+          node scripts/sync-sibling-refs.mjs --check --source=remote || {
+            code=$?
+            if [ "$code" -eq 2 ]; then
+              echo "::notice::sibling-refs.json is behind latest sibling main; run 'node scripts/sync-sibling-refs.mjs --write' to update pins."
+            else
+              echo "::warning::Unable to query remote sibling HEAD (exit=$code)"
+            fi
+          }
+
       - name: Checkout sibling Elysia-AI core
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
           ref: ${{ steps.sibling-refs.outputs.core_ref }}
@@ -58,7 +72,7 @@ jobs:
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
           ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
@@ -66,12 +80,12 @@ jobs:
           path: Elysia-Plugins
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: Elysia-Vtuber/package.json
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: pnpm
@@ -143,15 +157,15 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout Elysia-Vtuber
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: Elysia-Vtuber
 
       - name: Resolve pinned sibling refs
         id: sibling-refs
         run: |
-          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
-          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          CORE_REF="${{ inputs.core_ref }}"
+          PLUGINS_REF="${{ inputs.plugins_ref }}"
           if [ -z "${CORE_REF}" ]; then
             CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
           fi
@@ -162,7 +176,7 @@ jobs:
           echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout sibling Elysia-AI core
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
           ref: ${{ steps.sibling-refs.outputs.core_ref }}
@@ -170,7 +184,7 @@ jobs:
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
           ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
@@ -178,12 +192,12 @@ jobs:
           path: Elysia-Plugins
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: Elysia-Vtuber/package.json
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: pnpm
@@ -226,14 +240,14 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout Elysia-Vtuber
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install ffmpeg fallback on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -246,15 +260,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout Elysia-Vtuber
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: Elysia-Vtuber
 
       - name: Resolve pinned sibling refs
         id: sibling-refs
         run: |
-          CORE_REF="${{ inputs.core_ref || vars.ELYSIA_CORE_REF }}"
-          PLUGINS_REF="${{ inputs.plugins_ref || vars.ELYSIA_PLUGINS_REF }}"
+          CORE_REF="${{ inputs.core_ref }}"
+          PLUGINS_REF="${{ inputs.plugins_ref }}"
           if [ -z "${CORE_REF}" ]; then
             CORE_REF="$(node -e "const r = JSON.parse(require('node:fs').readFileSync('Elysia-Vtuber/sibling-refs.json', 'utf8')); if (!r['Elysia-AI']) process.exit(1); console.log(r['Elysia-AI'])")"
           fi
@@ -265,7 +279,7 @@ jobs:
           echo "plugins_ref=${PLUGINS_REF}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout sibling Elysia-AI core
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-AI
           ref: ${{ steps.sibling-refs.outputs.core_ref }}
@@ -273,7 +287,7 @@ jobs:
           path: Elysia-AI
 
       - name: Checkout sibling Elysia-Plugins
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/Elysia-Plugins
           ref: ${{ steps.sibling-refs.outputs.plugins_ref }}
@@ -281,12 +295,12 @@ jobs:
           path: Elysia-Plugins
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: Elysia-Vtuber/package.json
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: pnpm
