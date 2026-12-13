@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 option(ELYSIA_BUILD_AUDIO "Build elysia-audio-executor dual-bus native audio daemon" ON)
 option(ELYSIA_USE_MINIAUDIO "Enable miniaudio backend and multi-format audio decoders" ON)
 option(ELYSIA_BUILD_NATIVE_TESTS "Build native C++ unit tests" ON)
