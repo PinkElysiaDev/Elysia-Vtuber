@@ -206,7 +206,7 @@ jobs:
           ELYSIA_TEST_PG_URL: postgres://elysia:elysia_test@127.0.0.1:5432/elysia_test
         run: |
           REPORT_PATH="${RUNNER_TEMP}/pg-contract-vtuber-report.json"
-          pnpm run test:pg -- --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
+          pnpm run test:pg --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
           node --input-type=module -e "
             import fs from 'node:fs'
             const report = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
