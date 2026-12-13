@@ -10,7 +10,7 @@ import {
 } from '@elysia-ai/plugin-live-studio'
 import { createLive2dPlugin, type Live2dService } from '@elysia-ai/plugin-live2d'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
-import { expect, test } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
 
 const CONFIG_FILENAME = 'elysia.config.json'
 const LOOPBACK_HOST = '127.0.0.1'
@@ -230,6 +230,89 @@ async function startLiveServer(): Promise<ManagedServer> {
   }
 }
 
+interface WebglPixelProbeSummary {
+  readonly visibleCount: number
+  readonly distinctRgbCount: number
+}
+
+/**
+ * Sample a 5-point center + four-quadrant grid on `#live2d-canvas` via WebGL `readPixels`
+ * to verify non-empty alpha rendering and multi-color pixel fidelity.
+ */
+async function assertLive2dWebglRenderedPixels(
+  page: Page,
+  options: { readonly minVisiblePoints: number; readonly minDistinctRgbColors: number },
+): Promise<void> {
+  await expect
+    .poll(
+      async (): Promise<WebglPixelProbeSummary> =>
+        page
+          .evaluate(() => {
+            interface BrowserCanvasLike {
+              readonly width: number
+              readonly height: number
+              getContext(kind: string): {
+                readonly RGBA: number
+                readonly UNSIGNED_BYTE: number
+                readPixels(
+                  x: number,
+                  y: number,
+                  w: number,
+                  h: number,
+                  format: number,
+                  type: number,
+                  pixels: Uint8Array,
+                ): void
+              } | null
+            }
+            const doc = (
+              globalThis as unknown as {
+                readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
+              }
+            ).document
+            const el = doc?.getElementById('live2d-canvas') ?? null
+            if (!el || el.width === 0 || el.height === 0) {
+              return { visibleCount: 0, distinctRgbCount: 0 }
+            }
+            const gl = el.getContext('webgl2') ?? el.getContext('webgl')
+            if (!gl) {
+              return { visibleCount: 0, distinctRgbCount: 0 }
+            }
+            const samplePoints = [
+              [Math.floor(el.width * 0.5), Math.floor(el.height * 0.5)],
+              [Math.floor(el.width * 0.44), Math.floor(el.height * 0.44)],
+              [Math.floor(el.width * 0.56), Math.floor(el.height * 0.44)],
+              [Math.floor(el.width * 0.44), Math.floor(el.height * 0.56)],
+              [Math.floor(el.width * 0.56), Math.floor(el.height * 0.56)],
+            ] as const
+            let visibleCount = 0
+            const rgbBuckets = new Set<string>()
+            const px = new Uint8Array(4)
+            for (const [sx, sy] of samplePoints) {
+              gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+              const r = px[0] ?? 0
+              const g = px[1] ?? 0
+              const b = px[2] ?? 0
+              const a = px[3] ?? 0
+              if (a > 0) {
+                visibleCount += 1
+                // Quantize to 16-unit buckets to stay resilient against minor GPU filtering differences.
+                rgbBuckets.add(`${r >> 4},${g >> 4},${b >> 4}`)
+              }
+            }
+            return { visibleCount, distinctRgbCount: rgbBuckets.size }
+          })
+          .then((summary) => ({
+            ...summary,
+            ok:
+              summary.visibleCount >= options.minVisiblePoints &&
+              summary.distinctRgbCount >= options.minDistinctRgbColors,
+          })),
+      { timeout: 5_000 },
+    )
+    .toMatchObject({ ok: true })
+}
+
 test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
   let server: ManagedServer | null = null
 
@@ -291,53 +374,11 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     expect(loadedState.model.motions.some((motion) => motion.startsWith('Idle'))).toBe(true)
     expect(loadedState.assets?.textureRelPaths).toEqual(['demo/textures/atlas_00.png'])
 
-    // Sample multiple WebGL2 pixels across the rendered quad to confirm multi-quadrant textured draw.
-    await expect
-      .poll(
-        async () =>
-          page.evaluate(() => {
-            interface BrowserCanvasLike {
-              readonly width: number
-              readonly height: number
-              getContext(kind: string): {
-                readonly RGBA: number
-                readonly UNSIGNED_BYTE: number
-                readPixels(
-                  x: number,
-                  y: number,
-                  w: number,
-                  h: number,
-                  format: number,
-                  type: number,
-                  pixels: Uint8Array,
-                ): void
-              } | null
-            }
-            const doc = (
-              globalThis as unknown as {
-                readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
-              }
-            ).document
-            const el = doc?.getElementById('live2d-canvas') ?? null
-            if (!el || el.width === 0 || el.height === 0) return 0
-            const gl = el.getContext('webgl2') ?? el.getContext('webgl')
-            if (!gl) return 0
-            const samplePoints = [
-              [Math.floor(el.width * 0.5), Math.floor(el.height * 0.5)],
-              [Math.floor(el.width * 0.45), Math.floor(el.height * 0.45)],
-              [Math.floor(el.width * 0.55), Math.floor(el.height * 0.55)],
-            ] as const
-            let visibleCount = 0
-            const px = new Uint8Array(4)
-            for (const [sx, sy] of samplePoints) {
-              gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
-              if ((px[3] ?? 0) > 0) visibleCount += 1
-            }
-            return visibleCount
-          }),
-        { timeout: 5_000 },
-      )
-      .toBeGreaterThanOrEqual(3)
+    // Sample 5 WebGL2 points across all four quadrants to confirm textured multi-color draw (R3-N8).
+    await assertLive2dWebglRenderedPixels(page, {
+      minVisiblePoints: 5,
+      minDistinctRgbColors: 4,
+    })
 
     // Verify expression switching, motion playback, lip-sync, and moderated subtitle push.
     await live2d.setExpression('happy')
@@ -391,10 +432,39 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
       label: 'E2E Cubism Live2D Overlay',
       views: [OverlayViewKind.LIVE2D],
     })
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
     await page.goto(
       `${server.baseUrl}/overlay/live2d?token=${encodeURIComponent(issued.rawToken)}`,
       { waitUntil: 'domcontentloaded' },
     )
     await expect(page.locator('#backend-badge')).toHaveText('webgl-cubism', { timeout: 10_000 })
+    await assertLive2dWebglRenderedPixels(page, {
+      minVisiblePoints: 3,
+      minDistinctRgbColors: 2,
+    })
+
+    const state = live2d.getWebglState()
+    const firstExpression = state.model.expressions[0]
+    if (firstExpression !== undefined) {
+      await live2d.setExpression(firstExpression)
+      expect(live2d.getWebglState().model.currentExpression).toBe(firstExpression)
+    }
+    const firstMotion = state.model.motions[0]
+    if (firstMotion !== undefined) {
+      const [group, rawIndex] = firstMotion.split('/')
+      await live2d.playMotion(firstMotion, {
+        group: group ?? 'Idle',
+        index: Number.parseInt(rawIndex ?? '0', 10) || 0,
+      })
+      expect(live2d.getWebglState().activeMotion).toBe(firstMotion)
+    }
+
+    live2d.sendLipSync(0.85)
+    await live2d.showDisplay({ text: 'Live2D Cubism 完整档实测通过！', durationMs: 10_000 })
+    await expect(page.locator('#mouth-value')).toHaveText('85%')
+    await expect(page.locator('#subtitle')).toHaveText('Live2D Cubism 完整档实测通过！')
+    expect(pageErrors).toEqual([])
   })
 })
