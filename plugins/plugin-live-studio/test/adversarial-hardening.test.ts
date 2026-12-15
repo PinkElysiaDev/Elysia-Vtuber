@@ -928,6 +928,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     const registeredSlots: WebuiSlotRegistrationSeam[] = []
     const registeredApps: WebuiMcpAppRegistrationSeam[] = []
     const registeredRpcs = new Map<string, WebuiRpcMethodSpecSeam>()
+    const registeredTables: string[] = []
     const mountedPublicPaths: string[] = []
 
     class MockWebuiService extends Service implements WebuiServiceSeam {
@@ -956,6 +957,13 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
           registeredRpcs.delete(key)
         }
       }
+      registerExplorerTable(registration: { readonly table: string }) {
+        registeredTables.push(registration.table)
+        return () => {
+          const idx = registeredTables.indexOf(registration.table)
+          if (idx >= 0) registeredTables.splice(idx, 1)
+        }
+      }
       registerPublicApp(basePath: string) {
         mountedPublicPaths.push(basePath)
         return () => {
@@ -972,6 +980,10 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     await waitForCondition(() => registeredApps.length === 5 && registeredSlots.length === 5)
     expect(mountedPublicPaths).toEqual(['/overlay'])
     expect(registeredRpcs.has('liveStudio/interrupt')).toBe(true)
+    expect([...registeredTables].sort()).toEqual([
+      'live_studio__instant_rules',
+      'live_studio__overlay_tokens',
+    ])
 
     const expectedAppIds = STUDIO_WORKSPACE_DESCRIPTORS.map((d) => d.mcpAppId)
     expect(registeredApps.map((a) => a.appId)).toEqual(expectedAppIds)
@@ -1020,11 +1032,19 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     expect(stageJs).not.toContain("{ bus: 'music'")
     expect(stageJs).not.toContain("{ bus: 'voice'")
     expect(stageJs).not.toContain('audioState?.connected')
-    expect(stageJs).toContain('Array.isArray(devicesRes)')
+    expect(stageJs).toContain('Array.isArray(devicesRes?.items)')
+    expect(stageJs).toContain('status?.interactionLocked === true')
+
+    const stageApp = registeredApps.find((app) => app.appId === 'live-studio-stage-mixer')
+    expect(stageApp?.allowedRpcs).toContain('live2d/rendererUrl')
+    expect(stageApp?.allowedRpcs).not.toContain('live2d/applyWindow')
 
     const jukeboxApp = registeredApps.find((app) => app.appId === 'live-studio-jukebox')
     expect(jukeboxApp?.allowedRpcs).toContain('jukebox/updatePlaylist')
     expect(jukeboxApp?.allowedRpcs).toContain('jukebox/addPlaylistItem')
+    expect(jukeboxApp?.allowedRpcs).toContain('jukebox/reorderPlaylistItems')
+    expect(jukeboxApp?.allowedRpcs).toContain('jukebox/getMaskedSourceConfig')
+    expect(jukeboxApp?.allowedRpcs).toContain('jukebox/updateSourceConfig')
     expect(jukeboxApp?.allowedRpcs).not.toContain('jukebox/setIdlePlaylist')
 
     const jukeboxHtml = await readFile(path.join(assetRoot, 'jukebox', 'index.html'), 'utf8')
@@ -1106,25 +1126,16 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
       },
       activeMotion: '',
       mouthOpenY: 0.2,
-      transform: { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0 },
+      transform: { scale: 1, offsetX: 0, offsetY: 0 },
       stage: {
+        windX: 0,
         bgMode: 'transparent',
         bgColor: '#000000',
         bgAlpha: 0,
         bgImage: '',
         fpsOverlay: false,
-        gravity: 1,
-        windX: 0,
-        windY: 0,
       },
-      window: {
-        width: 800,
-        height: 900,
-        transparent: true,
-        alwaysOnTop: true,
-        clickThrough: false,
-        locked: true,
-      },
+      interactionLocked: true,
       subtitle: null,
       updatedAt: BASE_TIME_MS,
     }

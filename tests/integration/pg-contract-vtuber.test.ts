@@ -60,7 +60,6 @@ const SAMPLE_DURATION_MS = 215_000
 const SAMPLE_PRICE_FEN = 19_800
 const SAMPLE_PEAK_ONLINE = 320
 const SAMPLE_PRIORITY = 50
-const SAMPLE_DANMAKU_COUNT = 12
 const SAMPLE_OVERLAY_FONT_SIZE = 18
 const SHA256_HEX_LENGTH = 64
 const CREATE_TABLE_NAME_PATTERN =
@@ -121,8 +120,8 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       first_event_at: FIXED_TIMESTAMP_MS,
       last_event_at: FIXED_TIMESTAMP_MS,
       peak_online: SAMPLE_PEAK_ONLINE,
-      stats_json: encodeJsonbParameter({ danmaku: SAMPLE_DANMAKU_COUNT }),
       close_reason: BililiveCloseReason.MANUAL,
+      updated_at: FIXED_TIMESTAMP_MS,
     })
     .execute()
 
@@ -153,8 +152,6 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       like_count: 0,
       share_count: 0,
       enter_count: 1,
-      flag: 'normal',
-      note: '',
       updated_at: FIXED_TIMESTAMP_MS,
     })
     .execute()
@@ -165,7 +162,8 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
     .where('room_id', '=', '21452505')
     .where('user_id', '=', 'cas-user-1')
     .executeTakeFirstOrThrow()
-  expect(viewerRow.no).toBeGreaterThanOrEqual(1)
+  const viewerNo = Number(viewerRow.no)
+  expect(viewerNo).toBeGreaterThanOrEqual(1)
 
   const insertEventOnce = () =>
     biliDb
@@ -177,7 +175,7 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
         event_type: 'danmaku',
         dedupe_key: 'dedupe-1',
         user_id: 'cas-user-1',
-        viewer_no: viewerRow.no,
+        viewer_no: viewerNo,
         user_name: 'ViewerOne',
         is_admin: 0,
         is_anchor: 0,
@@ -203,10 +201,6 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       enabled: 1,
       loop_mode: JukeboxPlaylistLoopMode.CYCLE,
       sort_order: 0,
-      source: 'local',
-      ref: 'default',
-      item_count: 1,
-      last_resolved_at: FIXED_TIMESTAMP_MS,
       created_at: FIXED_TIMESTAMP_MS,
       updated_at: FIXED_TIMESTAMP_MS,
     })
@@ -243,9 +237,10 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       duration_ms: SAMPLE_DURATION_MS,
       cover_url: '',
       user_id: 'cas-user-1',
-      viewer_no: viewerRow.no,
+      viewer_no: viewerNo,
       user_name: 'ViewerOne',
       requested_at: FIXED_TIMESTAMP_MS,
+      updated_at: FIXED_TIMESTAMP_MS,
       is_idle: 0,
       state: JukeboxQueueItemState.PENDING,
     })
@@ -264,7 +259,6 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       reason: 'contract-test',
       created_by: 'admin',
       created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
     })
     .execute()
 
@@ -282,7 +276,7 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       duration_ms: SAMPLE_DURATION_MS,
       cover_url: '',
       user_id: 'cas-user-1',
-      viewer_no: viewerRow.no,
+      viewer_no: viewerNo,
       user_name: 'ViewerOne',
       is_idle: 0,
       requested_at: FIXED_TIMESTAMP_MS,
@@ -321,9 +315,11 @@ async function exerciseVtuberPluginTables(db: Kysely<DatabaseSchema>): Promise<v
       views_json: encodeJsonbParameter(['danmaku', 'subtitle']),
       style_json: encodeJsonbParameter({ fontSize: SAMPLE_OVERLAY_FONT_SIZE }),
       revoked: 0,
+      revoked_at: null,
       expires_at: null,
       last_used_at: null,
       created_at: FIXED_TIMESTAMP_MS,
+      updated_at: FIXED_TIMESTAMP_MS,
     })
     .execute()
 

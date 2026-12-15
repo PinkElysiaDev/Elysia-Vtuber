@@ -49,10 +49,6 @@ const GUARD_CAPTAIN_PRICE_FEN = 19_800
 const GLOBAL_COOLDOWN_MS = 5_000
 const USER_COOLDOWN_MS = 10_000
 const MAX_ZERO_TOKEN_LATENCY_MS = 50
-const EXPECTED_INDEX_NAMES = [
-  'idx_live_studio__overlay_tokens_active',
-  'idx_live_studio__rules_dispatch',
-] as const
 
 class StubDbConfigService extends Service implements ConfigService {
   static readonly provide = 'config' as const
@@ -417,7 +413,10 @@ describe('InstantRuleEngine zero-Token matching, cooldowns, ReDoS guard, and plu
         expect(stmt.toUpperCase()).not.toContain('REFERENCES')
       }
       if (dialect === DbDialect.POSTGRES) {
-        expect(statements.join('\n')).toContain('BIGINT')
+        const joined = statements.join('\n')
+        expect(joined).toContain('BIGINT')
+        expect(joined).toContain('SMALLINT')
+        expect(joined).toContain("JSONB NOT NULL DEFAULT '{}'::jsonb")
       }
     }
 
@@ -429,7 +428,7 @@ describe('InstantRuleEngine zero-Token matching, cooldowns, ReDoS guard, and plu
     const indexesResult = await sql<{ readonly name: string }>`
       SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_live_studio__%' ORDER BY name
     `.execute(kernel.root.db.kysely)
-    expect(indexesResult.rows.map((row) => row.name)).toEqual([...EXPECTED_INDEX_NAMES])
+    expect(indexesResult.rows).toHaveLength(0)
 
     // Verify CHECK constraint rejects invalid event_type
     await expect(

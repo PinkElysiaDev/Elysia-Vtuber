@@ -135,7 +135,7 @@ function renderBlocks(items) {
     const removeBtn = createElement('button', { type: 'button', className: 'danger', text: '删除' })
     removeBtn.addEventListener('click', async () => {
       try {
-        await bridge.callRpc('jukebox/removeBlock', { id: block.id })
+        await bridge.callRpc('jukebox/removeBlock', { ruleId: block.id })
         await refreshJukebox()
       } catch (error) {
         setStatus(`删除屏蔽失败: ${formatError(error)}`)
@@ -173,7 +173,7 @@ function renderPlaylists(items) {
     setIdleBtn.addEventListener('click', async () => {
       try {
         await bridge.callRpc('jukebox/updatePlaylist', {
-          id: pl.id,
+          playlistId: pl.id,
           kind: 'idle',
           enabled: true,
         })
@@ -186,7 +186,7 @@ function renderPlaylists(items) {
     const delBtn = createElement('button', { type: 'button', className: 'danger', text: '删除' })
     delBtn.addEventListener('click', async () => {
       try {
-        await bridge.callRpc('jukebox/deletePlaylist', { id: pl.id })
+        await bridge.callRpc('jukebox/deletePlaylist', { playlistId: pl.id })
         await refreshJukebox()
       } catch (error) {
         setStatus(`删除歌单失败: ${formatError(error)}`)
@@ -248,14 +248,14 @@ async function refreshJukebox() {
 
   try {
     const blocks = await bridge.callRpc('jukebox/listBlocks', {})
-    renderBlocks(Array.isArray(blocks) ? blocks : blocks?.items || [])
+    renderBlocks(Array.isArray(blocks?.items) ? blocks.items : [])
   } catch {
     renderBlocks([])
   }
 
   try {
     const playlists = await bridge.callRpc('jukebox/listPlaylists', {})
-    renderPlaylists(Array.isArray(playlists) ? playlists : playlists?.items || [])
+    renderPlaylists(Array.isArray(playlists?.items) ? playlists.items : [])
   } catch {
     renderPlaylists([])
   }
@@ -286,7 +286,7 @@ document.getElementById('btn-search')?.addEventListener('click', async () => {
   if (!query || !resultsEl) return
   try {
     const res = await bridge.callRpc('jukebox/search', { query })
-    const tracks = Array.isArray(res) ? res : Array.isArray(res?.tracks) ? res.tracks : []
+    const tracks = Array.isArray(res?.items) ? res.items : []
     if (tracks.length === 0) {
       resultsEl.replaceChildren(
         createElement('li', { className: 'studio-list-item', text: '未搜到匹配曲目' }),

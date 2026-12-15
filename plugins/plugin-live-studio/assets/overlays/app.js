@@ -60,11 +60,11 @@ function renderTokens(tokens) {
 
 async function refreshOverlays() {
   try {
-    const [tokens, stats] = await Promise.all([
+    const [tokensRes, stats] = await Promise.all([
       bridge.callRpc('liveStudio/listOverlayTokens', {}),
       bridge.callRpc('liveStudio/getStats', {}),
     ])
-    renderTokens(tokens)
+    renderTokens(Array.isArray(tokensRes?.items) ? tokensRes.items : [])
     if (statsEl) statsEl.textContent = `在线叠加层连接: ${String(stats?.connectedOverlays ?? 0)}`
     setStatus('叠加层令牌已同步')
   } catch (error) {

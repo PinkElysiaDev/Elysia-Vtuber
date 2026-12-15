@@ -471,7 +471,7 @@ describe('OBS read-only overlay authentication, allowedViews isolation, XSS prot
     expect(activeOverlayServer.connectedOverlays).toBe(0)
   })
 
-  it('registers all 5 borderless Studio workspace slots with deterministic hashes and typed liveStudio/* RPCs', () => {
+  it('registers all 5 borderless Studio workspace slots with deterministic hashes and typed liveStudio/* RPCs', async () => {
     const slotsFirst = buildStudioSlotRegistrations()
     const slotsSecond = buildStudioSlotRegistrations()
     expect(slotsFirst.map((slot) => slot.slotId)).toEqual([...EXPECTED_STUDIO_SLOT_IDS])
@@ -508,14 +508,14 @@ describe('OBS read-only overlay authentication, allowedViews isolation, XSS prot
       upsertInstantRule: async () => {
         throw new Error('stub')
       },
-      deleteInstantRule: async () => false,
+      deleteInstantRule: async () => true,
       listOverlayTokens: async () => [],
       issueOverlayToken: async () => ({ id: 'id', rawToken: 'otk_stub' }),
-      revokeOverlayToken: async () => false,
+      revokeOverlayToken: async () => true,
     })
 
     expect(registeredSlots).toHaveLength(5)
-    expect(registeredRpcs.length).toBeGreaterThanOrEqual(9)
+    expect(registeredRpcs.length).toBeGreaterThanOrEqual(10)
     expect(
       registeredRpcs
         .filter(
@@ -523,6 +523,32 @@ describe('OBS read-only overlay authentication, allowedViews isolation, XSS prot
         )
         .every((spec) => spec.access === 'owner'),
     ).toBe(true)
+
+    const findRpc = (method: string) => {
+      const found = registeredRpcs.find((spec) => spec.method === method)
+      if (found === undefined) throw new Error(`Missing RPC ${method}`)
+      return found
+    }
+
+    const rulesRes = await findRpc('listRules').handler(findRpc('listRules').input.parse(undefined))
+    expect(findRpc('listRules').output.parse(rulesRes)).toEqual({ items: [] })
+
+    const tokensRes = await findRpc('listOverlayTokens').handler(
+      findRpc('listOverlayTokens').input.parse(undefined),
+    )
+    expect(findRpc('listOverlayTokens').output.parse(tokensRes)).toEqual({ items: [] })
+
+    const deleteRes = await findRpc('deleteRule').handler({ id: 'r1' })
+    expect(findRpc('deleteRule').output.parse(deleteRes)).toEqual({ isDeleted: true })
+
+    const revokeRes = await findRpc('revokeOverlayToken').handler({ id: 't1' })
+    expect(findRpc('revokeOverlayToken').output.parse(revokeRes)).toEqual({ isRevoked: true })
+
+    // Unwired interrupt handlers MUST fail loudly instead of silently returning { ok: true }.
+    expect(() => findRpc('interrupt').handler({})).toThrow(/interrupt handler is not wired/i)
+    expect(() => findRpc('interrupt').handler({ roomId: '10001' })).toThrow(
+      /interrupt handler is not wired/i,
+    )
 
     disposeRpcs()
     disposeSlots()

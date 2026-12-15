@@ -387,25 +387,16 @@ function createOfflineLive2dSnapshot(nowMs: number): Live2dOverlayStateSeam {
     assets: null,
     activeMotion: '',
     mouthOpenY: 0,
-    transform: Object.freeze({ scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0 }),
+    transform: Object.freeze({ scale: 1, offsetX: 0, offsetY: 0 }),
     stage: Object.freeze({
+      windX: 0,
       bgMode: 'transparent',
       bgColor: '#000000',
       bgAlpha: 0,
       bgImage: '',
       fpsOverlay: false,
-      gravity: 1,
-      windX: 0,
-      windY: 0,
     }),
-    window: Object.freeze({
-      width: 800,
-      height: 900,
-      transparent: true,
-      alwaysOnTop: true,
-      clickThrough: false,
-      locked: true,
-    }),
+    interactionLocked: true,
     subtitle: null,
     updatedAt: nowMs,
   })
@@ -775,7 +766,7 @@ export class OverlayServer {
           ...this.live2dState,
           stage: frame.stage,
           transform: frame.transform,
-          window: frame.window,
+          interactionLocked: frame.interactionLocked,
           updatedAt: frame.updatedAt,
         })
         break

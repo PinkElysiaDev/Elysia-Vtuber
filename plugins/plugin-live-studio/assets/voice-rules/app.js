@@ -62,19 +62,22 @@ function renderRules(rules) {
 
 async function refreshVoiceRules() {
   try {
-    const rules = await bridge.callRpc('liveStudio/listRules', {})
-    renderRules(rules)
+    const rulesRes = await bridge.callRpc('liveStudio/listRules', {})
+    renderRules(Array.isArray(rulesRes?.items) ? rulesRes.items : [])
     setStatus('即时规则已同步')
   } catch (error) {
     setStatus(`加载规则失败: ${formatError(error)}`)
   }
 
   try {
-    const [channels, activeRes] = await Promise.all([
+    const [channelsRes, activeRes] = await Promise.all([
       bridge.callRpc('tts/listChannels', {}),
       bridge.callRpc('tts/getActiveChannel', {}),
     ])
-    renderChannels(channels, activeRes?.channelId ?? null)
+    renderChannels(
+      Array.isArray(channelsRes?.items) ? channelsRes.items : [],
+      activeRes?.channelId ?? null,
+    )
   } catch {
     renderChannels([], null)
   }

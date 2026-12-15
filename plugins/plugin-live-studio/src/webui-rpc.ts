@@ -4,7 +4,7 @@
  * Read-only diagnostics require `observer` access; rule/token/speech mutations require `owner`.
  */
 
-import type { Disposable } from '@elysia-ai/kernel'
+import { type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import {
   ALL_INSTANT_RULE_EVENT_TYPES,
@@ -23,20 +23,26 @@ const RPC_ACCESS_OBSERVER = 'observer' as const
 const RPC_ACCESS_OWNER = 'owner' as const
 const MIN_GUARD_LEVEL = 1
 const MAX_GUARD_LEVEL = 3
+const HTTP_STATUS_NOT_IMPLEMENTED = 501
+const INTERRUPT_UNAVAILABLE_ERROR_CODE = 'RUNTIME_LIVE_STUDIO_INTERRUPT_UNAVAILABLE'
 
-const EmptyRpcInputSchema = z.object({}).prefault({})
+const EmptyRpcInputSchema = z.object({}).strict().prefault({})
 
 const OverlayViewSchema = z.enum(ALL_OVERLAY_VIEWS as [string, ...string[]])
 const InstantRuleEventTypeSchema = z.enum(ALL_INSTANT_RULE_EVENT_TYPES as [string, ...string[]])
 
-const RuntimeStatsOutputSchema = z.object({
-  aiPaused: z.boolean(),
-  pendingBatchEvents: z.number().int().nonnegative(),
-  connectedOverlays: z.number().int().nonnegative(),
-})
+const RuntimeStatsOutputSchema = z
+  .object({
+    aiPaused: z.boolean(),
+    pendingBatchEvents: z.number().int().nonnegative(),
+    connectedOverlays: z.number().int().nonnegative(),
+  })
+  .strict()
 
 const PauseAiInputSchema = z.object({ paused: z.boolean() }).strict()
-const OkOutputSchema = z.object({ ok: z.boolean() }).strict()
+const OkOutputSchema = z.object({ ok: z.literal(true) }).strict()
+const IsDeletedOutputSchema = z.object({ isDeleted: z.boolean() }).strict()
+const IsRevokedOutputSchema = z.object({ isRevoked: z.boolean() }).strict()
 
 const TriggerManualSpeakInputSchema = z
   .object({
@@ -55,50 +61,64 @@ const InterruptInputSchema = z
   .strict()
   .prefault({})
 
-const InstantRuleMatchSchema = z.object({
-  minPriceFen: z.number().int().nonnegative().optional(),
-  minGuardLevel: z.number().int().min(MIN_GUARD_LEVEL).max(MAX_GUARD_LEVEL).optional(),
-  requireAdmin: z.boolean().optional(),
-  requireMedal: z.boolean().optional(),
-  keywords: z.array(z.string()).readonly().optional(),
-  regex: z.string().optional(),
-  regexIgnoreCase: z.boolean().optional(),
-})
+const InstantRuleMatchSchema = z
+  .object({
+    minPriceFen: z.number().int().nonnegative().optional(),
+    minGuardLevel: z.number().int().min(MIN_GUARD_LEVEL).max(MAX_GUARD_LEVEL).optional(),
+    requireAdmin: z.boolean().optional(),
+    requireMedal: z.boolean().optional(),
+    keywords: z.array(z.string()).readonly().optional(),
+    regex: z.string().optional(),
+    regexIgnoreCase: z.boolean().optional(),
+  })
+  .strict()
 
-const InstantRuleActionsSchema = z.object({
-  danmakuTemplate: z.string().optional(),
-  ttsTemplate: z.string().optional(),
-  subtitleTemplate: z.string().optional(),
-  emotion: z.string().optional(),
-  motion: z.string().optional(),
-  stopPropagation: z.boolean().optional(),
-})
+const InstantRuleActionsSchema = z
+  .object({
+    danmakuTemplate: z.string().optional(),
+    ttsTemplate: z.string().optional(),
+    subtitleTemplate: z.string().optional(),
+    emotion: z.string().optional(),
+    motion: z.string().optional(),
+    stopPropagation: z.boolean().optional(),
+  })
+  .strict()
 
-const UpsertRuleInputSchema = z.object({
-  id: z.string().optional(),
-  name: z.string().trim().min(1),
-  enabled: z.boolean().optional(),
-  priority: z.number().int().optional(),
-  eventType: InstantRuleEventTypeSchema,
-  match: InstantRuleMatchSchema.prefault({}),
-  actions: InstantRuleActionsSchema.prefault({}),
-  globalCooldownMs: z.number().int().nonnegative().optional(),
-  userCooldownMs: z.number().int().nonnegative().optional(),
-})
+const UpsertRuleInputSchema = z
+  .object({
+    id: z.string().optional(),
+    name: z.string().trim().min(1),
+    enabled: z.boolean().optional(),
+    priority: z.number().int().optional(),
+    eventType: InstantRuleEventTypeSchema,
+    match: InstantRuleMatchSchema.prefault({}),
+    actions: InstantRuleActionsSchema.prefault({}),
+    globalCooldownMs: z.number().int().nonnegative().optional(),
+    userCooldownMs: z.number().int().nonnegative().optional(),
+  })
+  .strict()
 
-const InstantRuleRecordOutputSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  enabled: z.boolean(),
-  priority: z.number().int(),
-  eventType: InstantRuleEventTypeSchema,
-  match: InstantRuleMatchSchema,
-  actions: InstantRuleActionsSchema,
-  globalCooldownMs: z.number().int().nonnegative(),
-  userCooldownMs: z.number().int().nonnegative(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-})
+const InstantRuleRecordOutputSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    enabled: z.boolean(),
+    priority: z.number().int(),
+    eventType: InstantRuleEventTypeSchema,
+    match: InstantRuleMatchSchema,
+    actions: InstantRuleActionsSchema,
+    globalCooldownMs: z.number().int().nonnegative(),
+    userCooldownMs: z.number().int().nonnegative(),
+    createdAt: z.number().int(),
+    updatedAt: z.number().int(),
+  })
+  .strict()
+
+const InstantRuleListOutputSchema = z
+  .object({
+    items: z.array(InstantRuleRecordOutputSchema),
+  })
+  .strict()
 
 const DeleteByIdInputSchema = z.object({ id: z.string().trim().min(1) }).strict()
 
@@ -111,21 +131,33 @@ const IssueOverlayTokenInputSchema = z
   })
   .strict()
 
-const IssuedOverlayTokenOutputSchema = z.object({
-  id: z.string(),
-  rawToken: z.string(),
-})
+const IssuedOverlayTokenOutputSchema = z
+  .object({
+    id: z.string(),
+    rawToken: z.string(),
+  })
+  .strict()
 
-const OverlayTokenRecordOutputSchema = z.object({
-  id: z.string(),
-  label: z.string(),
-  allowedViews: z.array(OverlayViewSchema).readonly(),
-  style: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).readonly(),
-  isRevoked: z.boolean(),
-  expiresAt: z.number().int().nullable(),
-  lastUsedAt: z.number().int().nullable(),
-  createdAt: z.number().int(),
-})
+const OverlayTokenRecordOutputSchema = z
+  .object({
+    id: z.string(),
+    label: z.string(),
+    allowedViews: z.array(OverlayViewSchema).readonly(),
+    style: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).readonly(),
+    isRevoked: z.boolean(),
+    revokedAt: z.number().int().nullable(),
+    expiresAt: z.number().int().nullable(),
+    lastUsedAt: z.number().int().nullable(),
+    createdAt: z.number().int(),
+    updatedAt: z.number().int(),
+  })
+  .strict()
+
+const OverlayTokenListOutputSchema = z
+  .object({
+    items: z.array(OverlayTokenRecordOutputSchema),
+  })
+  .strict()
 
 /**
  * Handlers bound by `LiveStudioService` to expose typed `liveStudio/*` control-plane RPCs.
@@ -166,8 +198,8 @@ function registerReadRpcs(
       access: RPC_ACCESS_OBSERVER,
       requiresServices: [LIVE_STUDIO_SERVICE_KEY],
       input: EmptyRpcInputSchema,
-      output: z.array(InstantRuleRecordOutputSchema),
-      handler: async () => [...(await handlers.listInstantRules())],
+      output: InstantRuleListOutputSchema,
+      handler: async () => ({ items: [...(await handlers.listInstantRules())] }),
     }),
     registerRpc({
       namespace: RPC_NAMESPACE_LIVE_STUDIO,
@@ -176,8 +208,8 @@ function registerReadRpcs(
       access: RPC_ACCESS_OBSERVER,
       requiresServices: [LIVE_STUDIO_SERVICE_KEY],
       input: EmptyRpcInputSchema,
-      output: z.array(OverlayTokenRecordOutputSchema),
-      handler: async () => [...(await handlers.listOverlayTokens())],
+      output: OverlayTokenListOutputSchema,
+      handler: async () => ({ items: [...(await handlers.listOverlayTokens())] }),
     }),
   ]
 }
@@ -224,9 +256,25 @@ function registerControlWriteRpcs(
       handler: (input) => {
         const roomId = input.roomId?.trim() ?? ''
         if (roomId.length > 0) {
-          handlers.interruptRoom?.(roomId)
+          if (handlers.interruptRoom === undefined) {
+            throw new ElysiaError({
+              code: INTERRUPT_UNAVAILABLE_ERROR_CODE,
+              domain: ErrorDomain.RUNTIME,
+              message: 'Room interrupt handler is not wired on this LiveStudio instance',
+              httpStatus: HTTP_STATUS_NOT_IMPLEMENTED,
+            })
+          }
+          handlers.interruptRoom(roomId)
         } else {
-          handlers.interruptAll?.()
+          if (handlers.interruptAll === undefined) {
+            throw new ElysiaError({
+              code: INTERRUPT_UNAVAILABLE_ERROR_CODE,
+              domain: ErrorDomain.RUNTIME,
+              message: 'Global interrupt handler is not wired on this LiveStudio instance',
+              httpStatus: HTTP_STATUS_NOT_IMPLEMENTED,
+            })
+          }
+          handlers.interruptAll()
         }
         return { ok: true }
       },
@@ -256,8 +304,8 @@ function registerRuleAndTokenWriteRpcs(
       access: RPC_ACCESS_OWNER,
       requiresServices: [LIVE_STUDIO_SERVICE_KEY],
       input: DeleteByIdInputSchema,
-      output: OkOutputSchema,
-      handler: async (input) => ({ ok: await handlers.deleteInstantRule(input.id) }),
+      output: IsDeletedOutputSchema,
+      handler: async (input) => ({ isDeleted: await handlers.deleteInstantRule(input.id) }),
     }),
     registerRpc({
       namespace: RPC_NAMESPACE_LIVE_STUDIO,
@@ -276,8 +324,8 @@ function registerRuleAndTokenWriteRpcs(
       access: RPC_ACCESS_OWNER,
       requiresServices: [LIVE_STUDIO_SERVICE_KEY],
       input: DeleteByIdInputSchema,
-      output: OkOutputSchema,
-      handler: async (input) => ({ ok: await handlers.revokeOverlayToken(input.id) }),
+      output: IsRevokedOutputSchema,
+      handler: async (input) => ({ isRevoked: await handlers.revokeOverlayToken(input.id) }),
     }),
   ]
 }

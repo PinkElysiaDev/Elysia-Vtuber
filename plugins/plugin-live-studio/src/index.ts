@@ -74,6 +74,7 @@ export {
   STAY_SILENT_TOOL_NAME,
   type TriggerManualSpeakParams,
   type TtsServiceSeam,
+  type WebuiExplorerTableRegistrationSeam,
   type WebuiMcpAppRegistrationSeam,
   type WebuiPublicAppOptionsSeam,
   type WebuiPublicAppUpgradeContextSeam,

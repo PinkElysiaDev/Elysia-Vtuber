@@ -196,67 +196,73 @@ export const LiveStudioInboundEventName = {
 /**
  * Synchronous Zod v4 schema for {@link LiveStudioPluginConfig} batcher tuning.
  */
-export const LiveStudioBatcherConfigSchema = z.object({
-  enabled: z.boolean().default(true),
-  quietMs: z
-    .number()
-    .int()
-    .min(MIN_BATCH_QUIET_MS)
-    .max(MAX_BATCH_QUIET_MS)
-    .default(DEFAULT_BATCH_QUIET_MS),
-  maxWaitMs: z
-    .number()
-    .int()
-    .min(MIN_BATCH_MAX_WAIT_MS)
-    .max(MAX_BATCH_MAX_WAIT_MS)
-    .default(DEFAULT_BATCH_MAX_WAIT_MS),
-  maxBatchEvents: z
-    .number()
-    .int()
-    .min(MIN_BATCH_EVENTS)
-    .max(MAX_BATCH_EVENTS)
-    .default(DEFAULT_MAX_BATCH_EVENTS),
-  highDensityThresholdPerMin: z
-    .number()
-    .int()
-    .min(MIN_HIGH_DENSITY_THRESHOLD_PER_MIN)
-    .default(DEFAULT_HIGH_DENSITY_THRESHOLD_PER_MIN),
-  highDensityMinIntervalMs: z
-    .number()
-    .int()
-    .min(MIN_HIGH_DENSITY_MIN_INTERVAL_MS)
-    .default(DEFAULT_HIGH_DENSITY_MIN_INTERVAL_MS),
-})
+export const LiveStudioBatcherConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    quietMs: z
+      .number()
+      .int()
+      .min(MIN_BATCH_QUIET_MS)
+      .max(MAX_BATCH_QUIET_MS)
+      .default(DEFAULT_BATCH_QUIET_MS),
+    maxWaitMs: z
+      .number()
+      .int()
+      .min(MIN_BATCH_MAX_WAIT_MS)
+      .max(MAX_BATCH_MAX_WAIT_MS)
+      .default(DEFAULT_BATCH_MAX_WAIT_MS),
+    maxBatchEvents: z
+      .number()
+      .int()
+      .min(MIN_BATCH_EVENTS)
+      .max(MAX_BATCH_EVENTS)
+      .default(DEFAULT_MAX_BATCH_EVENTS),
+    highDensityThresholdPerMin: z
+      .number()
+      .int()
+      .min(MIN_HIGH_DENSITY_THRESHOLD_PER_MIN)
+      .default(DEFAULT_HIGH_DENSITY_THRESHOLD_PER_MIN),
+    highDensityMinIntervalMs: z
+      .number()
+      .int()
+      .min(MIN_HIGH_DENSITY_MIN_INTERVAL_MS)
+      .default(DEFAULT_HIGH_DENSITY_MIN_INTERVAL_MS),
+  })
+  .strict()
 
 /**
  * Synchronous Zod v4 schema for tri-channel live output settings.
  */
-export const LiveStudioOutputConfigSchema = z.object({
-  enableDanmakuReply: z.boolean().default(true),
-  danmakuMaxChars: z
-    .number()
-    .int()
-    .min(MIN_DANMAKU_MAX_CHARS)
-    .max(MAX_DANMAKU_MAX_CHARS)
-    .default(DEFAULT_DANMAKU_MAX_CHARS),
-  enableTts: z.boolean().default(true),
-  enableLive2dEmotion: z.boolean().default(true),
-  enableSubtitleOverlay: z.boolean().default(true),
-  subtitleMinDurationMs: z
-    .number()
-    .int()
-    .min(MIN_SUBTITLE_MIN_DURATION_MS)
-    .default(DEFAULT_SUBTITLE_MIN_DURATION_MS),
-})
+export const LiveStudioOutputConfigSchema = z
+  .object({
+    enableDanmakuReply: z.boolean().default(true),
+    danmakuMaxChars: z
+      .number()
+      .int()
+      .min(MIN_DANMAKU_MAX_CHARS)
+      .max(MAX_DANMAKU_MAX_CHARS)
+      .default(DEFAULT_DANMAKU_MAX_CHARS),
+    enableTts: z.boolean().default(true),
+    enableLive2dEmotion: z.boolean().default(true),
+    enableSubtitleOverlay: z.boolean().default(true),
+    subtitleMinDurationMs: z
+      .number()
+      .int()
+      .min(MIN_SUBTITLE_MIN_DURATION_MS)
+      .default(DEFAULT_SUBTITLE_MIN_DURATION_MS),
+  })
+  .strict()
 
 /**
  * Synchronous Zod v4 schema for live persona and model override settings.
  */
-export const LiveStudioPersonaConfigSchema = z.object({
-  agentModelId: z.string().default(''),
-  systemPromptOverride: z.string().default(''),
-  ttsChannelOverride: z.string().nullable().default(null),
-})
+export const LiveStudioPersonaConfigSchema = z
+  .object({
+    agentModelId: z.string().default(''),
+    systemPromptOverride: z.string().default(''),
+    ttsChannelOverride: z.string().nullable().default(null),
+  })
+  .strict()
 
 /**
  * Authoritative synchronous Zod v4 plugin configuration schema for `@elysia-ai/plugin-live-studio`.
@@ -268,6 +274,7 @@ export const LiveStudioPluginConfig = z
     output: LiveStudioOutputConfigSchema.prefault({}),
     persona: LiveStudioPersonaConfigSchema.prefault({}),
   })
+  .strict()
   .prefault({})
 
 /** Validated configuration type inferred from {@link LiveStudioPluginConfig}. */
@@ -430,28 +437,16 @@ export interface Live2dOverlayStateSeam {
     readonly scale: number
     readonly offsetX: number
     readonly offsetY: number
-    readonly rotationDeg: number
   }
   readonly stage: {
+    readonly windX: number
     readonly bgMode: 'transparent' | 'color' | 'image'
     readonly bgColor: string
     readonly bgAlpha: number
     readonly bgImage: string
     readonly fpsOverlay: boolean
-    readonly gravity: number
-    readonly windX: number
-    readonly windY: number
   }
-  readonly window: {
-    readonly width: number
-    readonly height: number
-    readonly x?: number
-    readonly y?: number
-    readonly transparent: boolean
-    readonly alwaysOnTop: boolean
-    readonly clickThrough: boolean
-    readonly locked: boolean
-  }
+  readonly interactionLocked: boolean
   readonly subtitle: {
     readonly text: string
     readonly style: string
@@ -480,7 +475,7 @@ export type Live2dOverlayPushFrameSeam =
       readonly type: 'stage'
       readonly stage: Live2dOverlayStateSeam['stage']
       readonly transform: Live2dOverlayStateSeam['transform']
-      readonly window: Live2dOverlayStateSeam['window']
+      readonly interactionLocked: boolean
       readonly updatedAt: number
     }
 
@@ -613,6 +608,13 @@ export interface WebuiRpcMethodSpecSeam<TInput = unknown, TOutput = unknown> {
   readonly handler: (input: TInput) => Promise<TOutput> | TOutput
 }
 
+/** Structural Data Explorer table descriptor matching `WebuiService.registerExplorerTable(spec)`. */
+export interface WebuiExplorerTableRegistrationSeam {
+  readonly table: string
+  readonly defaultSortColumn: string
+  readonly defaultSortDirection?: 'asc' | 'desc'
+}
+
 /** Structural seam matching `ctx.webui` (`WebuiService`). */
 export interface WebuiServiceSeam {
   registerPublicApp?(
@@ -623,6 +625,7 @@ export interface WebuiServiceSeam {
   registerSlot?(slot: WebuiSlotRegistrationSeam): Disposable
   registerMcpApp?(app: WebuiMcpAppRegistrationSeam): Disposable
   registerRpc?<TInput, TOutput>(spec: WebuiRpcMethodSpecSeam<TInput, TOutput>): Disposable
+  registerExplorerTable?(registration: WebuiExplorerTableRegistrationSeam): Disposable
   broadcastVolatile?(topic: string, payload: unknown): void
 }
 

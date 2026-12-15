@@ -69,7 +69,6 @@ import {
 import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import {
   createTtsPlugin,
-  TtsAccessRole,
   TtsAudioFormat,
   TtsChannelKind,
   type TtsService,
@@ -826,30 +825,23 @@ async function mountAudioPlugin(
 }
 
 async function configureTtsTestChannels(tts: TtsService, ttsHttpUrl: string): Promise<void> {
-  const ownerActor = { role: TtsAccessRole.OWNER, userId: 'owner-admin' }
-  await tts.createChannel(
-    {
-      id: 'local-sovits',
-      name: 'Local GPT-SoVITS',
-      kind: TtsChannelKind.GPT_SOVITS,
-      endpoint: ttsHttpUrl,
-      format: TtsAudioFormat.WAV,
-      config: { voice: 'elysia', textLang: 'zh' },
-    },
-    ownerActor,
-  )
-  await tts.createChannel(
-    {
-      id: 'cloud-openai',
-      name: 'Cloud OpenAI Secret Ref',
-      kind: TtsChannelKind.OPENAI_SPEECH,
-      endpoint: 'https://api.openai.com/v1/audio/speech',
-      format: TtsAudioFormat.MP3,
-      config: { apiKey: `\${secret:${TTS_OPENAI_SECRET_KEY}}` },
-    },
-    ownerActor,
-  )
-  await tts.setActiveChannel('local-sovits', ownerActor)
+  await tts.createChannel({
+    id: 'local-sovits',
+    name: 'Local GPT-SoVITS',
+    kind: TtsChannelKind.GPT_SOVITS,
+    endpoint: ttsHttpUrl,
+    format: TtsAudioFormat.WAV,
+    config: { voice: 'elysia', textLang: 'zh' },
+  })
+  await tts.createChannel({
+    id: 'cloud-openai',
+    name: 'Cloud OpenAI Secret Ref',
+    kind: TtsChannelKind.OPENAI_SPEECH,
+    endpoint: 'https://api.openai.com/v1/audio/speech',
+    format: TtsAudioFormat.MP3,
+    config: { apiKey: `\${secret:${TTS_OPENAI_SECRET_KEY}}` },
+  })
+  await tts.setActiveChannel('local-sovits')
 }
 
 async function mountSharedVtuberPlugins(

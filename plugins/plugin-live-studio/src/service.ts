@@ -78,6 +78,7 @@ import {
   type LiveViewerInfo,
   type TriggerManualSpeakParams,
   type TtsServiceSeam,
+  type WebuiExplorerTableRegistrationSeam,
   type WebuiServiceSeam,
 } from './config.ts'
 import {
@@ -126,6 +127,19 @@ const SERVICE_KEY_LIVE2D = 'live2d'
 const SERVICE_KEY_TTS = 'tts'
 const SERVICE_KEY_JUKEBOX = 'jukebox'
 const SERVICE_KEY_WEBUI = 'webui'
+
+const LIVE_STUDIO_EXPLORER_TABLES: readonly WebuiExplorerTableRegistrationSeam[] = Object.freeze([
+  {
+    table: 'live_studio__instant_rules',
+    defaultSortColumn: 'priority',
+    defaultSortDirection: 'asc',
+  },
+  {
+    table: 'live_studio__overlay_tokens',
+    defaultSortColumn: 'created_at',
+    defaultSortDirection: 'desc',
+  },
+])
 
 type DynamicExactLiveEventName =
   (typeof LiveStudioInboundEventName)[keyof typeof LiveStudioInboundEventName]
@@ -391,6 +405,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private isServiceActive = false
   private lastAudioOverlayPushAt = 0
   private disposeAgentAddon: Disposable | null = null
+  private boundWebui: WebuiServiceSeam | null = null
   private disposeWebuiAddon: Disposable | null = null
   private disposeAudioAddon: Disposable | null = null
   private disposeLive2dAddon: Disposable | null = null
@@ -505,7 +520,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 
   /** @inheritdoc */
   async revokeOverlayToken(id: string): Promise<boolean> {
-    const isRevoked = await revokeOverlayTokenRecord(this.serviceCtx.db, id)
+    const isRevoked = await revokeOverlayTokenRecord(this.serviceCtx.db, id, this.now())
     if (isRevoked) {
       this.overlayServer.disconnectToken(id)
     }
@@ -1032,13 +1047,12 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   }
 
   private syncWebuiAddon(): void {
-    const webui = this.probeOptional<WebuiServiceSeam>(SERVICE_KEY_WEBUI)
-    if (webui === undefined) {
-      this.disposeWebuiAddon?.()
-      this.disposeWebuiAddon = null
-      return
-    }
-    if (this.disposeWebuiAddon !== null) return
+    const webui = this.probeOptional<WebuiServiceSeam>(SERVICE_KEY_WEBUI) ?? null
+    if (webui === this.boundWebui) return
+    this.disposeWebuiAddon?.()
+    this.disposeWebuiAddon = null
+    this.boundWebui = null
+    if (webui === null) return
 
     const disposers: Disposable[] = []
     if (typeof webui.registerPublicApp === 'function') {
@@ -1066,7 +1080,13 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         revokeOverlayToken: (id) => this.revokeOverlayToken(id),
       }),
     )
+    if (typeof webui.registerExplorerTable === 'function') {
+      for (const spec of LIVE_STUDIO_EXPLORER_TABLES) {
+        disposers.push(webui.registerExplorerTable(spec))
+      }
+    }
 
+    this.boundWebui = webui
     this.disposeWebuiAddon = () => {
       for (const dispose of disposers.splice(0).reverse()) {
         dispose()
@@ -1221,6 +1241,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     this.disposeAgentAddon = null
     this.disposeWebuiAddon?.()
     this.disposeWebuiAddon = null
+    this.boundWebui = null
     this.disposeAudioAddon?.()
     this.disposeAudioAddon = null
     this.disposeLive2dAddon?.()

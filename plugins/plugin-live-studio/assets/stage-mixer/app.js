@@ -57,7 +57,7 @@ function populateSelect(selectEl, items, emptyLabel) {
 async function refreshStageMixer() {
   try {
     const status = await bridge.callRpc('live2d/status', {})
-    isWindowLocked = status?.window?.locked === true
+    isWindowLocked = status?.interactionLocked === true
     if (l2dMeta) {
       l2dMeta.textContent = `连接=${String(status?.connected === true)} · 模型=${String(status?.model?.path || '未加载')} · FPS=${String(status?.model?.fps ?? 0)} · 锁定=${String(isWindowLocked)}`
     }
@@ -96,11 +96,7 @@ async function refreshStageMixer() {
 
   try {
     const devicesRes = await bridge.callRpc('audio/listDevices', {})
-    const devices = Array.isArray(devicesRes)
-      ? devicesRes
-      : Array.isArray(devicesRes?.devices)
-        ? devicesRes.devices
-        : []
+    const devices = Array.isArray(devicesRes?.items) ? devicesRes.items : []
     populateSelect(deviceSelect, devices, '默认输出设备')
   } catch {
     populateSelect(deviceSelect, [], '默认输出设备')

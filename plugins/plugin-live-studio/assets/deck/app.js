@@ -57,8 +57,8 @@ async function refreshDeck() {
   }
 
   try {
-    const rooms = await bridge.callRpc('bililive/getRooms', {})
-    renderRooms(rooms)
+    const roomsRes = await bridge.callRpc('bililive/getRooms', {})
+    renderRooms(Array.isArray(roomsRes?.items) ? roomsRes.items : [])
   } catch {
     renderRooms([])
   }

@@ -10,6 +10,8 @@ import {
   type DatabaseSchema,
   type DatabaseService,
   DbDialect,
+  type DialectColumnTypes,
+  getDialectColumnTypes,
   type PluginMigrationContext,
   type PluginMigrationDefinition,
 } from '@elysia-ai/database'
@@ -76,9 +78,11 @@ export interface LiveStudioOverlayTokensTable {
   views_json: string
   style_json: string
   revoked: number
+  revoked_at: number | null
   expires_at: number | null
   last_used_at: number | null
   created_at: number
+  updated_at: number
 }
 
 /**
@@ -155,69 +159,60 @@ export interface OverlayTokenRecord {
   readonly allowedViews: readonly OverlayViewKind[]
   readonly style: Readonly<Record<string, string | number | boolean>>
   readonly isRevoked: boolean
+  readonly revokedAt: number | null
   readonly expiresAt: number | null
   readonly lastUsedAt: number | null
   readonly createdAt: number
+  readonly updatedAt: number
 }
 
-interface DialectSqlTypes {
-  readonly bigInt: string
-}
-
-const DIALECT_SQL_TYPES: Readonly<Record<DbDialect, DialectSqlTypes>> = {
-  [DbDialect.SQLITE]: { bigInt: 'INTEGER' },
-  [DbDialect.POSTGRES]: { bigInt: 'BIGINT' },
-}
-
-function buildInstantRulesDdl(types: DialectSqlTypes): readonly string[] {
+function buildInstantRulesDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS live_studio__instant_rules (
       id                 TEXT PRIMARY KEY,
       name               TEXT NOT NULL,
-      enabled            INTEGER NOT NULL DEFAULT 1,
+      enabled            ${types.intBool} NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
       priority           INTEGER NOT NULL DEFAULT 100,
       event_type         TEXT NOT NULL CHECK (
         event_type IN ('danmaku', 'gift', 'superchat', 'guard', 'enter', 'follow', 'share', 'like', 'liveStart')
       ),
-      match_json         TEXT NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}',
-      actions_json       TEXT NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}',
-      global_cooldown_ms INTEGER NOT NULL DEFAULT 0,
-      user_cooldown_ms   INTEGER NOT NULL DEFAULT 0,
+      match_json         ${types.json} NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}'${types.jsonDefaultSuffix},
+      actions_json       ${types.json} NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}'${types.jsonDefaultSuffix},
+      global_cooldown_ms INTEGER NOT NULL DEFAULT 0 CHECK (global_cooldown_ms >= 0),
+      user_cooldown_ms   INTEGER NOT NULL DEFAULT 0 CHECK (user_cooldown_ms >= 0),
       created_at         ${types.bigInt} NOT NULL,
       updated_at         ${types.bigInt} NOT NULL
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_live_studio__rules_dispatch
-      ON live_studio__instant_rules(enabled, event_type, priority ASC)`,
   ]
 }
 
-function buildOverlayTokensDdl(types: DialectSqlTypes): readonly string[] {
+function buildOverlayTokensDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS live_studio__overlay_tokens (
       id           TEXT PRIMARY KEY,
       label        TEXT NOT NULL,
       token_hash   TEXT NOT NULL UNIQUE,
-      views_json   TEXT NOT NULL DEFAULT '${EMPTY_JSON_ARRAY}',
-      style_json   TEXT NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}',
-      revoked      INTEGER NOT NULL DEFAULT 0,
+      views_json   ${types.json} NOT NULL DEFAULT '${EMPTY_JSON_ARRAY}'${types.jsonDefaultSuffix},
+      style_json   ${types.json} NOT NULL DEFAULT '${EMPTY_JSON_OBJECT}'${types.jsonDefaultSuffix},
+      revoked      ${types.intBool} NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+      revoked_at   ${types.bigInt},
       expires_at   ${types.bigInt},
       last_used_at ${types.bigInt},
-      created_at   ${types.bigInt} NOT NULL
+      created_at   ${types.bigInt} NOT NULL,
+      updated_at   ${types.bigInt} NOT NULL
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_live_studio__overlay_tokens_active
-      ON live_studio__overlay_tokens(revoked, expires_at)`,
   ]
 }
 
 /**
  * Build SQLite and PostgreSQL compatible DDL statements for the 2 `live_studio__*` tables
- * and their 2 indexes with zero cross-domain foreign keys.
+ * with zero cross-domain foreign keys.
  *
  * @param dialect - Target SQL dialect (`sqlite` or `postgres`).
  * @returns Ordered DDL statements ready for execution.
  */
 export function buildLiveStudioDdlStatements(dialect: DbDialect): readonly string[] {
-  const types = DIALECT_SQL_TYPES[dialect]
+  const types = getDialectColumnTypes(dialect)
   return [...buildInstantRulesDdl(types), ...buildOverlayTokensDdl(types)]
 }
 
@@ -265,9 +260,13 @@ export function hashOverlayToken(rawToken: string): string {
   return createHash('sha256').update(rawToken, 'utf8').digest('hex')
 }
 
-function parseJsonObjectSafe<TResult extends object>(rawJson: string): TResult {
+function parseJsonObjectSafe<TResult extends object>(rawValue: unknown): TResult {
+  if (rawValue !== null && typeof rawValue === 'object' && !Array.isArray(rawValue)) {
+    return rawValue as TResult
+  }
+  if (typeof rawValue !== 'string') return {} as TResult
   try {
-    const parsed: unknown = JSON.parse(rawJson)
+    const parsed: unknown = JSON.parse(rawValue)
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as TResult
     }
@@ -277,18 +276,20 @@ function parseJsonObjectSafe<TResult extends object>(rawJson: string): TResult {
   return {} as TResult
 }
 
-function parseOverlayViewsJson(rawJson: string): readonly OverlayViewKind[] {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    if (!Array.isArray(parsed)) return Object.freeze([])
-    const valid = parsed.filter(
-      (item): item is OverlayViewKind =>
-        typeof item === 'string' && VALID_OVERLAY_VIEW_SET.has(item),
-    )
-    return Object.freeze([...new Set(valid)])
-  } catch {
-    return Object.freeze([])
+function parseOverlayViewsJson(rawValue: unknown): readonly OverlayViewKind[] {
+  let parsed: unknown = rawValue
+  if (typeof rawValue === 'string') {
+    try {
+      parsed = JSON.parse(rawValue)
+    } catch {
+      return Object.freeze([])
+    }
   }
+  if (!Array.isArray(parsed)) return Object.freeze([])
+  const valid = parsed.filter(
+    (item): item is OverlayViewKind => typeof item === 'string' && VALID_OVERLAY_VIEW_SET.has(item),
+  )
+  return Object.freeze([...new Set(valid)])
 }
 
 function mapInstantRuleRow(row: LiveStudioInstantRulesTable): InstantRuleRecord {
@@ -316,9 +317,11 @@ function mapOverlayTokenRow(row: LiveStudioOverlayTokensTable): OverlayTokenReco
       parseJsonObjectSafe<Record<string, string | number | boolean>>(row.style_json),
     ),
     isRevoked: Number(row.revoked) !== 0,
+    revokedAt: row.revoked_at !== null ? Number(row.revoked_at) : null,
     expiresAt: row.expires_at !== null ? Number(row.expires_at) : null,
     lastUsedAt: row.last_used_at !== null ? Number(row.last_used_at) : null,
     createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   })
 }
 
@@ -462,9 +465,11 @@ export async function issueOverlayTokenRecord(
       views_json: JSON.stringify(allowedViews),
       style_json: JSON.stringify(params.style ?? {}),
       revoked: 0,
+      revoked_at: null,
       expires_at: params.expiresAt ?? null,
       last_used_at: null,
       created_at: nowMs,
+      updated_at: nowMs,
     })
     .execute()
 
@@ -494,7 +499,7 @@ export async function touchOverlayTokenLastUsed(
 ): Promise<void> {
   await asLiveStudioDb(dbService.kysely)
     .updateTable('live_studio__overlay_tokens')
-    .set({ last_used_at: nowMs })
+    .set({ last_used_at: nowMs, updated_at: nowMs })
     .where('id', '=', id)
     .execute()
 }
@@ -542,7 +547,7 @@ export async function verifyOverlayTokenRecord(
 
   if (options.shouldTouchLastUsed !== false) {
     await touchOverlayTokenLastUsed(dbService, row.id, nowMs)
-    return mapOverlayTokenRow({ ...row, last_used_at: nowMs })
+    return mapOverlayTokenRow({ ...row, last_used_at: nowMs, updated_at: nowMs })
   }
   return mapOverlayTokenRow(row)
 }
@@ -552,15 +557,17 @@ export async function verifyOverlayTokenRecord(
  *
  * @param dbService - Active `ctx.db` service.
  * @param id - Token identifier to revoke.
+ * @param nowMs - Current UTC epoch milliseconds.
  * @returns `true` if an active token was revoked.
  */
 export async function revokeOverlayTokenRecord(
   dbService: DatabaseService,
   id: string,
+  nowMs: number = Date.now(),
 ): Promise<boolean> {
   const result = await asLiveStudioDb(dbService.kysely)
     .updateTable('live_studio__overlay_tokens')
-    .set({ revoked: 1 })
+    .set({ revoked: 1, revoked_at: nowMs, updated_at: nowMs })
     .where('id', '=', id)
     .where('revoked', '=', 0)
     .executeTakeFirst()
