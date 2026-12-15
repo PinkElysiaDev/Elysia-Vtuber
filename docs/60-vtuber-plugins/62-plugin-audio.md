@@ -24,7 +24,7 @@
 | **原生执行器路径** | `native/audio-executor/`（基于 `native/third_party/{miniaudio.h,stb_vorbis.c}` 提供跨平台音频输出后端与 WAV/PCM/MP3/FLAC/OGG Vorbis 解码，并通过 **Windows Media Foundation / macOS AudioToolbox 原生解码 B 站 DASH `.m4a`/`.m4s`/`.mp4`/`.aac`**，附 Windows UTF-8 应用清单与单调 `playbackId` 隔离；复用 `native/common/` 的 WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权；外网 `http(s)://` 拉流与可选 `ffmpegPath` CLI 转码由 Node 侧 `HttpAudioBridge` 完成） |
 | **对外服务键** | `ctx.audio`（`AudioService`） |
 | **强依赖（`inject`）** | `['config'] as const`（**零数据库依赖、零平台适配器依赖**，可被任意插件复用） |
-| **可选软探测** | `ctx.get('webui', true)`（注册音量/设备切换 RPC 与电平监控主题） |
+| **可选软探测** | `ctx.get('webui', true)` + 监听 `internal/service`（`webui` 热重绑：注册 4 个 `audio/*` RPC 与 `audio.levels` 易失电平主题） |
 | **数据库表** | **0 张表**（音频设备偏好、音量与闪避参数全部保存在 `elysia.config.json`） |
 
 ---
@@ -45,7 +45,7 @@
 
 | 方向 | Method | 核心参数 / 载荷 | 说明 |
 |---|---|---|---|
-| **请求 → 执行器** | `player.play` | `{ channel: 'music' \| 'voice', url?, audioBase64?, format?, title?, volume?, device?, headers?, positionMs? }` | 在指定总线播放并返回单调 `playbackId`；原生执行器接受受控白名单 `file://` 与 `audioBase64`（MP3/FLAC/OGG Vorbis/WAV/PCM 及 Win/macOS 原生 M4A/M4S/MP4/AAC），外网 `http(s)://` 与 Linux/`.opus` 可选转码由 Node 侧 `HttpAudioBridge` 处理；兼容原生编码 `tts` 别名映射至 `voice` |
+| **请求 → 执行器** | `player.play` | `{ channel: 'music' \| 'voice', url?, audioBase64?, format?, title?, volume?, device?, headers?, positionMs? }` | 在指定总线播放并返回单调 `playbackId`；原生执行器接受受控白名单 `file://` 与 `audioBase64`（MP3/FLAC/OGG Vorbis/WAV/PCM 及 Win/macOS 原生 M4A/M4S/MP4/AAC），外网 `http(s)://` 与 Linux/`.opus` 可选转码由 Node 侧 `HttpAudioBridge` 处理；**仅接受规范总线名 `'music' \| 'voice'`**（历史 `'tts'` 别名已彻底移除，非法通道名直接抛出 `RUNTIME_AUDIO_INVALID_CHANNEL`） |
 | **请求 → 执行器** | `player.stop` / `pause` / `resume` | `{ channel }` | 仅影响单条总线，互不干扰 |
 | **请求 → 执行器** | `player.seek` | `{ channel, positionMs }` | 原地进度跳转 |
 | **请求 → 执行器** | `player.volume` | `{ channel, volume }` | 0–100 音量控制（支持闪避目标音量平滑插值） |
@@ -82,27 +82,47 @@ export const AudioChannel = {
 
 export type AudioChannel = (typeof AudioChannel)[keyof typeof AudioChannel]
 
-export const AudioPluginConfig = z.object({
-  mode: z.enum(['managed', 'attach']).default('managed'),
-  executablePath: z.string().default(''),
-  port: z.union([z.literal(0), z.number().int().min(1024).max(65535)]).default(19277),
-  token: z.string().optional().meta({ secret: true }),
-  deviceId: z.string().default(''),
-  musicVolume: z.number().int().min(0).max(100).default(70),
-  voiceVolume: z.number().int().min(0).max(100).default(100),
-  ducking: z
-    .object({
-      enabled: z.boolean().default(true),
-      ratio: z.number().min(0.05).max(1).default(0.3),
-      releaseDelayMs: z.number().int().min(0).max(3000).default(350),
-    })
-    .prefault({}),
-  allowedFileRoots: z
-    .array(z.string().min(1))
-    .default(['data/cache/tts', 'data/cache/audio-http', 'data/jukebox', 'data/music']),
-  /** 可选本地 ffmpeg 可执行文件路径：用于在 Linux 缺原生 AAC 解码器或播放 .opus 时离线转码为受控 WAV */
-  ffmpegPath: z.string().default(''),
-})
+export const AudioDuckingConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    ratio: z.number().min(0.05).max(1).default(0.3),
+    releaseDelayMs: z.number().int().min(0).max(3000).default(350),
+  })
+  .strict()
+
+export const AudioPluginConfig = z
+  .object({
+    mode: z.enum(['managed', 'attach']).default('managed'),
+    executablePath: z.string().default(''),
+    port: z.union([z.literal(0), z.number().int().min(1024).max(65535)]).default(19277),
+    token: z.string().optional().meta({ secret: true }),
+    deviceId: z.string().default(''),
+    musicVolume: z.number().int().min(0).max(100).default(70),
+    voiceVolume: z.number().int().min(0).max(100).default(100),
+    ducking: AudioDuckingConfigSchema.prefault({}),
+    allowedFileRoots: z
+      .array(z.string().min(1))
+      .default(['data/cache/tts', 'data/cache/audio-http', 'data/jukebox', 'data/music']),
+    /** 可选本地 ffmpeg 可执行文件路径：用于在 Linux 缺原生 AAC 解码器或播放 .opus 时离线转码为受控 WAV */
+    ffmpegPath: z.string().default(''),
+  })
+  .strict()
+  .superRefine((value, refinementCtx) => {
+    if (value.mode === 'managed' && value.executablePath.trim().length === 0) {
+      refinementCtx.addIssue({
+        code: 'custom',
+        path: ['executablePath'],
+        message: 'Managed audio mode requires a non-empty executablePath',
+      })
+    }
+    if (value.mode === 'attach' && value.port === 0) {
+      refinementCtx.addIssue({
+        code: 'custom',
+        path: ['port'],
+        message: 'Attach audio mode requires a concrete port greater than 0',
+      })
+    }
+  })
 
 export type AudioPluginConfig = z.infer<typeof AudioPluginConfig>
 
@@ -137,6 +157,7 @@ export interface AudioEndedEvent {
   readonly channel: AudioChannel
   readonly url: string
   readonly reason: 'completed' | 'stopped' | 'error'
+  readonly playbackId?: number
   readonly error?: string
 }
 
@@ -177,20 +198,20 @@ export class AudioService extends Service implements AudioServiceApi {
   static readonly inject = ['config'] as const
   static readonly Config = AudioPluginConfig
 
-  #config: AudioPluginConfig
-  #connected = false
+  private readonly config: AudioPluginConfig
+  private isConnected = false
 
   constructor(ctx: Context, config: AudioPluginConfig) {
     super(ctx, AudioService.provide)
-    this.#config = config
+    this.config = config
   }
 
   get connected(): boolean {
-    return this.#connected
+    return this.isConnected
   }
 
   async [Service.init](): Promise<void> {
-    this.ctx.logger('plugin-audio').info('audio plugin ready on port %d', this.#config.port)
+    this.ctx.logger('plugin-audio').info('audio plugin ready on port %d', this.config.port)
   }
 
   async play(_req: AudioPlayRequest): Promise<void> {}
@@ -206,8 +227,8 @@ export class AudioService extends Service implements AudioServiceApi {
 
   getState(): Readonly<Record<AudioChannel, AudioChannelState>> {
     return {
-      music: { channel: 'music', playing: false, paused: false, title: '', url: '', volume: this.#config.musicVolume, positionMs: 0, durationMs: 0 },
-      voice: { channel: 'voice', playing: false, paused: false, title: '', url: '', volume: this.#config.voiceVolume, positionMs: 0, durationMs: 0 },
+      music: { channel: 'music', playing: false, paused: false, title: '', url: '', volume: this.config.musicVolume, positionMs: 0, durationMs: 0 },
+      voice: { channel: 'voice', playing: false, paused: false, title: '', url: '', volume: this.config.voiceVolume, positionMs: 0, durationMs: 0 },
     }
   }
 
@@ -216,6 +237,17 @@ export class AudioService extends Service implements AudioServiceApi {
   }
 }
 ```
+
+### 4.2 WebUI RPC 与 `webui` 热重绑契约
+
+`AudioService` 通过 `ctx.get('webui', true)` 软探测控制平面并监听精确事件 `internal/service`（`serviceName === 'webui'`）：当 `ctx.webui` 晚启动或发生 L1 重载时自动释放旧注册句柄并重新绑定全部 4 个 `audio/*` RPC（全部接口均严格校验规范总线 `'music' | 'voice'`，不接受 `'tts'` 别名）：
+
+| RPC 方法 | 访问角色 | 入参 Schema（`.strict()`） | 出参 Schema | 说明 |
+|---|---|---|---|---|
+| `audio/getState` | `observer` | `z.object({}).strict().prefault({})` | `{ music: AudioChannelState, voice: AudioChannelState }` | 读取当前双总线播放状态快照 |
+| `audio/listDevices` | `observer` | `z.object({}).strict().prefault({})` | `{ items: AudioDeviceInfo[] }`（`.strict()`） | 查询本机硬件音频输出设备列表 |
+| `audio/setVolume` | `owner` | `{ channel: 'music' \| 'voice', volume: 0..100 }` | `{ ok: true }`（`.strict()`） | 调整指定总线音量（闪避期间等比换算输出） |
+| `audio/setDevice` | `owner` | `{ deviceId: string }` | `{ ok: true }`（`.strict()`） | 切换音频输出设备（`""` 恢复系统默认） |
 
 ---
 

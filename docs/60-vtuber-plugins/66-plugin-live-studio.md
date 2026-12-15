@@ -25,7 +25,7 @@
 | **npm 包与路径** | `@elysia-ai/plugin-live-studio`（`plugins/plugin-live-studio/`，L6） |
 | **对外服务键** | `ctx.liveStudio`（`LiveStudioService`） |
 | **强依赖（`inject`）** | `['runtime', 'db'] as const` |
-| **可选软探测（子插件隔离）** | `bililive`、`agent`、`fusion`、`audio`、`live2d`、`tts`、`jukebox`、`webui`（**全部缺谁降级谁**，例如没装 Live2D 时依然能跑弹幕+TTS+OBS 字幕！） |
+| **可选软探测（子插件隔离 + 热重绑）** | `bililive`、`agent`、`fusion`、`audio`、`live2d`、`tts`、`jukebox`、`webui`（**全部缺谁降级谁**，并监听 `internal/service` 动态热重绑；`webui` 上线/L1 重载时自动重挂 `/overlay` 公开应用、5 个 Slot、5 个 Mode B MCP Apps、10 个 `liveStudio/*` RPC 与 2 张 Data Explorer 表） |
 | **写入属主表（2 张）** | `live_studio__instant_rules`、`live_studio__overlay_tokens`（迁移 Scope：`plugin:live_studio`） |
 | **核心复用铁律** | **零重复建会话/记忆/鉴权表**——AI 直播对话直接写入核心 `agent_sessions` + `agent_events`（路由键 `live:bililive:<roomId>:<liveSessionId>`），长期记忆直接走 `Elysia-Plugins` 的 `ctx.memory` 四维 `memory__entries`（直播间群梗进 `channel`，跨平台老粉进 `user`，公共直播间默认隔离私人 `user` 记忆）！ |
 
@@ -44,7 +44,7 @@
     2. 否则将该弹幕投递进 `AdaptiveBatcher` 攒批器，并**同样 `return handled()` 接管该会话**，天然阻断 `order: 500` 槽位的常规 IM `ctx.fusion`！
   - **优雅降级保障**：若未启用 `plugin-live-studio`，`490` 槽位不存在，未被 `/点歌` 等指令消费的 B 站普通弹幕会自然流经管线落入 `order: 500`，由常规 `ctx.fusion` 自动兜底回复，无需任何额外开关切换。
 - **非弹幕直播领域事件走精确白名单监听**：
-  - 不进入 `InboundSession` 的直播专有事件，仍显式订阅精确事件名白名单 **`bililive/gift`、`bililive/superchat`、`bililive/guard`、`bililive/enter`、`bililive/follow`、`bililive/live-start`**（严禁任何 `*` 通配符），依次经 `InstantRuleEngine`（命中且 `stopPropagation: true` 时截断不再入批）→ `AdaptiveBatcher`；
+  - 不进入 `InboundSession` 的直播专有事件，显式订阅精确事件名白名单（严禁任何 `*` 通配符）：`bililive/gift`、`bililive/superchat`、`bililive/guard`、`bililive/enter`、`bililive/follow`、`bililive/share`、`bililive/like`、`bililive/live-start` 依次经 `InstantRuleEngine`（命中且 `stopPropagation: true` 时截断不再入批）→ `AdaptiveBatcher`；同时精确订阅 `bililive/live-end`、`bililive/online`、`jukebox/queue-changed`、`jukebox/track-started` 驱动 OBS Overlay 状态实时同步；
 - **条件匹配**：支持事件类型、最低金额（统一整数 `priceFen`）、最低舰队等级、房管/粉丝牌过滤、关键词/正则匹配；
 - **多维冷却防刷屏**：支持规则级全局冷却（`globalCooldownMs`）与按观众 `userId` 独立冷却（`perUserCooldownMs`）；
 - **动作组合（0 Token 执行）**：
@@ -90,53 +90,65 @@ flowchart LR
 3. 主播在导播台可随时一键吊销/轮换任意 Overlay 令牌；服务端同时运行周期性过期清扫（`sweepExpiredConnections()`），对已吊销或到期的活跃连接立刻以 **WS `4001`** 或 **SSE `event: revoked`** 主动踢线，客户端检测到 `401`/`403` 时立即停止重连循环；
 4. Mode B MCP Apps 沙箱桥接脚本（`bridge.js`）严格校验初始化移交的唯一 `MessagePort` 与白名单 RPC，拒绝任何未受权跨帧消息。
 
-### 3.4 React 19 无卡片 Studio 导播台扩展
+### 3.4 React 19 无卡片 Studio 导播台扩展（5 大 Mode B MCP Apps 与 `allowedRpcs` 矩阵）
 
-遵循全仓统一的 **React 19 + Tailwind CSS v4 + Base UI/Radix + `motion/react`** 现代无卡片 Studio 设计语言（详见 442-frontend-and-extensions.md (`Elysia-AI/docs/40-modules/webui/442-frontend-and-extensions.md`)），本插件通过 `ctx.webui.registerSlot` 与 `ctx.webui.registerMcpApp` 为控制台注入 5 个沉浸式直播工作区：
-- **直播导播台（Live Deck）**：无边框双栏布局——左栏 `@tanstack/react-virtual` 虚拟滚动实时弹幕/SC/礼物时间线，右栏 AI 思考/三通道输出状态与快捷发言干预栏；
-- **点歌台（Jukebox）**：拖拽排序队列、音源搜索直点、空闲歌单切换与黑名单侧滑 Inspector；
-- **形象与混音（Stage & Mixer）**：Live2D 表情/动作/换装触发矩阵、舞台物理滑杆、音乐/语音双总线推子与 30Hz 实时电平微条；
-- **TTS 与即时规则（Voice & Rules）**：多通道试听、零 Token 规则可视化编辑器与命中冷却监测；
-- **OBS 叠加层中心（Overlays）**：实时预览框、样式主题微调、令牌签发与一键复制 OBS Browser Source URL。
+遵循全仓统一的 **React 19 + Tailwind CSS v4 + Base UI/Radix + `motion/react`** 现代无卡片 Studio 设计语言（详见 442-frontend-and-extensions.md (`Elysia-AI/docs/40-modules/webui/442-frontend-and-extensions.md`)），本插件通过 `ctx.webui.registerSlot` 与 `ctx.webui.registerMcpApp`（`targetSlot: 'studio.workspaces'`，`bundleMode: 'esm'`，`src/ui/slots.ts`）为控制台注入 5 个沉浸式沙箱工作区，并按最小权限声明每个工作区的 `allowedRpcs` 白名单：
+
+| Slot ID / MCP App ID | 顺序 | 工作区定位 | 白名单 `allowedRpcs`（对齐 `src/ui/slots.ts`） |
+|---|---|---|---|
+| `live-deck` / `live-studio-deck` | `10` | **直播导播台（Live Deck）**：无边框双栏虚拟滚动实时弹幕/SC/礼物时间线、AI 思考与三通道干预栏 | `liveStudio/getStats`、`liveStudio/pauseAiAutoReply`、`liveStudio/triggerManualSpeak`、`liveStudio/interrupt`、`bililive/getRooms`、`bililive/sendDanmaku` |
+| `jukebox` / `live-studio-jukebox` | `20` | **点歌台（Jukebox）**：拖拽排序队列、多音源搜索直点、空闲歌单切换与黑名单侧滑 Inspector | `liveStudio/getStats` + 全部 19 个 `jukebox/*`（`getSnapshot`、`search`、`playNow`、`skip`、`remove`、`reorder`、`listBlocks`、`addBlock`、`removeBlock`、`listPlaylists`、`listPlaylistItems`、`createPlaylist`、`updatePlaylist`、`deletePlaylist`、`addPlaylistItem`、`removePlaylistItem`、`reorderPlaylistItems`、`getMaskedSourceConfig`、`updateSourceConfig`） |
+| `stage-mixer` / `live-studio-stage-mixer` | `30` | **形象与混音（Stage & Mixer）**：Live2D 表情/动作/换装触发矩阵、舞台与变换滑杆、音乐/语音双总线推子与 30Hz 实时电平条 | `liveStudio/getStats`、4 个 `audio/*`（`getState`、`listDevices`、`setVolume`、`setDevice`）+ 全部 10 个 `live2d/*`（`status`、`listModels`、**`rendererUrl`**、`loadModel`、`setExpression`、`playMotion`、`applyEmotion`、`applyStage`、`applyTransform`、`setLocked`；已移除废弃 `live2d/applyWindow`） |
+| `voice-rules` / `live-studio-voice-rules` | `40` | **TTS 与即时规则（Voice & Rules）**：多通道试听、零 Token 规则可视化编辑器与命中冷却监测 | `liveStudio/listRules`、`liveStudio/upsertRule`、`liveStudio/deleteRule`、`liveStudio/triggerManualSpeak` + 全部 10 个 `tts/*`（`listChannels`、`getActiveChannel`、`createChannel`、`updateChannel`、`deleteChannel`、`setActiveChannel`、`testChannel`、`speak`、`stopCurrent`、`clearQueue`） |
+| `overlays` / `live-studio-overlays` | `50` | **OBS 叠加层中心（Overlays）**：只读 Browser Source 实时预览、样式主题微调、令牌签发与一键复制 URL | `liveStudio/listOverlayTokens`、`liveStudio/issueOverlayToken`、`liveStudio/revokeOverlayToken`、`liveStudio/getStats` |
 
 ---
 
-## 四、核心 API 与配置 Schema
+## 四、核心 API、配置 Schema、结构接缝与 WebUI RPC 契约
 
 ```ts
 import { z } from 'zod'
 import { Context, Service } from '@elysia-ai/kernel'
 import { MiddlewareOrder, handled } from '@elysia-ai/runtime'
 
-export const LiveStudioPluginConfig = z.object({
-  batcher: z
-    .object({
-      enabled: z.boolean().default(true),
-      quietMs: z.number().int().min(300).max(10_000).default(1200),
-      maxWaitMs: z.number().int().min(1000).max(30_000).default(6000),
-      maxBatchEvents: z.number().int().min(1).max(100).default(15),
-      highDensityThresholdPerMin: z.number().int().min(10).default(60),
-      highDensityMinIntervalMs: z.number().int().min(1000).default(8000),
-    })
-    .prefault({}),
-  output: z
-    .object({
-      enableDanmakuReply: z.boolean().default(true),
-      danmakuMaxChars: z.number().int().min(10).max(40).default(30),
-      enableTts: z.boolean().default(true),
-      enableLive2dEmotion: z.boolean().default(true),
-      enableSubtitleOverlay: z.boolean().default(true),
-      subtitleMinDurationMs: z.number().int().min(1000).default(3500),
-    })
-    .prefault({}),
-  persona: z
-    .object({
-      agentModelId: z.string().default(''),
-      systemPromptOverride: z.string().default(''),
-      ttsChannelOverride: z.string().nullable().default(null),
-    })
-    .prefault({}),
-})
+export const LiveStudioBatcherConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    quietMs: z.number().int().min(300).max(10_000).default(1200),
+    maxWaitMs: z.number().int().min(1000).max(30_000).default(6000),
+    maxBatchEvents: z.number().int().min(1).max(100).default(15),
+    highDensityThresholdPerMin: z.number().int().min(10).default(60),
+    highDensityMinIntervalMs: z.number().int().min(1000).default(8000),
+  })
+  .strict()
+
+export const LiveStudioOutputConfigSchema = z
+  .object({
+    enableDanmakuReply: z.boolean().default(true),
+    danmakuMaxChars: z.number().int().min(10).max(40).default(30),
+    enableTts: z.boolean().default(true),
+    enableLive2dEmotion: z.boolean().default(true),
+    enableSubtitleOverlay: z.boolean().default(true),
+    subtitleMinDurationMs: z.number().int().min(1000).default(3500),
+  })
+  .strict()
+
+export const LiveStudioPersonaConfigSchema = z
+  .object({
+    agentModelId: z.string().default(''),
+    systemPromptOverride: z.string().default(''),
+    ttsChannelOverride: z.string().nullable().default(null),
+  })
+  .strict()
+
+export const LiveStudioPluginConfig = z
+  .object({
+    batcher: LiveStudioBatcherConfigSchema.prefault({}),
+    output: LiveStudioOutputConfigSchema.prefault({}),
+    persona: LiveStudioPersonaConfigSchema.prefault({}),
+  })
+  .strict()
+  .prefault({})
 
 export type LiveStudioPluginConfig = z.infer<typeof LiveStudioPluginConfig>
 
@@ -150,11 +162,63 @@ export const OverlayViewKind = {
 
 export type OverlayViewKind = (typeof OverlayViewKind)[keyof typeof OverlayViewKind]
 
+/** 与 plugin-live2d Live2dWebglStatePayload 1:1 对齐的结构接缝（顶层 interactionLocked，零 window.* / rotationDeg / 死物理键） */
+export interface Live2dOverlayStateSeam {
+  readonly backend: 'webgl-cubism' | 'webgl-preview'
+  readonly sdkAvailable: boolean
+  readonly connected: boolean
+  readonly clientCount: number
+  readonly model: {
+    readonly loaded: boolean
+    readonly backend: 'webgl-cubism' | 'webgl-preview'
+    readonly path: string
+    readonly expressions: readonly string[]
+    readonly motions: readonly string[]
+    readonly currentExpression: string | null
+    readonly fps: number
+    readonly features: readonly string[]
+    readonly diagnostics: readonly string[]
+  }
+  readonly assets: {
+    readonly relativeModelPath: string
+    readonly moc3RelPath: string
+    readonly textureRelPaths: readonly string[]
+    readonly expressionFiles: Readonly<Record<string, string>>
+    readonly motionFiles: Readonly<Record<string, string>>
+  } | null
+  readonly activeMotion: string
+  readonly mouthOpenY: number
+  readonly transform: {
+    readonly scale: number
+    readonly offsetX: number
+    readonly offsetY: number
+  }
+  readonly stage: {
+    readonly windX: number
+    readonly bgMode: 'transparent' | 'color' | 'image'
+    readonly bgColor: string
+    readonly bgAlpha: number
+    readonly bgImage: string
+    readonly fpsOverlay: boolean
+  }
+  readonly interactionLocked: boolean
+  readonly subtitle: {
+    readonly text: string
+    readonly style: string
+    readonly emotion: string | null
+    readonly expiresAt: number | null
+    readonly updatedAt: number
+  } | null
+  readonly updatedAt: number
+}
+
+/** 完整对外服务契约（共 7 个方法） */
 export interface LiveStudioServiceApi {
   issueOverlayToken(params: {
     readonly label: string
     readonly views: readonly OverlayViewKind[]
     readonly expiresAt?: number | null
+    readonly style?: Readonly<Record<string, string | number | boolean>>
   }): Promise<{ readonly id: string; readonly rawToken: string }>
   revokeOverlayToken(id: string): Promise<boolean>
   triggerManualSpeak(params: {
@@ -162,8 +226,11 @@ export interface LiveStudioServiceApi {
     readonly emotion?: string
     readonly sendDanmaku?: boolean
     readonly roomId?: string
+    readonly interrupt?: boolean
   }): Promise<void>
-  pauseAiAutoReply(paused: boolean): void
+  interruptRoom(roomId: string): void
+  interruptAll(): void
+  pauseAiAutoReply(isPaused: boolean): void
   getRuntimeStats(): {
     readonly aiPaused: boolean
     readonly pendingBatchEvents: number
@@ -182,12 +249,12 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   static readonly inject = ['runtime', 'db'] as const
   static readonly Config = LiveStudioPluginConfig
 
-  #config: LiveStudioPluginConfig
-  #aiPaused = false
+  private readonly config: LiveStudioPluginConfig
+  private isAiPaused = false
 
   constructor(ctx: Context, config: LiveStudioPluginConfig) {
     super(ctx, LiveStudioService.provide)
-    this.#config = config
+    this.config = config
   }
 
   async [Service.init](): Promise<void> {
@@ -204,8 +271,8 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     // 2. 显式监听精确非弹幕直播事件白名单（bililive/gift 等），进入 InstantRuleEngine → AdaptiveBatcher
     this.ctx.logger('plugin-live-studio').info(
       'live-studio ready (batcher=%s, ttsOut=%s)',
-      String(this.#config.batcher.enabled),
-      String(this.#config.output.enableTts),
+      String(this.config.batcher.enabled),
+      String(this.config.output.enableTts),
     )
   }
 
@@ -213,6 +280,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     readonly label: string
     readonly views: readonly OverlayViewKind[]
     readonly expiresAt?: number | null
+    readonly style?: Readonly<Record<string, string | number | boolean>>
   }): Promise<{ readonly id: string; readonly rawToken: string }> {
     return { id: '', rawToken: '' }
   }
@@ -226,15 +294,20 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     readonly emotion?: string
     readonly sendDanmaku?: boolean
     readonly roomId?: string
+    readonly interrupt?: boolean
   }): Promise<void> {}
 
-  pauseAiAutoReply(paused: boolean): void {
-    this.#aiPaused = paused
+  interruptRoom(_roomId: string): void {}
+
+  interruptAll(): void {}
+
+  pauseAiAutoReply(isPaused: boolean): void {
+    this.isAiPaused = isPaused
   }
 
   getRuntimeStats() {
     return {
-      aiPaused: this.#aiPaused,
+      aiPaused: this.isAiPaused,
       pendingBatchEvents: 0,
       connectedOverlays: 0,
     }
@@ -242,50 +315,69 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 }
 ```
 
+### 4.2 WebUI RPC 清单（10 个 `liveStudio/*` 方法）与 `webui` 热重绑
+
+`LiveStudioService` 监听 `internal/service` 动态同步全部可选服务；当 `ctx.webui` 晚启动或发生 L1 重载时自动重挂 `/overlay` 公开应用、5 个 Slot、5 个 Mode B MCP Apps、以下 **10 个**严格 `.strict()` RPC 以及 2 张 Data Explorer 表：
+
+| RPC 方法 | 访问角色 | 入参要点（`.strict()`） | 出参信封（`.strict()`） | 说明 |
+|---|---|---|---|---|
+| `liveStudio/getStats` | `observer` | `{}`（`.prefault({})`） | `{ aiPaused, pendingBatchEvents, connectedOverlays }` | 读取导播台运行态指标 |
+| `liveStudio/listRules` | `observer` | `{}`（`.prefault({})`） | `{ items: InstantRuleRecord[] }` | 列出全部零 Token 即时规则 |
+| `liveStudio/listOverlayTokens` | `observer` | `{}`（`.prefault({})`） | `{ items: OverlayTokenRecord[] }` | 列出 Overlay 令牌元数据（不含明文与哈希） |
+| `liveStudio/pauseAiAutoReply` | `owner` | `{ paused: boolean }` | `{ ok: true }` | 暂停/恢复 AI 自动攒批回复（不影响即时规则） |
+| `liveStudio/triggerManualSpeak` | `owner` | `{ text, emotion?, sendDanmaku?, roomId?, interrupt? }` | `{ ok: true }` | 导播台手动触发三通道发言 |
+| **`liveStudio/interrupt`** | `owner` | `{ roomId? }`（`.prefault({})`） | `{ ok: true }` | 按房间或全局打断字幕/弹幕队列/TTS；若对应打断处理器未接线则抛 **`501 RUNTIME_LIVE_STUDIO_INTERRUPT_UNAVAILABLE`** |
+| `liveStudio/upsertRule` | `owner` | `{ id?, name, enabled?, priority?, eventType, match, actions, globalCooldownMs?, userCooldownMs? }` | `InstantRuleRecord` | 创建或更新零 Token 即时规则并热重载内存规则表 |
+| `liveStudio/deleteRule` | `owner` | `{ id: string (min 1) }` | `{ isDeleted: boolean }` | 按 ID 删除即时规则 |
+| `liveStudio/issueOverlayToken` | `owner` | `{ label, views: OverlayViewKind[] (min 1), expiresAt?, style? }` | `{ id, rawToken }` | 签发只读 `otk_*` 令牌（明文仅此次返回） |
+| `liveStudio/revokeOverlayToken` | `owner` | `{ id: string (min 1) }` | `{ isRevoked: boolean }` | 吊销令牌并立即断开全部活跃 Overlay WS/SSE 连接 |
+
+Data Explorer 自动注册表（经 `ctx.webui.registerExplorerTable`）：`live_studio__instant_rules`（默认排序 `priority ASC`）、`live_studio__overlay_tokens`（默认排序 `created_at DESC`）。
+
 ---
 
 ## 五、插件专属 Kysely 表结构（Migration Scope: `plugin:live_studio`）
 
+复用 `@elysia-ai/database` 的 `getDialectColumnTypes(dialect)` 实现 SQLite WAL 与 PostgreSQL 16+ 双库兼容（共 **2 张表**，全部注册至 Data Explorer；已移除未命中的死二级索引 `idx_live_studio__rules_dispatch` 与 `idx_live_studio__overlay_tokens_active`，规则启动时全量加载入内存，令牌校验热路径直走 `token_hash` 唯一约束）：
+
 ```sql
 -- 1. 零 Token 即时规则表
 CREATE TABLE IF NOT EXISTS live_studio__instant_rules (
-  id                  TEXT PRIMARY KEY,
-  name                TEXT NOT NULL,
-  enabled             INTEGER NOT NULL DEFAULT 1,
-  priority            INTEGER NOT NULL DEFAULT 100,
-  event_type          TEXT NOT NULL CHECK (
+  id                 TEXT PRIMARY KEY,
+  name               TEXT NOT NULL,
+  enabled            INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  priority           INTEGER NOT NULL DEFAULT 100,
+  event_type         TEXT NOT NULL CHECK (
     event_type IN ('danmaku', 'gift', 'superchat', 'guard', 'enter', 'follow', 'share', 'like', 'liveStart')
   ),
   -- JSON：minPriceFen / minGuardLevel / regex / requireAdmin / requireMedal 等
-  match_json          TEXT NOT NULL DEFAULT '{}',
-  -- JSON：danmakuTemplate / ttsTemplate / emotion / motion / stopPropagation
-  actions_json        TEXT NOT NULL DEFAULT '{}',
-  global_cooldown_ms  INTEGER NOT NULL DEFAULT 0,
-  user_cooldown_ms    INTEGER NOT NULL DEFAULT 0,
-  created_at          INTEGER NOT NULL,
-  updated_at          INTEGER NOT NULL
+  match_json         TEXT NOT NULL DEFAULT '{}',
+  -- JSON：danmakuTemplate / ttsTemplate / subtitleTemplate / emotion / motion / stopPropagation
+  actions_json       TEXT NOT NULL DEFAULT '{}',
+  global_cooldown_ms INTEGER NOT NULL DEFAULT 0 CHECK (global_cooldown_ms >= 0),
+  user_cooldown_ms   INTEGER NOT NULL DEFAULT 0 CHECK (user_cooldown_ms >= 0),
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_live_studio__rules_dispatch
-  ON live_studio__instant_rules(enabled, event_type, priority ASC);
 
 -- 2. OBS Overlay 独立只读令牌表（仅存 SHA-256 哈希，与 webui-auth.json 物理隔离）
 CREATE TABLE IF NOT EXISTS live_studio__overlay_tokens (
-  id            TEXT PRIMARY KEY,
-  label         TEXT NOT NULL,
-  token_hash    TEXT NOT NULL UNIQUE,
-  -- JSON string[]，限定允许访问的视图白名单，如 ["danmaku","subtitle"]
-  views_json    TEXT NOT NULL DEFAULT '[]',
-  style_json    TEXT NOT NULL DEFAULT '{}',
-  revoked       INTEGER NOT NULL DEFAULT 0,
-  expires_at    INTEGER,
-  last_used_at  INTEGER,
-  created_at    INTEGER NOT NULL
+  id           TEXT PRIMARY KEY,
+  label        TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  -- JSON string[]，限定允许访问的视图白名单，如 ["danmaku","subtitle","live2d"]
+  views_json   TEXT NOT NULL DEFAULT '[]',
+  style_json   TEXT NOT NULL DEFAULT '{}',
+  revoked      INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+  revoked_at   INTEGER,
+  expires_at   INTEGER,
+  last_used_at INTEGER,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_live_studio__overlay_tokens_active
-  ON live_studio__overlay_tokens(revoked, expires_at);
 ```
+
+> **PostgreSQL 兼容说明**：通过 `getDialectColumnTypes('postgres')`，在 `dialect === 'postgres'` 时所有时间戳列（`created_at` / `updated_at` / `revoked_at` / `expires_at` / `last_used_at`）映射为 `BIGINT`，布尔列（`enabled` / `revoked`）映射为 `SMALLINT` 并附带 `CHECK (... IN (0, 1))`，JSON 列（`match_json` / `actions_json` / `views_json` / `style_json`）映射为 `JSONB` 并附带 `'{}'::jsonb` / `'[]'::jsonb` 默认值转换，保留全部 `CHECK` 与 `UNIQUE` 约束语义一致。
 
 ---
 

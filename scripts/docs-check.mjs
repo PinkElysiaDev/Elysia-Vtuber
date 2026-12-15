@@ -6,7 +6,7 @@
  *   1. 相对 Markdown 链接与跨仓路径引用完整性（忽略外链与纯锚点；兄弟仓在盘时严格校验存在性）
  *   2. docs/40-modules/<domain>/<module>.md 全部 19 份子模块页深度与核心章节完整性
  *   3. TS 代码块语法红线（erasableSyntaxOnly / 构造函数参数属性 / Zod v4 .default({}) / 纯 ESM / 无通配符事件）
- *   4. 权威服务键（ctx.<key>）与 11 张核心数据库表名一致性校验
+ *   4. 权威服务键（ctx.<key>）与 12 张核心数据库表名一致性校验
  *   5. 半成品占位词扫描（智能排除规则说明与上游源码引注）
  *   6. 结构化汇总输出（有 FAIL 退出码 1，全通过退出码 0）
  *
@@ -136,11 +136,12 @@ const FORBIDDEN_CTX_ALIASES = new Map([
   ['sessions', 'agent'],
 ])
 
-/** 11 张权威核心数据库表（长期记忆归属 Elysia-Plugins 的 memory__entries / memory__extraction_cursors） */
+/** 12 张权威核心数据库表（长期记忆归属 Elysia-Plugins 的 memory__entries / memory__extraction_cursors） */
 const CORE_TABLES = new Set([
   'schema_migrations',
   'users',
   'identities',
+  'identity_rebind_failures',
   'channels',
   'channel_rules',
   'permission_policies',
@@ -1010,7 +1011,7 @@ function appendServiceAndTableWarnings(state) {
 }
 
 /**
- * 检查 4：权威服务键（ctx.<key>）与 11 张核心数据库表一致性校验
+ * 检查 4：权威服务键（ctx.<key>）与 12 张核心数据库表一致性校验
  */
 function checkServicesAndTables(docs) {
   const state = {
@@ -1034,7 +1035,7 @@ function checkServicesAndTables(docs) {
   return {
     name: '4. 权威服务键与核心表名一致性',
     status: resolveCheckStatus(state.failures, state.warnings),
-    summary: `15 业务服务覆盖 ${serviceTotal - unreferencedServices.length}/${serviceTotal}，11 核心表覆盖 ${tableTotal - unreferencedTables.length}/${tableTotal}，${state.failures.length} 处错误，${state.warnings.length} 条告警`,
+    summary: `${serviceTotal} 业务服务覆盖 ${serviceTotal - unreferencedServices.length}/${serviceTotal}，${tableTotal} 核心表覆盖 ${tableTotal - unreferencedTables.length}/${tableTotal}，${state.failures.length} 处错误，${state.warnings.length} 条告警`,
     failures: state.failures,
     warnings: state.warnings,
   }

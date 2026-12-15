@@ -21,7 +21,7 @@
 | **npm 包与路径** | `@elysia-ai/adapter-bililive`（`plugins/adapter-bililive/`，L6） |
 | **对外服务键** | `ctx.bililive`（`BililiveService`） |
 | **强依赖（`inject`）** | `['protocol', 'identity', 'db'] as const` |
-| **可选软探测** | `ctx.get('webui', true)`（注册状态查询与弹幕测试 RPC / Slot） |
+| **可选软探测** | `ctx.get('webui', true)` + 监听 `internal/service`（`webui` 热重绑：注册 `bililive/getRooms`、`bililive/sendDanmaku` RPC 与全部 3 张表的 Data Explorer 浏览） |
 | **写入属主表（3 张）** | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log`（迁移 Scope：`plugin:bililive`） |
 | **严格禁止** | 严禁直接写核心 `users` / `identities` 表（统一调用 `ctx.identity` 解析与绑定）；严禁在适配器内做业务级事件开关过滤（只做协议整形与防回声，业务过滤交给 `ctx.filters` / 下游插件）。 |
 
@@ -73,7 +73,7 @@ flowchart LR
 - **协议事件 `platform` 与 `identities` 凭据域解耦（核心不变量）**：
   - 面向 `ctx.protocol`、`ctx.runtime` 与 `ctx.filters` 的所有标准入站协议事件（`InboundMessageEvent`）及持久投递目标 `ChannelTarget`，其 `platform` 字段**一律统一为 `'bililive'`**（无论房间处于 `open`、`hybrid` 还是 `web` 模式），确保下游中间件（如 `plugin-live-studio`）、过滤器规则（`platform == 'bililive'`）与频道路由永远不会漏掉 `open` / `hybrid` 房间；
   - 适配器**不自建 `users` 表**：收到任意入站事件时，统一调用 425-identity-and-scheduler.md (`Elysia-AI/docs/40-modules/runtime/425-identity-and-scheduler.md`) 正式定义的 **`ctx.identity.resolveOrCreateAccount(...)`**，并按凭据域隔离传入不同的 `platform` 命名空间，防止 B 站开放平台加密 `open_id` 与 Web 协议数字 `uid` 在同一键空间内冲突：
-    - `open` / `hybrid` 模式：`ctx.identity.resolveOrCreateAccount({ platform: 'bililive-open', platformUid: openId, username, avatarUrl })`（若 `union_id` 可用则记入扩展元数据供跨应用归并）；
+    - `open` / `hybrid` 模式：`ctx.identity.resolveOrCreateAccount({ platform: 'bililive-open', platformUid: openId, username, avatarUrl })`（若 `union_id` 可用则记入扩展元数据供跨应用归并；默认开启 `autoMigrateLegacyOpenIdentities: true`，启动时自动将早期落在 `bililive` 域的 `open_id` 记录迁移/归并至 `bililive-open` 域）；
     - `web` 模式：`ctx.identity.resolveOrCreateAccount({ platform: 'bililive', platformUid: String(uid), username, avatarUrl })`；
   - 由此自动获得全框架统一的 `userId`（`users.id`）。当同一位粉丝把自己的 B 站账号与 QQ / Telegram 账号绑定到同一个 `users.id` 时，权限等级、封禁状态、四维长期记忆立即跨平台打通！
 - **Bot 注册与 `BotCapabilities` 精准声明（对齐 413-onebot-and-adapters.md (`Elysia-AI/docs/40-modules/protocol/413-onebot-and-adapters.md`)）**：
@@ -102,49 +102,74 @@ export const BILILIVE_BOT_CAPABILITIES: BotCapabilities = {
   recommendedRatePerSec: 0.8,
 }
 
-// ── 1. 三模式判别联合配置 Schema（Zod v4，密钥统一走 secret 引用）────────
-const OpenCredentials = z.object({
-  accessKeyId: z.string().min(1).meta({ secret: true }),
-  accessKeySecret: z.string().min(1).meta({ secret: true }),
-  appId: z.number().int().positive(),
-  identityCode: z.string().min(1).meta({ secret: true }),
-})
+// ── 1. 三模式判别联合配置 Schema（Zod v4，严格 .strict()，密钥统一走 secret 引用）────────
+export const OpenCredentialsSchema = z
+  .object({
+    accessKeyId: z.string().min(1).meta({ secret: true }),
+    accessKeySecret: z.string().min(1).meta({ secret: true }),
+    appId: z.number().int().positive(),
+    identityCode: z.string().min(1).meta({ secret: true }),
+  })
+  .strict()
 
-const WebCredentials = z.object({
-  webCookie: z.string().min(1).meta({ secret: true }),
-})
+export const WebCredentialsSchema = z
+  .object({
+    webCookie: z.string().min(1).meta({ secret: true }),
+  })
+  .strict()
+
+export const HybridCredentialsSchema = OpenCredentialsSchema.extend(
+  WebCredentialsSchema.shape,
+).strict()
+
+export const BililiveReconnectConfigSchema = z
+  .object({
+    baseDelayMs: z.number().int().min(100).max(300_000).default(2_000),
+    maxDelayMs: z.number().int().min(100).max(300_000).default(60_000),
+  })
+  .strict()
 
 export const BililiveRoomConfig = z.discriminatedUnion('mode', [
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal('open'),
-    credentials: OpenCredentials,
-    comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
-    keepRawPayload: z.boolean().default(false),
-  }),
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal('hybrid'),
-    roomId: z.string().regex(/^\d+$/),
-    credentials: OpenCredentials.merge(WebCredentials),
-    comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
-    keepRawPayload: z.boolean().default(false),
-  }),
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal('web'),
-    roomId: z.string().regex(/^\d+$/),
-    webCookie: z.string().optional().meta({ secret: true }),
-    comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
-    keepRawPayload: z.boolean().default(false),
-  }),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal('open'),
+      credentials: OpenCredentialsSchema,
+      comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
+      keepRawPayload: z.boolean().default(false),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal('hybrid'),
+      roomId: z.string().regex(/^\d+$/),
+      credentials: HybridCredentialsSchema,
+      comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
+      keepRawPayload: z.boolean().default(false),
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal('web'),
+      roomId: z.string().regex(/^\d+$/),
+      webCookie: z.string().optional().meta({ secret: true }),
+      comboWindowMs: z.number().int().min(200).max(10_000).default(1500),
+      keepRawPayload: z.boolean().default(false),
+    })
+    .strict(),
 ])
 
-export const BililivePluginConfig = z.object({
-  rooms: z.array(BililiveRoomConfig).default([]),
-  eventRetentionDays: z.number().int().min(1).max(365).default(30),
-  sendIntervalMs: z.number().int().min(500).default(1200),
-})
+export const BililivePluginConfig = z
+  .object({
+    rooms: z.array(BililiveRoomConfig).default([]),
+    eventRetentionDays: z.number().int().min(1).max(365).default(30),
+    sendIntervalMs: z.number().int().min(500).default(1200),
+    autoMigrateLegacyOpenIdentities: z.boolean().default(true),
+    reconnect: BililiveReconnectConfigSchema.prefault({}),
+  })
+  .strict()
 
 export type BililivePluginConfig = z.infer<typeof BililivePluginConfig>
 
@@ -206,6 +231,14 @@ export interface BililiveSuperchatEvent {
   readonly durationSec: number
 }
 
+export interface BililiveSuperchatDeleteEvent {
+  readonly eventId: string
+  readonly roomId: string
+  readonly sessionId: string | null
+  readonly timestamp: number
+  readonly scIds: readonly string[]
+}
+
 export interface BililiveGuardEvent {
   readonly eventId: string
   readonly roomId: string
@@ -216,6 +249,59 @@ export interface BililiveGuardEvent {
   readonly count: number
   readonly unit: string
   readonly priceFen: number
+}
+
+export interface BililiveViewerActionEvent {
+  readonly eventId: string
+  readonly roomId: string
+  readonly sessionId: string | null
+  readonly timestamp: number
+  readonly viewer: LiveViewerSnapshot
+}
+
+export interface BililiveLikeEvent extends BililiveViewerActionEvent {
+  readonly count: number
+}
+
+export interface BililiveLiveStartEvent {
+  readonly roomId: string
+  readonly sessionId: string
+  readonly title: string
+  readonly areaName?: string
+  readonly timestamp: number
+}
+
+export interface BililiveLiveEndEvent {
+  readonly roomId: string
+  readonly sessionId: string
+  readonly reason: 'liveEnd' | 'cutOff' | 'manual'
+  readonly timestamp: number
+}
+
+export interface BililiveOnlineEvent {
+  readonly roomId: string
+  readonly onlineCount: number
+  readonly timestamp: number
+}
+
+export interface BililiveWarningEvent {
+  readonly eventId: string
+  readonly roomId: string
+  readonly message: string
+  readonly timestamp: number
+}
+
+export interface BililiveCutOffEvent {
+  readonly eventId: string
+  readonly roomId: string
+  readonly message: string
+  readonly timestamp: number
+}
+
+export interface BililiveCodeExpiredEvent {
+  readonly id: string
+  readonly roomId: string
+  readonly message: string
 }
 
 // ── 3. 对外服务接口（ctx.bililive）─────────────────────────────────────────
@@ -237,6 +323,7 @@ export interface BililiveServiceApi {
   endManualSession(roomId: string): Promise<void>
   sendDanmaku(roomId: string, text: string): Promise<{ readonly ok: boolean; readonly error?: string }>
   reconnectRoom(id: string): Promise<void>
+  registerRoomLifecycle(disposer: Disposable): void
 }
 
 declare module '@elysia-ai/kernel' {
@@ -246,10 +333,18 @@ declare module '@elysia-ai/kernel' {
   interface Events {
     'bililive/gift'(event: BililiveGiftEvent): void
     'bililive/superchat'(event: BililiveSuperchatEvent): void
+    'bililive/superchat-delete'(event: BililiveSuperchatDeleteEvent): void
     'bililive/guard'(event: BililiveGuardEvent): void
-    'bililive/live-start'(event: { readonly roomId: string; readonly sessionId: string; readonly title: string; readonly timestamp: number }): void
-    'bililive/live-end'(event: { readonly roomId: string; readonly sessionId: string; readonly reason: 'liveEnd' | 'cutOff' | 'manual'; readonly timestamp: number }): void
-    'bililive/code-expired'(event: { readonly id: string; readonly roomId: string; readonly message: string }): void
+    'bililive/enter'(event: BililiveViewerActionEvent): void
+    'bililive/follow'(event: BililiveViewerActionEvent): void
+    'bililive/share'(event: BililiveViewerActionEvent): void
+    'bililive/like'(event: BililiveLikeEvent): void
+    'bililive/live-start'(event: BililiveLiveStartEvent): void
+    'bililive/live-end'(event: BililiveLiveEndEvent): void
+    'bililive/online'(event: BililiveOnlineEvent): void
+    'bililive/warning'(event: BililiveWarningEvent): void
+    'bililive/cut-off'(event: BililiveCutOffEvent): void
+    'bililive/code-expired'(event: BililiveCodeExpiredEvent): void
   }
 }
 
@@ -258,17 +353,17 @@ export class BililiveService extends Service implements BililiveServiceApi {
   static readonly inject = ['protocol', 'identity', 'db'] as const
   static readonly Config = BililivePluginConfig
 
-  #config: BililivePluginConfig
+  private readonly config: BililivePluginConfig
 
   constructor(ctx: Context, config: BililivePluginConfig) {
     super(ctx, BililiveService.provide)
-    this.#config = config
+    this.config = config
   }
 
   async [Service.init](): Promise<void> {
-    // 1. 注册 plugin:bililive 显式 Kysely 迁移
-    // 2. 启动配置中的各房间连接，全部登记到 ctx.effect 确保卸载时同步调 appEnd 并关闭 WS
-    this.ctx.logger('adapter-bililive').info('initialized %d room(s)', this.#config.rooms.length)
+    // 1. 注册 plugin:bililive 显式 Kysely 迁移（复用 getDialectColumnTypes）
+    // 2. 启动配置中的各房间连接，监听 internal/service 实现 webui 热重绑，全部登记到 orderedEffect 确保 LIFO 卸载
+    this.ctx.logger('adapter-bililive').info('initialized %d room(s)', this.config.rooms.length)
   }
 
   getRooms(): readonly BililiveRoomState[] {
@@ -295,11 +390,25 @@ export class BililiveService extends Service implements BililiveServiceApi {
 }
 ```
 
+### 4.2 WebUI RPC 与 `webui` 热重绑契约
+
+`BililiveService` 通过 `ctx.get('webui', true)` 软探测控制平面，同时监听精确事件 `internal/service`（`serviceName === 'webui'`）：当 `ctx.webui` 晚于适配器启动或发生 L1 热重载时自动解绑旧句柄并重新挂载全部 RPC 与 Data Explorer 注册项。
+
+| RPC 方法 | 访问角色 | 入参 Schema（`.strict()`） | 出参 Schema（`.strict()`） | 说明 |
+|---|---|---|---|---|
+| `bililive/getRooms` | `observer` | `z.object({}).strict().prefault({})` | `{ items: BililiveRoomState[] }` | 查询所有已配置房间的实时连接状态、在线人数与发弹幕能力 |
+| `bililive/sendDanmaku` | `owner` | `{ roomId: string (min 1), text: string (min 1) }` | `{ ok: boolean, error?: string }` | 向指定房间发送测试弹幕（只读模式抛 `PROTO_UNSUPPORTED_CAPABILITY`） |
+
+Data Explorer 自动注册表（经 `ctx.webui.registerExplorerTable`）：
+- `bililive__sessions`（默认排序 `started_at DESC`）
+- `bililive__viewer_stats`（默认排序 `last_seen_at DESC`）
+- `bililive__event_log`（默认排序 `ts DESC`）
+
 ---
 
 ## 五、插件专属 Kysely 表结构（Migration Scope: `plugin:bililive`）
 
-严格遵循 `<plugin_short_name>__<table>` 隔离规范（SQLite WAL 与 PostgreSQL 16+ 双库兼容）：
+严格遵循 `<plugin_short_name>__<table>` 隔离规范，复用 `@elysia-ai/database` 的 `getDialectColumnTypes(dialect)` 实现 SQLite WAL 与 PostgreSQL 16+ 双库兼容（共 **3 张表、8 个索引**，全部注册至 Data Explorer）：
 
 ```sql
 -- 1. 直播场次表（单房间至多一条进行中记录）
@@ -312,11 +421,11 @@ CREATE TABLE IF NOT EXISTS bililive__sessions (
   area_name      TEXT NOT NULL DEFAULT '',
   first_event_at INTEGER,
   last_event_at  INTEGER,
-  peak_online    INTEGER NOT NULL DEFAULT 0,
-  stats_json     TEXT NOT NULL DEFAULT '{}',
+  peak_online    INTEGER NOT NULL DEFAULT 0 CHECK (peak_online >= 0),
   close_reason   TEXT CHECK (
     close_reason IS NULL OR close_reason IN ('liveEnd', 'cutOff', 'idle', 'shutdown', 'manual')
-  )
+  ),
+  updated_at     INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_bililive__sessions_room
@@ -331,28 +440,26 @@ CREATE TABLE IF NOT EXISTS bililive__viewer_stats (
   user_id         TEXT NOT NULL,
   last_name       TEXT NOT NULL,
   avatar_url      TEXT,
-  is_anchor       INTEGER NOT NULL DEFAULT 0,
-  is_admin        INTEGER NOT NULL DEFAULT 0,
-  guard_level     INTEGER NOT NULL DEFAULT 0,
-  top_guard_level INTEGER NOT NULL DEFAULT 0,
+  is_anchor       INTEGER NOT NULL DEFAULT 0 CHECK (is_anchor IN (0, 1)),
+  is_admin        INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
+  guard_level     INTEGER NOT NULL DEFAULT 0 CHECK (guard_level >= 0),
+  top_guard_level INTEGER NOT NULL DEFAULT 0 CHECK (top_guard_level >= 0),
   medal_name      TEXT,
   medal_level     INTEGER,
-  medal_wearing   INTEGER NOT NULL DEFAULT 0,
+  medal_wearing   INTEGER NOT NULL DEFAULT 0 CHECK (medal_wearing IN (0, 1)),
   first_seen_at   INTEGER NOT NULL,
   last_seen_at    INTEGER NOT NULL,
   follow_at       INTEGER,
-  danmaku_count   INTEGER NOT NULL DEFAULT 0,
-  gift_count      INTEGER NOT NULL DEFAULT 0,
-  gift_total_fen  INTEGER NOT NULL DEFAULT 0,
-  sc_count        INTEGER NOT NULL DEFAULT 0,
-  sc_total_fen    INTEGER NOT NULL DEFAULT 0,
-  guard_count     INTEGER NOT NULL DEFAULT 0,
-  guard_total_fen INTEGER NOT NULL DEFAULT 0,
-  like_count      INTEGER NOT NULL DEFAULT 0,
-  share_count     INTEGER NOT NULL DEFAULT 0,
-  enter_count     INTEGER NOT NULL DEFAULT 0,
-  flag            TEXT NOT NULL DEFAULT 'normal' CHECK (flag IN ('normal', 'vip', 'block')),
-  note            TEXT NOT NULL DEFAULT '',
+  danmaku_count   INTEGER NOT NULL DEFAULT 0 CHECK (danmaku_count >= 0),
+  gift_count      INTEGER NOT NULL DEFAULT 0 CHECK (gift_count >= 0),
+  gift_total_fen  INTEGER NOT NULL DEFAULT 0 CHECK (gift_total_fen >= 0),
+  sc_count        INTEGER NOT NULL DEFAULT 0 CHECK (sc_count >= 0),
+  sc_total_fen    INTEGER NOT NULL DEFAULT 0 CHECK (sc_total_fen >= 0),
+  guard_count     INTEGER NOT NULL DEFAULT 0 CHECK (guard_count >= 0),
+  guard_total_fen INTEGER NOT NULL DEFAULT 0 CHECK (guard_total_fen >= 0),
+  like_count      INTEGER NOT NULL DEFAULT 0 CHECK (like_count >= 0),
+  share_count     INTEGER NOT NULL DEFAULT 0 CHECK (share_count >= 0),
+  enter_count     INTEGER NOT NULL DEFAULT 0 CHECK (enter_count >= 0),
   updated_at      INTEGER NOT NULL
 );
 
@@ -361,7 +468,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bililive__viewer_room_user
 CREATE INDEX IF NOT EXISTS idx_bililive__viewer_last_seen
   ON bililive__viewer_stats(room_id, last_seen_at DESC, no DESC);
 
--- 3. 直播间事件归档表（按保留天数定期清扫）
+-- 3. 直播间事件归档表（按保留天数定期清扫，idx_bililive__event_log_ts 加速过期清理）
 CREATE TABLE IF NOT EXISTS bililive__event_log (
   id            TEXT PRIMARY KEY,
   room_id       TEXT NOT NULL,
@@ -371,12 +478,12 @@ CREATE TABLE IF NOT EXISTS bililive__event_log (
   user_id       TEXT,
   viewer_no     INTEGER,
   user_name     TEXT NOT NULL DEFAULT '',
-  is_admin      INTEGER NOT NULL DEFAULT 0,
-  is_anchor     INTEGER NOT NULL DEFAULT 0,
-  guard_level   INTEGER NOT NULL DEFAULT 0,
-  medal_wearing INTEGER NOT NULL DEFAULT 0,
+  is_admin      INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
+  is_anchor     INTEGER NOT NULL DEFAULT 0 CHECK (is_anchor IN (0, 1)),
+  guard_level   INTEGER NOT NULL DEFAULT 0 CHECK (guard_level >= 0),
+  medal_wearing INTEGER NOT NULL DEFAULT 0 CHECK (medal_wearing IN (0, 1)),
   content_text  TEXT NOT NULL DEFAULT '',
-  price_fen     INTEGER NOT NULL DEFAULT 0,
+  price_fen     INTEGER NOT NULL DEFAULT 0 CHECK (price_fen >= 0),
   payload_json  TEXT NOT NULL DEFAULT '{}',
   ts            INTEGER NOT NULL
 );
@@ -385,11 +492,13 @@ CREATE INDEX IF NOT EXISTS idx_bililive__event_log_room_ts
   ON bililive__event_log(room_id, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_bililive__event_log_session
   ON bililive__event_log(session_id, ts DESC) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bililive__event_log_ts
+  ON bililive__event_log(ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bililive__event_log_dedupe
   ON bililive__event_log(room_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 ```
 
-> **PostgreSQL 兼容说明**：Kysely 迁移器在 `dialect === 'postgres'` 时将 `bililive__viewer_stats.no` 映射为 `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`，所有时间戳列映射为 `BIGINT`，保留全部唯一与部分索引语义一致。
+> **PostgreSQL 兼容说明**：通过 `getDialectColumnTypes('postgres')`，在 `dialect === 'postgres'` 时 `bililive__viewer_stats.no` 映射为 `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY`，所有时间戳与金额/短号列映射为 `BIGINT`，布尔列（`is_anchor` / `is_admin` / `medal_wearing`）映射为 `SMALLINT`，`bililive__event_log.payload_json` 映射为 `JSONB NOT NULL DEFAULT '{}'::jsonb`，保留全部 `CHECK`、唯一与部分索引语义一致。
 
 ---
 

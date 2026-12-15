@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：彻底退役早期仅覆盖 Win32 的 C++ 渲染壳，由内置 **`Live2dWebglHub`** 提供**全平台（Windows / macOS / Linux）一致的 WebGL2 Live2D 渲染宿主**——支持挂载至控制平面公开端点 `/public/plugin-live2d`、无 WebUI 时的独立本地回环 HTTP/WS 回退服务，以及无缝接入 `plugin-live-studio` 的 OBS Browser Source 视图 **`/overlay/live2d`**；同时负责不可信第三方 `.model3.json` 模型包的 **`fstat` 同句柄防逃逸校验**、表情/动作/换装控制、舞台物理与缩放参数、**30Hz 音频驱动口型同步（Lip-Sync）**，并按需向 `ctx.commands`（`admin`）与 `ctx.agent`（`live2d:read` / `live2d:express` 默认 `member`）暴露标准互动能力。
+**一句话职责**：彻底退役早期仅覆盖 Win32 的 C++ 渲染壳，由内置 **`Live2dWebglHub`** 提供**全平台（Windows / macOS / Linux）一致的 WebGL2 Live2D 渲染宿主**——支持挂载至控制平面公开端点 `/public/plugin-live2d`、无 WebUI 时的独立本地回环 HTTP/WS 回退服务，以及无缝接入 `plugin-live-studio` 的 OBS Browser Source 视图 **`/overlay/live2d`**；同时负责不可信第三方 `.model3.json` 模型包的 **`fstat` 同句柄防逃逸校验**、表情/动作/换装控制、舞台背景与 2D 仿射变换参数、**30Hz 音频驱动口型同步（Lip-Sync）**，并按需通过 5 个隔离子插件向 `ctx.permissions`、`ctx.commands`（`admin`）、`ctx.agent`（`live2d:read` / `live2d:express` 默认 `member`）与 `ctx.webui` 暴露标准互动能力。
 
 **通俗类比**：把它想象成**自带跨平台 WebGL 舞台幕布的“人偶操纵师”**：
 - **WebGL2 舞台幕布（浏览器 / OBS Browser Source）** 负责把模型、透明背景、实时口型与轻量字幕直接画在 OBS 或任意平台浏览器里，**零 C++ 编译、零平台显卡 API 碎片化**；
@@ -23,7 +23,7 @@
 | **可选 Cubism WebGL SDK** | 用户可按需将官方 `live2dcubismcore.min.js` 放入本地 `sdkDir`（默认 `data/live2d_sdk/`）；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
 | **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站、数据库或 LLM） |
-| **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 等 **`admin`** 级管理指令）、`agent`（注册 `live2d.status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（挂载 `/public/plugin-live2d` 与控制面 RPC） |
+| **可选软探测（5 个隔离子插件）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`permissions`（显式登记 `live2d:read`、`live2d:express`、`live2d:command.express`、`live2d:manage` 4 个冒号能力位，确保无 `commands` 时 Agent 工具不 Fail-Closed）、`commands`（注册 `/表情`、`/动作`、`/换装` [`live2d:command.express`] 与 `/切换模型` [`live2d:manage`]，均默认 `admin`）、`agent`（注册 `live2d.status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（`plugin-live2d:webui` 子插件以 `inject: ['live2d', 'webui']` 随 `webui` 生命周期自动热重绑，挂载 `/public/plugin-live2d`、10 个 `live2d/*` RPC 与 `studio.stage` Slot） |
 | **数据库表** | **0 张表**（模型目录、当前模型路径、表情映射 `emotionMap`、舞台与视口参数统一存于 `elysia.config.json`） |
 
 ---
@@ -36,12 +36,19 @@
 
 | 端点 / 通道 | 作用与安全边界 |
 |---|---|
-| `GET /public/plugin-live2d/` | WebGL2 Live2D 舞台渲染页（透明背景，支持 `?embed=1` 嵌入模式与 OBS Browser Source 捕获；CSP 明确放行 `script-src 'self' 'wasm-unsafe-eval'` 供可选 Cubism WASM 运行） |
-| `GET /public/plugin-live2d/renderer.js` | 同源无内联 WebGL2 渲染脚本（缓冲早期 `lipSync` / `display` 帧直至场景就绪） |
-| `GET /public/plugin-live2d/assets/*` | 经白名单与 `realpath` / `fstat` 严格限域的当前模型贴图、`.model3.json`、`.moc3` 与舞台背景图只读流式分发 |
-| `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 仅当本地 `sdkDir/live2dcubismcore.min.js` 存在时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
-| `WS /public/plugin-live2d/ws` | 实时状态双向推流（首帧下发完整快照 `live2d.snapshot`，增量推送 `live2d.expression`、`live2d.motion`、`live2d.lipSync`、`live2d.stage`、`live2d.transform`、`live2d.display`）；客户端通过 `client.telemetry` 实时回传真实后端模式（含 SDK 损坏时的双向降级）、帧率与受 `window.locked` 控制的交互变换并经防回声守卫写回 L0 配置 |
-| `ctx.live2d.serveWebglAsset(routePath)` | 面向 `plugin-live-studio` 的内部资产复用接缝，使 OBS `/overlay/live2d` 能在自身只读令牌与 `allowedViews` 门禁之后安全复用同一套 WebGL2 脚本与受控模型/SDK 文件 |
+| `GET /public/plugin-live2d/` | WebGL2 Live2D 舞台渲染页（需鉴权令牌；透明背景，支持 `?embed=1` 嵌入模式与 OBS Browser Source 捕获；CSP 放行 `script-src 'self' 'wasm-unsafe-eval'` 供可选 Cubism WASM 运行，`frame-ancestors 'self' obs:`） |
+| `GET /public/plugin-live2d/renderer.js` | 同源无内联 WebGL2 渲染脚本（缓冲早期 `lipSync` / `subtitle` 帧直至场景就绪） |
+| `GET /public/plugin-live2d/snapshot` | 需鉴权令牌的只读渲染状态 JSON 快照（返回 `Live2dWebglStatePayload`） |
+| `GET /public/plugin-live2d/assets/model/*` 与 `/assets/bg/*` | 需鉴权令牌且经扩展名白名单与 `realpath` / `fstat` 严格限域的当前模型（`.model3.json`、`.moc3`、贴图、动作/表情 JSON）与舞台背景图只读分发 |
+| `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 需鉴权令牌；仅当本地 `sdkDir/live2dcubismcore.min.js` 存在（且 `<= 16 MiB`）时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
+| `WS /public/plugin-live2d/ws` | 实时状态双向推流（令牌经 `?token=`、`x-live2d-token` 或 `Sec-WebSocket-Protocol: elysia-live2d.<token>` 校验；首帧下发完整 `snapshot`，增量推送 `lipSync`、`expression`、`motion`、`subtitle`、`stage`）；客户端通过 `client.telemetry` 实时回传真实后端模式与帧率，并在顶层 `interactionLocked === false` 时允许上报 `stage.changed` 经防回声守卫写回 L0 配置 |
+| `ctx.live2d.serveWebglAsset(routePath)` | 面向 `plugin-live-studio` 的内部资产复用接缝（必填方法，返回 `Promise<Response>`，离线时返回 `503`），使 OBS `/overlay/live2d` 能在自身只读令牌与 `allowedViews` 门禁之后安全复用同一套 WebGL2 脚本与受控模型/背景/SDK 文件 |
+
+**WebSocket 抗滥用与每 IP 限流护栏（`/public/plugin-live2d/ws` & 独立回环服务）**：
+- **客户端真实对端 IP 传播**：`Live2dWsUpgradeContext.remoteAddress` 由 `ctx.webui.registerPublicApp` 或独立 HTTP 服务的 `request.socket.remoteAddress` 注入（自动去除 `::ffff:` 映射前缀），与令牌 SHA-256 指纹前 16 位组合为每 IP+令牌共享限流桶键 `<remoteAddress>|<tokenFingerprint>`；
+- **令牌桶与滥用踢线**：默认稳态入站上限 `60 msg/s`、突发容量 `120`；单连接连续超限丢帧达到 `20` 次即以 WS **`1008`（Policy Violation）** 强制断连；
+- **真 LRU 淘汰与活跃连接保护**：共享限流桶表设上限 `maxTrackedRateBuckets = 256`（空闲 TTL `5 分钟`）；每次连接创建与消息命中均通过 `touchRateBucket` 将桶重新移至 `Map` 尾部维持**严格 LRU 顺序**，淘汰时**仅淘汰 `activeConnections === 0` 的空闲桶**，防止高频短连接 IP 抖动挤掉在线视口的限流状态；
+- **连接与背压上限**：全局并发视口上限 `32`（超限拒升 `429`）、单条入站帧上限 `4 KiB`、慢消费 `bufferedAmount > 256 KiB` 连续丢帧 `3` 次以 WS **`4008`** 断连（鉴权失败 `4001`，停机 `1001`）。
 
 ### 3.2 不可信第三方模型资源安全校验（`fstat` 同句柄防 TOCTOU）
 
@@ -64,11 +71,11 @@
 
 ---
 
-## 四、核心 API、配置 Schema 与 Agent 工具注册
+## 四、核心 API、配置 Schema、事件与 WebUI RPC 契约
 
 ```ts
 import { z } from 'zod'
-import { Context, Service, definePlugin } from '@elysia-ai/kernel'
+import { Context, Service, definePlugin, type Disposable } from '@elysia-ai/kernel'
 
 export const Live2dRenderBackend = {
   WEBGL_CUBISM: 'webgl-cubism',
@@ -77,53 +84,75 @@ export const Live2dRenderBackend = {
 
 export type Live2dRenderBackend = (typeof Live2dRenderBackend)[keyof typeof Live2dRenderBackend]
 
-export const Live2dStageConfig = z.object({
-  windX: z.number().finite().default(0),
-  windY: z.number().finite().default(0),
-  gravityX: z.number().finite().default(0),
-  gravityY: z.number().finite().default(-1),
-  physicsSpeed: z.number().finite().min(0.1).max(3).default(1),
-  bgMode: z.enum(['transparent', 'color', 'image']).default('transparent'),
-  bgColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#000000'),
-  bgAlpha: z.number().finite().min(0).max(1).default(0),
-  bgImage: z.string().default(''),
-  fpsOverlay: z.boolean().default(false),
-})
+export const Live2dExecutorState = {
+  STOPPED: 'stopped',
+  ONLINE: 'online',
+} as const
 
-export const Live2dPluginConfig = z.object({
-  host: z.string().default('127.0.0.1'),
-  port: z.union([z.literal(0), z.number().int().min(1024).max(65535)]).default(19276),
-  standaloneEnabled: z.boolean().default(true),
-  token: z.string().optional().meta({ secret: true }),
-  modelsDir: z.string().default('data/models'),
-  stageBackgroundDir: z.string().default('data/live2d_bg'),
-  sdkDir: z.string().default('data/live2d_sdk'),
-  activeModelPath: z.string().default(''),
-  lipSyncEnabled: z.boolean().default(true),
-  lipSyncGain: z.number().finite().min(0.2).max(4).default(1.8),
-  /** 语义情绪 → 模型表情/动作映射表（供 Agent 与即时规则复用） */
-  emotionMap: z.record(
-    z.string(),
-    z.object({
-      expression: z.string().optional(),
-      motion: z.string().optional(),
-    }),
-  ).prefault({}),
-  stage: Live2dStageConfig.prefault({}),
-  window: z
-    .object({
-      width: z.number().int().min(200).max(3840).default(720),
-      height: z.number().int().min(200).max(2160).default(960),
-      transparent: z.boolean().default(true),
-      /** @deprecated 早期桌面窗口遗留兼容字段，WebGL2 模式下无操作 */
-      alwaysOnTop: z.boolean().default(true),
-      /** @deprecated 早期桌面窗口遗留兼容字段，WebGL2 模式下无操作 */
-      clickThrough: z.boolean().default(false),
-      /** 控制浏览器 WebGL 舞台拖拽与滚轮缩放锁定开关 */
-      locked: z.boolean().default(false),
-    })
-    .prefault({}),
-})
+export type Live2dExecutorState = (typeof Live2dExecutorState)[keyof typeof Live2dExecutorState]
+
+export const Live2dStageConfig = z
+  .object({
+    windX: z.number().finite().default(0),
+    bgMode: z.enum(['transparent', 'color', 'image']).default('transparent'),
+    bgColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#000000'),
+    bgAlpha: z.number().finite().min(0).max(1).default(0),
+    bgImage: z.string().default(''),
+    fpsOverlay: z.boolean().default(false),
+  })
+  .strict()
+
+export type Live2dStageConfig = z.infer<typeof Live2dStageConfig>
+
+export const Live2dTransformConfig = z
+  .object({
+    scale: z.number().finite().min(0.05).max(10).default(1),
+    offsetX: z.number().finite().default(0),
+    offsetY: z.number().finite().default(0),
+  })
+  .strict()
+
+export type Live2dTransformConfig = z.infer<typeof Live2dTransformConfig>
+
+export const Live2dEmotionMappingSchema = z
+  .object({
+    expression: z.string().min(1).optional(),
+    motion: z.string().min(1).optional(),
+  })
+  .strict()
+
+export const Live2dExtraAssetConfigSchema = z
+  .object({
+    type: z.enum(['expression', 'motion']),
+    file: z.string().min(1),
+    name: z.string().min(1).optional(),
+    group: z.string().min(1).optional(),
+  })
+  .strict()
+
+export type Live2dExtraAssetConfig = z.infer<typeof Live2dExtraAssetConfigSchema>
+
+export const Live2dPluginConfig = z
+  .object({
+    host: z.string().default('127.0.0.1'),
+    port: z.union([z.literal(0), z.number().int().min(1024).max(65535)]).default(19276),
+    standaloneEnabled: z.boolean().default(true),
+    token: z.string().optional().meta({ secret: true }),
+    modelsDir: z.string().default('data/models'),
+    stageBackgroundDir: z.string().default('data/live2d_bg'),
+    sdkDir: z.string().default('data/live2d_sdk'),
+    activeModelPath: z.string().default(''),
+    extraAssets: z.array(Live2dExtraAssetConfigSchema).default([]),
+    lipSyncEnabled: z.boolean().default(true),
+    lipSyncGain: z.number().finite().min(0.2).max(4).default(1.8),
+    /** 语义情绪 → 模型表情/动作映射表（供 Agent 与即时规则复用） */
+    emotionMap: z.record(z.string(), Live2dEmotionMappingSchema).prefault({}),
+    transform: Live2dTransformConfig.prefault({}),
+    stage: Live2dStageConfig.prefault({}),
+    /** 锁定浏览器 WebGL2 舞台拖拽与滚轮缩放交互 */
+    interactionLocked: z.boolean().default(false),
+  })
+  .strict()
 
 export type Live2dPluginConfig = z.infer<typeof Live2dPluginConfig>
 
@@ -139,41 +168,119 @@ export interface Live2dModelSnapshot {
   readonly diagnostics: readonly string[]
 }
 
+export interface Live2dSubtitleState {
+  readonly text: string
+  readonly style: string
+  readonly emotion: string | null
+  readonly expiresAt: number | null
+  readonly updatedAt: number
+}
+
+export interface Live2dWebglModelAssets {
+  readonly relativeModelPath: string
+  readonly moc3RelPath: string
+  readonly textureRelPaths: readonly string[]
+  readonly expressionFiles: Readonly<Record<string, string>>
+  readonly motionFiles: Readonly<Record<string, string>>
+}
+
+export interface Live2dWebglStatePayload {
+  readonly backend: Live2dRenderBackend
+  readonly sdkAvailable: boolean
+  readonly connected: boolean
+  readonly clientCount: number
+  readonly model: Live2dModelSnapshot
+  readonly assets: Live2dWebglModelAssets | null
+  readonly activeMotion: string
+  readonly mouthOpenY: number
+  readonly transform: Live2dTransformConfig
+  readonly stage: Live2dStageConfig
+  readonly interactionLocked: boolean
+  readonly subtitle: Live2dSubtitleState | null
+  readonly updatedAt: number
+}
+
+export type Live2dWebglPushFrame =
+  | { readonly type: 'snapshot'; readonly state: Live2dWebglStatePayload }
+  | { readonly type: 'lipSync'; readonly mouthOpenY: number; readonly ts: number }
+  | { readonly type: 'expression'; readonly currentExpression: string | null; readonly updatedAt: number }
+  | { readonly type: 'motion'; readonly activeMotion: string; readonly updatedAt: number }
+  | { readonly type: 'subtitle'; readonly subtitle: Live2dSubtitleState | null }
+  | {
+      readonly type: 'stage'
+      readonly stage: Live2dStageConfig
+      readonly transform: Live2dTransformConfig
+      readonly interactionLocked: boolean
+      readonly updatedAt: number
+    }
+
+export interface Live2dParametersSnapshot {
+  readonly connected: boolean
+  readonly model: Live2dModelSnapshot
+  readonly activeMotion: string
+  readonly mouthOpenY: number
+  readonly transform: Live2dTransformConfig
+  readonly stage: Live2dStageConfig
+  readonly interactionLocked: boolean
+  readonly emotionKeys: readonly string[]
+}
+
+export interface Live2dPlayMotionOptions {
+  readonly group?: string
+  readonly index?: number
+}
+
 export interface Live2dServiceApi {
   readonly connected: boolean
   getStatus(): Live2dModelSnapshot
+  getParametersSnapshot(): Live2dParametersSnapshot
+  getWebglState(): Live2dWebglStatePayload
+  getRendererUrl(): string | null
+  /** 供 OBS /overlay/live2d 令牌受控复用的只读 WebGL 静态资源与模型/背景/SDK 读取接缝 */
+  serveWebglAsset(routePath: string): Promise<Response>
+  subscribeState(listener: (frame: Live2dWebglPushFrame) => void): Disposable
   loadModel(relativePath: string): Promise<{ readonly ok: boolean; readonly diagnostics: readonly string[]; readonly error?: string }>
   reloadModel(): Promise<void>
+  listModels(): Promise<readonly string[]>
+  loadExtra(asset: Live2dExtraAssetConfig): Promise<void>
   setExpression(name: string): Promise<void>
   resetExpression(): Promise<void>
-  playMotion(name: string): Promise<void>
+  playMotion(name: string, options?: Live2dPlayMotionOptions): Promise<void>
   applyEmotion(emotionKey: string): Promise<void>
   switchCostume(expressionName: string): Promise<void>
   showDisplay(payload: { readonly text: string; readonly style?: string; readonly emotion?: string; readonly durationMs?: number }): Promise<void>
-  setLocked(locked: boolean): Promise<void>
-  applyStage(patch: Partial<z.infer<typeof Live2dStageConfig>>): Promise<void>
-  /** 供 OBS /overlay/live2d 令牌受控复用的只读 WebGL 静态资源与模型/SDK 资产读取接缝 */
-  serveWebglAsset?(routePath: string): Promise<Response | null>
+  setLocked(isLocked: boolean): Promise<void>
+  applyStage(patch: Partial<Live2dStageConfig>): Promise<void>
+  applyTransform(patch: Partial<Live2dTransformConfig>): Promise<void>
+  sendLipSync(mouthOpenY: number): void
 }
 
 declare module '@elysia-ai/kernel' {
   interface Context {
     live2d: Live2dServiceApi
   }
+  interface Events {
+    'live2d/executor-state'(event: { readonly state: Live2dExecutorState; readonly message?: string }): void
+    'live2d/model-loaded'(event: { readonly path: string; readonly snapshot: Live2dModelSnapshot }): void
+    'live2d/stage-changed'(event: {
+      readonly stage?: Partial<Live2dStageConfig>
+      readonly transform?: Partial<Live2dTransformConfig>
+    }): void
+  }
 }
 
 /** 可选子插件：仅当 ctx.agent 上线时自动挂载 Live2D 表达工具（live2d:read / live2d:express 默认 member 档位） */
 const Live2dAgentToolsAddon = definePlugin({
-  name: 'plugin-live2d:agent-tools',
+  name: 'plugin-live2d:agent',
   inject: ['live2d', 'agent'] as const,
   apply(ctx: Context) {
     ctx.agent.registerTool({
       name: 'live2d.express',
       description: '控制虚拟主播 Live2D 形象的表情或播放指定动作',
       inputSchema: z.object({
-        emotion: z.string().optional(),
-        expression: z.string().optional(),
-        motion: z.string().optional(),
+        emotion: z.string().trim().min(1).optional(),
+        expression: z.string().trim().min(1).optional(),
+        motion: z.string().trim().min(1).optional(),
       }),
       readOnly: false,
       destructive: false,
@@ -199,32 +306,27 @@ export class Live2dService extends Service implements Live2dServiceApi {
   static readonly inject = ['config'] as const
   static readonly Config = Live2dPluginConfig
 
-  #config: Live2dPluginConfig
-  #connected = true
+  private readonly config: Live2dPluginConfig
+  private isOnline = true
 
   constructor(ctx: Context, config: Live2dPluginConfig) {
     super(ctx, Live2dService.provide)
-    this.#config = config
+    this.config = config
   }
 
   get connected(): boolean {
-    return this.#connected
+    return this.isOnline
   }
 
   async [Service.init](): Promise<void> {
     this.ctx.plugin(Live2dAgentToolsAddon)
-    // 可选挂接 audio 口型同步子插件：audio 上线自动订阅，audio 卸载自动清理
-    const audio = this.ctx.get('audio', true)
-    if (audio && this.#config.lipSyncEnabled) {
-      this.ctx.effect(() => audio.subscribeLevels(() => {}), 'live2d:lip-sync')
-    }
   }
 
   getStatus(): Live2dModelSnapshot {
     return {
       loaded: false,
       backend: Live2dRenderBackend.WEBGL_PREVIEW,
-      path: this.#config.activeModelPath,
+      path: this.config.activeModelPath,
       expressions: [],
       motions: [],
       currentExpression: null,
@@ -234,27 +336,97 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
   }
 
+  getParametersSnapshot(): Live2dParametersSnapshot {
+    return {
+      connected: this.connected,
+      model: this.getStatus(),
+      activeMotion: '',
+      mouthOpenY: 0,
+      transform: this.config.transform,
+      stage: this.config.stage,
+      interactionLocked: this.config.interactionLocked,
+      emotionKeys: Object.keys(this.config.emotionMap),
+    }
+  }
+
+  getWebglState(): Live2dWebglStatePayload {
+    return {
+      backend: Live2dRenderBackend.WEBGL_PREVIEW,
+      sdkAvailable: false,
+      connected: this.connected,
+      clientCount: 0,
+      model: this.getStatus(),
+      assets: null,
+      activeMotion: '',
+      mouthOpenY: 0,
+      transform: this.config.transform,
+      stage: this.config.stage,
+      interactionLocked: this.config.interactionLocked,
+      subtitle: null,
+      updatedAt: Date.now(),
+    }
+  }
+
+  getRendererUrl(): string | null {
+    return null
+  }
+
+  async serveWebglAsset(_routePath: string): Promise<Response> {
+    return new Response('Live2D WebGL renderer offline', { status: 503 })
+  }
+
+  subscribeState(_listener: (frame: Live2dWebglPushFrame) => void): Disposable {
+    return () => {}
+  }
+
   async loadModel(_relativePath: string): Promise<{ readonly ok: boolean; readonly diagnostics: readonly string[]; readonly error?: string }> {
     return { ok: false, diagnostics: [], error: 'model-not-found' }
   }
 
   async reloadModel(): Promise<void> {}
+  async listModels(): Promise<readonly string[]> {
+    return []
+  }
+  async loadExtra(_asset: Live2dExtraAssetConfig): Promise<void> {}
   async setExpression(_name: string): Promise<void> {}
   async resetExpression(): Promise<void> {}
-  async playMotion(_name: string): Promise<void> {}
+  async playMotion(_name: string, _options?: Live2dPlayMotionOptions): Promise<void> {}
   async applyEmotion(_emotionKey: string): Promise<void> {}
   async switchCostume(_expressionName: string): Promise<void> {}
   async showDisplay(_payload: { readonly text: string; readonly style?: string; readonly emotion?: string; readonly durationMs?: number }): Promise<void> {}
-  async setLocked(_locked: boolean): Promise<void> {}
-  async applyStage(_patch: Partial<z.infer<typeof Live2dStageConfig>>): Promise<void> {}
+  async setLocked(_isLocked: boolean): Promise<void> {}
+  async applyStage(_patch: Partial<Live2dStageConfig>): Promise<void> {}
+  async applyTransform(_patch: Partial<Live2dTransformConfig>): Promise<void> {}
+  sendLipSync(_mouthOpenY: number): void {}
 }
 ```
+
+> **配置与事件清理说明**：
+> - `Live2dPluginConfig` 已移除全部 7 个废弃桌面窗口键（`window.*`）与 4 个无实际 WebGL 驱动的舞台物理死键（`windY`、`gravityX`、`gravityY`、`physicsSpeed`），交互锁定收敛为顶层 `interactionLocked`，并统一启用 `.strict()`；
+> - 活跃领域事件严格收敛为 **3 个**（`live2d/executor-state`、`live2d/model-loaded`、`live2d/stage-changed`），`Live2dExecutorState` 收敛为 `'stopped' | 'online'`，历史无发射点的 `live2d/window-moved` 与 `live2d/executor-error` 已移除。
+
+### 4.2 WebUI RPC 清单（10 个 `live2d/*` 方法）与子插件托管
+
+独立子插件 `plugin-live2d:webui`（`inject: ['live2d', 'webui']`）在 `ctx.webui` 就绪或 L1 重载时自动注册公开渲染路由 `/public/plugin-live2d`、`studio.stage` Slot（`live2d-stage-control`，`kind: 'schema-widget'`）以及以下 **10 个** RPC（已移除废弃的 `live2d/applyWindow`）：
+
+| RPC 方法 | 访问角色 | 入参 Schema（`.strict()`） | 出参 Schema | 说明 |
+|---|---|---|---|---|
+| `live2d/status` | `observer` | `z.object({}).strict().prefault({})` | `Live2dParametersSnapshot` | 读取当前模型状态、表情/动作、舞台、变换与 `interactionLocked` |
+| `live2d/listModels` | `observer` | `z.object({}).strict().prefault({})` | `{ models: string[] }` | 扫描 `modelsDir` 下通过安全校验的 `.model3.json` 清单 |
+| **`live2d/rendererUrl`** | **`owner`** | `z.object({}).strict().prefault({})` | `{ url: string \| null, backend, sdkAvailable, clientCount }` | 返回带访问令牌的 WebGL2 渲染页 URL（因含访问凭证已提升至 `owner`） |
+| `live2d/loadModel` | `owner` | `{ path: string (min 1) }` | `{ ok, diagnostics, error? }` | 校验并加载指定 `.model3.json` 模型包 |
+| `live2d/setExpression` | `owner` | `{ name: string \| null }` | `{ ok: true }` | 设置表情；传 `null` 恢复默认中性表情 |
+| `live2d/playMotion` | `owner` | `{ name, group?, index? }` | `{ ok: true }` | 触发指定动作（支持 `group`/`index` 回退） |
+| `live2d/applyEmotion` | `owner` | `{ emotionKey: string (min 1) }` | `{ ok: true }` | 按 `emotionMap` 应用语义情绪映射 |
+| `live2d/applyStage` | `owner` | `Live2dStageConfig.partial().strict()` | `{ ok: true }` | 应用舞台局部补丁（`windX` / 背景 / `fpsOverlay`） |
+| `live2d/applyTransform` | `owner` | `Live2dTransformConfig.partial().strict()` | `{ ok: true }` | 应用 2D 仿射变换补丁（`scale` / `offsetX` / `offsetY`） |
+| `live2d/setLocked` | `owner` | `{ locked: boolean }` | `{ ok: true }` | 切换顶层 `interactionLocked` 交互锁 |
 
 ---
 
 ## 五、能力档位、重同步与验收场景
 
-1. **权限档位矩阵（对齐 `check:capabilities`）**：AI 工具 `live2d.status`（`live2d:read`）与 `live2d.express`（`live2d:express`）默认归属 **`member`** 档位，允许普通对话与直播认知安全驱动形象表达；聊天管理指令（`/表情`、`/动作`、`/换装`）与模型加载/舞台写操作 RPC 均锁定 **`admin` / `owner`** 档位；
+1. **权限档位矩阵（统一冒号能力位，对齐 `check:capabilities`）**：通过 `plugin-live2d:permissions` 子插件显式登记 4 个冒号能力位——AI 工具 `live2d.status`（`live2d:read`）与 `live2d.express`（`live2d:express`）默认归属 **`member`** 档位；聊天管理指令（`/表情`、`/动作`、`/换装` 绑定 `live2d:command.express`；`/切换模型` 绑定 `live2d:manage`）默认 **`admin`** 档位；含令牌的 `live2d/rendererUrl` 与全部写操作 RPC 均锁定 **`owner`** 档位；
 2. **浏览器 / OBS 断线重连瞬时同步**：任意 WebGL2 舞台视口（`/public/plugin-live2d`、独立回环端或 OBS `/overlay/live2d`）建立 WS 连接后首帧立刻获得完整 `live2d.snapshot`（当前模型、表情、变换、舞台与字幕），无需手动重启即可无缝恢复；
 3. **模型目录逃逸与 `fstat` TOCTOU 拦截**：构造包含 `../../etc/passwd`、`..%2f` 或符号链接指向 `modelsDir` 外的 `.model3.json`，`loadModel` 与静态资产端点均直接拒绝并记安全告警；
 4. **跨平台真机浏览器验收（Playwright E2E-06）**：在真实无头 Chromium 中挂载模型并通过 OBS `/overlay/live2d` 验证 WebGL2 Canvas 渲染、85% 口型同步实时推送与字幕展示，零页面异常、零 C++ 图形依赖。
