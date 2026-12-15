@@ -84,9 +84,6 @@ export const AUDIO_EVENT_EXECUTOR_STATE = 'audio/executor-state' as const
 /** Volatile WebUI topic name carrying 30Hz RMS/Peak audio levels without ring-buffer storage. */
 export const AUDIO_VOLATILE_LEVELS_TOPIC = 'audio.levels' as const
 
-/** Legacy/native channel alias normalized to {@link AudioChannel.VOICE}. */
-export const LEGACY_VOICE_CHANNEL_ALIAS = 'tts' as const
-
 const HTTP_PROTOCOL = 'http:'
 const HTTPS_PROTOCOL = 'https:'
 const FILE_PROTOCOL = 'file:'
@@ -112,9 +109,6 @@ export const AudioChannel = {
 
 /** Union of canonical {@link AudioChannel} values. */
 export type AudioChannel = (typeof AudioChannel)[keyof typeof AudioChannel]
-
-/** Channel input accepted by RPC normalization, including the native `tts` alias. */
-export type AudioChannelInput = AudioChannel | typeof LEGACY_VOICE_CHANNEL_ALIAS
 
 /**
  * Native audio executor lifecycle modes (`as const`).
@@ -199,19 +193,21 @@ export type AudioErrorCode = (typeof AudioErrorCode)[keyof typeof AudioErrorCode
 /**
  * Synchronous Zod v4 schema for Auto-Ducking parameters.
  */
-export const AudioDuckingConfigSchema = z.object({
-  /** Whether Auto-Ducking attenuates `music` while `voice` plays (defaults to `true`). */
-  enabled: z.boolean().default(true),
-  /** Target `music` multiplier while ducked, within `[0.05, 1]` (defaults to `0.3`). */
-  ratio: z.number().min(MIN_DUCKING_RATIO).max(MAX_DUCKING_RATIO).default(DEFAULT_DUCKING_RATIO),
-  /** Silence duration in milliseconds before restoring `music` volume (defaults to `350`). */
-  releaseDelayMs: z
-    .number()
-    .int()
-    .min(MIN_DUCKING_RELEASE_DELAY_MS)
-    .max(MAX_DUCKING_RELEASE_DELAY_MS)
-    .default(DEFAULT_DUCKING_RELEASE_DELAY_MS),
-})
+export const AudioDuckingConfigSchema = z
+  .object({
+    /** Whether Auto-Ducking attenuates `music` while `voice` plays (defaults to `true`). */
+    enabled: z.boolean().default(true),
+    /** Target `music` multiplier while ducked, within `[0.05, 1]` (defaults to `0.3`). */
+    ratio: z.number().min(MIN_DUCKING_RATIO).max(MAX_DUCKING_RATIO).default(DEFAULT_DUCKING_RATIO),
+    /** Silence duration in milliseconds before restoring `music` volume (defaults to `350`). */
+    releaseDelayMs: z
+      .number()
+      .int()
+      .min(MIN_DUCKING_RELEASE_DELAY_MS)
+      .max(MAX_DUCKING_RELEASE_DELAY_MS)
+      .default(DEFAULT_DUCKING_RELEASE_DELAY_MS),
+  })
+  .strict()
 
 /**
  * Synchronous Zod v4 configuration schema for `@elysia-ai/plugin-audio`.
@@ -219,48 +215,66 @@ export const AudioDuckingConfigSchema = z.object({
  * Uses `.prefault({})` on nested `ducking` per Zod v4 rules and marks `token`
  * with `.meta({ secret: true })` so control-plane snapshots always mask it.
  */
-export const AudioPluginConfig = z.object({
-  /** Executor lifecycle mode: `managed` (default) or `attach`. */
-  mode: z
-    .enum([AudioExecutorMode.MANAGED, AudioExecutorMode.ATTACH])
-    .default(AudioExecutorMode.MANAGED),
-  /** Path to the native `elysia-audio-executor` binary used in `managed` mode. */
-  executablePath: z.string().default(''),
-  /** Loopback TCP port where the native audio executor listens (`0` for dynamic managed port, default `19277`). */
-  port: z
-    .union([
-      z.literal(DYNAMIC_EXECUTOR_PORT),
-      z.number().int().min(MIN_EXECUTOR_PORT).max(MAX_EXECUTOR_PORT),
-    ])
-    .default(DEFAULT_EXECUTOR_PORT),
-  /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
-  token: z.string().optional().meta({ secret: true }),
-  /** Preferred audio output device identifier (`""` uses the OS default device). */
-  deviceId: z.string().default(''),
-  /** Initial `music` bus volume in `[0, 100]` (defaults to `70`). */
-  musicVolume: z
-    .number()
-    .int()
-    .min(MIN_AUDIO_VOLUME)
-    .max(MAX_AUDIO_VOLUME)
-    .default(DEFAULT_MUSIC_VOLUME),
-  /** Initial `voice` bus volume in `[0, 100]` (defaults to `100`). */
-  voiceVolume: z
-    .number()
-    .int()
-    .min(MIN_AUDIO_VOLUME)
-    .max(MAX_AUDIO_VOLUME)
-    .default(DEFAULT_VOICE_VOLUME),
-  /** Auto-Ducking attenuation and release timing parameters. */
-  ducking: AudioDuckingConfigSchema.prefault({}),
-  /** Whitelisted directories permitted for local `file://` audio playback. */
-  allowedFileRoots: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_FILE_ROOTS]),
-  /**
-   * Optional local `ffmpeg` binary path used as a CLI WAV-transcoding fallback on platforms
-   * without an OS AAC/MP4 decoder (e.g. Linux) or for `.opus` streams (`""` disables CLI fallback).
-   */
-  ffmpegPath: z.string().default(''),
-})
+export const AudioPluginConfig = z
+  .object({
+    /** Executor lifecycle mode: `managed` (default) or `attach`. */
+    mode: z
+      .enum([AudioExecutorMode.MANAGED, AudioExecutorMode.ATTACH])
+      .default(AudioExecutorMode.MANAGED),
+    /** Path to the native `elysia-audio-executor` binary used in `managed` mode. */
+    executablePath: z.string().default(''),
+    /** Loopback TCP port where the native audio executor listens (`0` for dynamic managed port, default `19277`). */
+    port: z
+      .union([
+        z.literal(DYNAMIC_EXECUTOR_PORT),
+        z.number().int().min(MIN_EXECUTOR_PORT).max(MAX_EXECUTOR_PORT),
+      ])
+      .default(DEFAULT_EXECUTOR_PORT),
+    /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
+    token: z.string().optional().meta({ secret: true }),
+    /** Preferred audio output device identifier (`""` uses the OS default device). */
+    deviceId: z.string().default(''),
+    /** Initial `music` bus volume in `[0, 100]` (defaults to `70`). */
+    musicVolume: z
+      .number()
+      .int()
+      .min(MIN_AUDIO_VOLUME)
+      .max(MAX_AUDIO_VOLUME)
+      .default(DEFAULT_MUSIC_VOLUME),
+    /** Initial `voice` bus volume in `[0, 100]` (defaults to `100`). */
+    voiceVolume: z
+      .number()
+      .int()
+      .min(MIN_AUDIO_VOLUME)
+      .max(MAX_AUDIO_VOLUME)
+      .default(DEFAULT_VOICE_VOLUME),
+    /** Auto-Ducking attenuation and release timing parameters. */
+    ducking: AudioDuckingConfigSchema.prefault({}),
+    /** Whitelisted directories permitted for local `file://` audio playback. */
+    allowedFileRoots: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_FILE_ROOTS]),
+    /**
+     * Optional local `ffmpeg` binary path used as a CLI WAV-transcoding fallback on platforms
+     * without an OS AAC/MP4 decoder (e.g. Linux) or for `.opus` streams (`""` disables CLI fallback).
+     */
+    ffmpegPath: z.string().default(''),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.mode === AudioExecutorMode.MANAGED && value.executablePath.trim().length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['executablePath'],
+        message: 'Managed audio mode requires a non-empty executablePath',
+      })
+    }
+    if (value.mode === AudioExecutorMode.ATTACH && value.port === DYNAMIC_EXECUTOR_PORT) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['port'],
+        message: 'Attach audio mode requires a concrete port greater than 0',
+      })
+    }
+  })
 
 /** Resolved validated Auto-Ducking configuration shape. */
 export type AudioDuckingConfig = z.infer<typeof AudioDuckingConfigSchema>
@@ -275,8 +289,8 @@ export type AudioPluginConfigInput = z.input<typeof AudioPluginConfig>
  * Playback request submitted to {@link AudioServiceApi.play}.
  */
 export interface AudioPlayRequest {
-  /** Target isolated audio bus (`music`, `voice`, or legacy alias `tts`). */
-  readonly channel: AudioChannelInput
+  /** Target isolated audio bus (`music` or `voice`). */
+  readonly channel: AudioChannel
   /** Optional audio stream URL (`http://`, `https://`, or whitelisted `file://`). */
   readonly url?: string
   /** Optional base64-encoded audio payload (e.g. WAV/PCM/MP3 buffer). */
@@ -394,15 +408,15 @@ export interface AudioServiceApi {
   /** Start playback on the requested isolated bus (`music` or `voice`). */
   play(req: AudioPlayRequest): Promise<void>
   /** Stop playback on a single bus without affecting the sibling bus. */
-  stop(channel: AudioChannelInput): Promise<void>
+  stop(channel: AudioChannel): Promise<void>
   /** Pause playback on a single bus without affecting the sibling bus. */
-  pause(channel: AudioChannelInput): Promise<void>
+  pause(channel: AudioChannel): Promise<void>
   /** Resume paused playback on a single bus without affecting the sibling bus. */
-  resume(channel: AudioChannelInput): Promise<void>
+  resume(channel: AudioChannel): Promise<void>
   /** Seek playback position in milliseconds on a single bus. */
-  seek(channel: AudioChannelInput, positionMs: number): Promise<void>
+  seek(channel: AudioChannel, positionMs: number): Promise<void>
   /** Set user volume (`0..100`) for a single bus, recalculating ducked output if active. */
-  setVolume(channel: AudioChannelInput, volume: number): Promise<void>
+  setVolume(channel: AudioChannel, volume: number): Promise<void>
   /** Select the preferred output device ID (`""` reverts to OS default). */
   setDevice(deviceId: string): Promise<void>
   /** Query available hardware output devices from the native executor. */
@@ -492,20 +506,19 @@ export function createAudioError(options: CreateAudioErrorOptions): ElysiaError 
 }
 
 /**
- * Normalize an audio channel identifier, mapping the native `tts` alias to `voice`.
+ * Validate a canonical audio channel identifier (`music` or `voice`).
  *
- * @param channel - Raw channel name (`'music'`, `'voice'`, or `'tts'`).
+ * @param channel - Raw channel name (`'music'` or `'voice'`).
  * @returns Canonical {@link AudioChannel}.
  * @throws {ElysiaError} With code `RUNTIME_AUDIO_INVALID_CHANNEL` when unrecognized.
  */
 export function normalizeAudioChannel(channel: string): AudioChannel {
-  if (channel === AudioChannel.MUSIC) return AudioChannel.MUSIC
-  if (channel === AudioChannel.VOICE || channel === LEGACY_VOICE_CHANNEL_ALIAS) {
-    return AudioChannel.VOICE
+  if (channel === AudioChannel.MUSIC || channel === AudioChannel.VOICE) {
+    return channel
   }
   throw createAudioError({
     code: AudioErrorCode.INVALID_CHANNEL,
-    message: `Unsupported audio channel "${channel}"; expected "music", "voice", or "tts"`,
+    message: `Unsupported audio channel "${channel}"; expected "music" or "voice"`,
     details: { channel },
   })
 }

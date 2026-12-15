@@ -69,40 +69,60 @@ import {
 const LOGGER_SCOPE = 'adapter-bililive'
 const LIFECYCLE_EFFECT_LABEL = 'adapter-bililive:lifecycle'
 const WEBUI_SERVICE_KEY = 'webui'
+const INTERNAL_SERVICE_EVENT = 'internal/service'
 const RPC_NAMESPACE_BILILIVE = 'bililive'
 const RPC_ACCESS_OBSERVER = 'observer' as const
 const RPC_ACCESS_OWNER = 'owner' as const
 const ERROR_NOT_CONNECTED = 'not-connected'
 const ROOM_NOT_FOUND_MESSAGE = 'Room is not configured'
-const EMPTY_SESSION_STATS_JSON = '{}'
 
-const EmptyRpcInputSchema = z.object({}).prefault({})
-const SendDanmakuRpcInputSchema = z.object({
-  roomId: z.string().min(1),
-  text: z.string().min(1),
-})
-const SendDanmakuRpcOutputSchema = z.object({
-  ok: z.boolean(),
-  error: z.string().optional(),
-})
-const BililiveRoomStateOutputSchema = z.object({
-  id: z.string(),
-  roomId: z.string(),
-  mode: z.enum([BililiveMode.OPEN, BililiveMode.HYBRID, BililiveMode.WEB]),
-  status: z.enum([
-    BililiveRoomStatus.STOPPED,
-    BililiveRoomStatus.STARTING,
-    BililiveRoomStatus.ONLINE,
-    BililiveRoomStatus.RECONNECTING,
-    BililiveRoomStatus.DEGRADED,
-    BililiveRoomStatus.ERROR,
-  ]),
-  reasonCode: z.string().optional(),
-  activeSessionId: z.string().nullable(),
-  onlineCount: z.number().int().nonnegative(),
-  canSendDanmaku: z.boolean(),
-})
-const GetRoomsRpcOutputSchema = z.array(BililiveRoomStateOutputSchema)
+const BILILIVE_EXPLORER_TABLES: readonly BililiveWebuiExplorerTableRegistration[] = Object.freeze([
+  { table: 'bililive__sessions', defaultSortColumn: 'started_at', defaultSortDirection: 'desc' },
+  {
+    table: 'bililive__viewer_stats',
+    defaultSortColumn: 'last_seen_at',
+    defaultSortDirection: 'desc',
+  },
+  { table: 'bililive__event_log', defaultSortColumn: 'ts', defaultSortDirection: 'desc' },
+])
+
+const EmptyRpcInputSchema = z.object({}).strict().prefault({})
+const SendDanmakuRpcInputSchema = z
+  .object({
+    roomId: z.string().min(1),
+    text: z.string().min(1),
+  })
+  .strict()
+const SendDanmakuRpcOutputSchema = z
+  .object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  })
+  .strict()
+const BililiveRoomStateOutputSchema = z
+  .object({
+    id: z.string(),
+    roomId: z.string(),
+    mode: z.enum([BililiveMode.OPEN, BililiveMode.HYBRID, BililiveMode.WEB]),
+    status: z.enum([
+      BililiveRoomStatus.STOPPED,
+      BililiveRoomStatus.STARTING,
+      BililiveRoomStatus.ONLINE,
+      BililiveRoomStatus.RECONNECTING,
+      BililiveRoomStatus.DEGRADED,
+      BililiveRoomStatus.ERROR,
+    ]),
+    reasonCode: z.string().optional(),
+    activeSessionId: z.string().nullable(),
+    onlineCount: z.number().int().nonnegative(),
+    canSendDanmaku: z.boolean(),
+  })
+  .strict()
+const GetRoomsRpcOutputSchema = z
+  .object({
+    items: z.array(BililiveRoomStateOutputSchema),
+  })
+  .strict()
 
 /**
  * Deterministic LIFO teardown step names reported to optional diagnostic observers.
@@ -134,12 +154,22 @@ export interface BililiveWebuiRpcMethodSpec<TInput = unknown, TOutput = unknown>
 }
 
 /**
- * Optional soft-probed WebUI RPC registrar contract obtained via `ctx.get('webui', true)`.
+ * Structural Data Explorer table registration contract compatible with `ctx.webui.registerExplorerTable`.
+ */
+export interface BililiveWebuiExplorerTableRegistration {
+  readonly table: string
+  readonly defaultSortColumn: string
+  readonly defaultSortDirection?: 'asc' | 'desc'
+}
+
+/**
+ * Optional soft-probed WebUI RPC and Data Explorer registrar contract obtained via `ctx.get('webui', true)`.
  */
 export interface BililiveWebuiRpcSeam {
   registerRpc?<TInput = unknown, TOutput = unknown>(
     spec: BililiveWebuiRpcMethodSpec<TInput, TOutput>,
   ): Disposable
+  registerExplorerTable?(registration: BililiveWebuiExplorerTableRegistration): Disposable
 }
 
 /**
@@ -358,6 +388,8 @@ export class BililiveService extends Service implements BililiveServiceApi {
   private readonly auxiliaryDisposers = new Set<Disposable>()
   private statsBatcher: BililiveStatsBatcher | null = null
   private sessionChain: Promise<void> = Promise.resolve()
+  private boundWebui: BililiveWebuiRpcSeam | null = null
+  private detachFromWebui: Disposable | null = null
 
   /**
    * Construct a {@link BililiveService} bound to a Cordis {@link Context}.
@@ -408,11 +440,12 @@ export class BililiveService extends Service implements BililiveServiceApi {
     await orderedEffect(
       this.serviceCtx,
       async function* () {
-        const webuiDisposers = self.mountOptionalWebuiRpcs()
+        const disposeWebuiListener = self.attachWebuiLifecycleListener()
+        self.syncWebuiBindings()
         for (const roomConfig of self.config.rooms) self.mountRoomRuntime(roomConfig)
 
         // LIFO teardown order: flush stats -> cancel combo timers -> stop heartbeats -> appEnd -> close WS.
-        yield () => self.teardownSocketsAndRegistrations(webuiDisposers)
+        yield () => self.teardownSocketsAndRegistrations(disposeWebuiListener)
         yield () => self.endAllOpenSessions()
         yield () => self.stopAllClientTimers()
         yield () => self.cancelAllComboTimers()
@@ -459,7 +492,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       .where('ended_at', 'is', null)
       .executeTakeFirst()
     if (row === undefined) return null
-    return Object.freeze({ id: row.id, startedAt: row.started_at })
+    return Object.freeze({ id: row.id, startedAt: Number(row.started_at) })
   }
 
   /** @inheritdoc */
@@ -1235,8 +1268,8 @@ export class BililiveService extends Service implements BililiveServiceApi {
           first_event_at: null,
           last_event_at: null,
           peak_online: 0,
-          stats_json: EMPTY_SESSION_STATS_JSON,
           close_reason: null,
+          updated_at: timestamp,
         })
         .execute()
       return { sessionId: newSessionId, isNewlyCreated: true }
@@ -1259,7 +1292,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
 
       await asBililiveDb(this.serviceCtx.db.kysely)
         .updateTable('bililive__sessions')
-        .set({ ended_at: timestamp, close_reason: reason })
+        .set({ ended_at: timestamp, close_reason: reason, updated_at: timestamp })
         .where('room_id', '=', roomId)
         .where('ended_at', 'is', null)
         .execute()
@@ -1308,37 +1341,80 @@ export class BililiveService extends Service implements BililiveServiceApi {
     return undefined
   }
 
-  private mountOptionalWebuiRpcs(): readonly Disposable[] {
-    const webui = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as BililiveWebuiRpcSeam | undefined
-    if (webui?.registerRpc === undefined) return []
-    return [
-      webui.registerRpc({
-        namespace: RPC_NAMESPACE_BILILIVE,
-        method: 'getRooms',
-        summary: 'List Bilibili Live room connection states',
-        access: RPC_ACCESS_OBSERVER,
-        requiresServices: [BILILIVE_SERVICE_KEY],
-        input: EmptyRpcInputSchema,
-        output: GetRoomsRpcOutputSchema,
-        handler: () => [...this.getRooms()],
-      }),
-      webui.registerRpc({
-        namespace: RPC_NAMESPACE_BILILIVE,
-        method: 'sendDanmaku',
-        summary: 'Send a test danmaku message to a configured live room',
-        access: RPC_ACCESS_OWNER,
-        requiresServices: [BILILIVE_SERVICE_KEY],
-        input: SendDanmakuRpcInputSchema,
-        output: SendDanmakuRpcOutputSchema,
-        handler: (input) => this.sendDanmaku(input.roomId, input.text),
-      }),
-    ]
+  private attachWebuiLifecycleListener(): Disposable {
+    const eventBus = this.serviceCtx as unknown as {
+      on(event: string, listener: (serviceName: unknown) => void): Disposable
+    }
+    return eventBus.on(INTERNAL_SERVICE_EVENT, (serviceName) => {
+      if (serviceName === WEBUI_SERVICE_KEY) {
+        this.syncWebuiBindings()
+      }
+    })
+  }
+
+  private unbindWebui(): void {
+    const detach = this.detachFromWebui
+    this.detachFromWebui = null
+    this.boundWebui = null
+    detach?.()
+  }
+
+  private syncWebuiBindings(): void {
+    const candidate = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as
+      | BililiveWebuiRpcSeam
+      | undefined
+    const webui =
+      typeof candidate?.registerRpc === 'function' ||
+      typeof candidate?.registerExplorerTable === 'function'
+        ? candidate
+        : null
+    if (webui === this.boundWebui) return
+    this.unbindWebui()
+    if (webui === null) return
+
+    const disposables: Disposable[] = []
+    if (typeof webui.registerRpc === 'function') {
+      disposables.push(
+        webui.registerRpc({
+          namespace: RPC_NAMESPACE_BILILIVE,
+          method: 'getRooms',
+          summary: 'List Bilibili Live room connection states',
+          access: RPC_ACCESS_OBSERVER,
+          requiresServices: [BILILIVE_SERVICE_KEY],
+          input: EmptyRpcInputSchema,
+          output: GetRoomsRpcOutputSchema,
+          handler: () => ({ items: [...this.getRooms()] }),
+        }),
+        webui.registerRpc({
+          namespace: RPC_NAMESPACE_BILILIVE,
+          method: 'sendDanmaku',
+          summary: 'Send a test danmaku message to a configured live room',
+          access: RPC_ACCESS_OWNER,
+          requiresServices: [BILILIVE_SERVICE_KEY],
+          input: SendDanmakuRpcInputSchema,
+          output: SendDanmakuRpcOutputSchema,
+          handler: (input) => this.sendDanmaku(input.roomId, input.text),
+        }),
+      )
+    }
+    if (typeof webui.registerExplorerTable === 'function') {
+      for (const spec of BILILIVE_EXPLORER_TABLES) {
+        disposables.push(webui.registerExplorerTable(spec))
+      }
+    }
+    this.boundWebui = webui
+    this.detachFromWebui = () => {
+      for (const dispose of disposables.splice(0).reverse()) {
+        dispose()
+      }
+    }
   }
 
   private createAndStartStatsBatcher(): BililiveStatsBatcher {
     const batcher = new BililiveStatsBatcher({
       db: this.serviceCtx.db,
       flushIntervalMs: this.deps.statsFlushIntervalMs ?? DEFAULT_STATS_FLUSH_INTERVAL_MS,
+      now: this.now,
       onFlushError: (error) => {
         this.serviceCtx
           .logger(LOGGER_SCOPE)
@@ -1396,7 +1472,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
     this.deps.onTeardownStep?.(BililiveTeardownStep.CALL_APP_END)
   }
 
-  private teardownSocketsAndRegistrations(webuiDisposers: readonly Disposable[]): void {
+  private teardownSocketsAndRegistrations(disposeWebuiListener: Disposable): void {
     for (const room of this.roomsByConfigId.values()) {
       room.client.client.closeSocket()
       room.echoGuard.clear()
@@ -1404,9 +1480,8 @@ export class BililiveService extends Service implements BililiveServiceApi {
     }
     this.roomsByConfigId.clear()
 
-    for (const dispose of webuiDisposers) {
-      dispose()
-    }
+    disposeWebuiListener()
+    this.unbindWebui()
     for (const dispose of this.auxiliaryDisposers) {
       dispose()
     }

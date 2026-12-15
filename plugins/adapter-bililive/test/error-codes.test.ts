@@ -23,10 +23,12 @@ import {
   type BililiveFetchFn,
   type BililiveGiftEvent,
   BililiveOpenErrorCode,
+  BililivePluginConfig,
   type BililivePluginConfigInput,
   BililiveReasonCode,
   BililiveRoomStatus,
   BililiveTeardownStep,
+  type BililiveWebuiExplorerTableRegistration,
   type BililiveWebuiRpcMethodSpec,
   type BililiveWebuiRpcSeam,
   buildOpenPlatformHeaders,
@@ -545,12 +547,16 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     })
   })
 
-  it('registers WebuiService RpcMethodSpec objects cleanly, isolates serviceCtx for db-less callers, and closes CONNECTING sockets without unhandled errors', async () => {
+  it('registers WebuiService RpcMethodSpec + Explorer tables, hot-rebinds late webui, enforces strict config, and isolates serviceCtx', async () => {
+    expect(() => BililivePluginConfig.parse({ rooms: [], unknownKey: true } as unknown)).toThrow()
+
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
     await mountBililiveCoreServices(kernel)
 
     const registeredSpecs = new Map<string, BililiveWebuiRpcMethodSpec>()
+    const registeredTables = new Map<string, BililiveWebuiExplorerTableRegistration>()
     let disposedSpecCount = 0
+    let disposedTableCount = 0
 
     class StrictWebuiRpcStub extends Service implements BililiveWebuiRpcSeam {
       static readonly provide = 'webui' as const
@@ -572,13 +578,27 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
           disposedSpecCount += 1
         }
       }
+      registerExplorerTable(registration: BililiveWebuiExplorerTableRegistration): Disposable {
+        registeredTables.set(registration.table, registration)
+        return () => {
+          registeredTables.delete(registration.table)
+          disposedTableCount += 1
+        }
+      }
     }
 
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StrictWebuiRpcStub)
+    // Mount BililiveService BEFORE webui to verify internal/service late-mount hot-rebind!
     const ServiceClass = createBililiveServiceClass({ shouldAutoStartRooms: false })
     const bililiveFiber = await kernel.mountRootChild(RootChildGroup.BUSINESS, ServiceClass, {
       rooms: [],
     })
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StrictWebuiRpcStub)
+
+    expect([...registeredTables.keys()].sort()).toEqual([
+      'bililive__event_log',
+      'bililive__sessions',
+      'bililive__viewer_stats',
+    ])
 
     const getRoomsSpec = registeredSpecs.get('bililive/getRooms')
     const sendSpec = registeredSpecs.get('bililive/sendDanmaku')
@@ -588,9 +608,9 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
       throw new Error('Expected both bililive RPC specs to be registered')
     }
 
-    const roomsInput = getRoomsSpec.input.parse({})
+    const roomsInput = getRoomsSpec.input.parse(undefined)
     const roomsOut = await getRoomsSpec.handler(roomsInput)
-    expect(getRoomsSpec.output.parse(roomsOut)).toEqual([])
+    expect(getRoomsSpec.output.parse(roomsOut)).toEqual({ items: [] })
 
     const sendInput = sendSpec.input.parse({ roomId: TEST_ROOM_ID, text: 'ping' })
     const sendOut = await sendSpec.handler(sendInput)
@@ -617,6 +637,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
 
     await bililiveFiber.dispose()
     expect(disposedSpecCount).toBe(2)
+    expect(disposedTableCount).toBe(3)
 
     // Verify closeWebSocketSafely handles CONNECTING sockets with zero unhandled error events.
     const hangingServer = createTcpServer()

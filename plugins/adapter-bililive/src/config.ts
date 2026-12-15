@@ -168,12 +168,14 @@ export type BililiveEventType = (typeof BililiveEventType)[keyof typeof Bililive
  * Zod v4 schema for Bilibili Live Open Platform credentials.
  * All secret fields are tagged with `.meta({ secret: true })`.
  */
-export const OpenCredentialsSchema = z.object({
-  accessKeyId: z.string().min(1).meta({ secret: true }),
-  accessKeySecret: z.string().min(1).meta({ secret: true }),
-  appId: z.number().int().positive(),
-  identityCode: z.string().min(1).meta({ secret: true }),
-})
+export const OpenCredentialsSchema = z
+  .object({
+    accessKeyId: z.string().min(1).meta({ secret: true }),
+    accessKeySecret: z.string().min(1).meta({ secret: true }),
+    appId: z.number().int().positive(),
+    identityCode: z.string().min(1).meta({ secret: true }),
+  })
+  .strict()
 
 /** Validated Open Platform credentials shape. */
 export type OpenCredentials = z.infer<typeof OpenCredentialsSchema>
@@ -181,9 +183,11 @@ export type OpenCredentials = z.infer<typeof OpenCredentialsSchema>
 /**
  * Zod v4 schema for Bilibili Web cookie credential used for outbound danmaku.
  */
-export const WebCredentialsSchema = z.object({
-  webCookie: z.string().min(1).meta({ secret: true }),
-})
+export const WebCredentialsSchema = z
+  .object({
+    webCookie: z.string().min(1).meta({ secret: true }),
+  })
+  .strict()
 
 /** Validated Web credentials shape. */
 export type WebCredentials = z.infer<typeof WebCredentialsSchema>
@@ -191,7 +195,9 @@ export type WebCredentials = z.infer<typeof WebCredentialsSchema>
 /**
  * Combined Open Platform + Web cookie credentials required by `hybrid` mode.
  */
-export const HybridCredentialsSchema = OpenCredentialsSchema.extend(WebCredentialsSchema.shape)
+export const HybridCredentialsSchema = OpenCredentialsSchema.extend(
+  WebCredentialsSchema.shape,
+).strict()
 
 /** Validated Hybrid mode credentials shape. */
 export type HybridCredentials = z.infer<typeof HybridCredentialsSchema>
@@ -199,20 +205,22 @@ export type HybridCredentials = z.infer<typeof HybridCredentialsSchema>
 /**
  * Nested reconnect backoff configuration schema (applied with Zod v4 `.prefault({})`).
  */
-export const BililiveReconnectConfigSchema = z.object({
-  baseDelayMs: z
-    .number()
-    .int()
-    .min(MIN_RECONNECT_BASE_MS)
-    .max(MAX_RECONNECT_MAX_MS)
-    .default(DEFAULT_RECONNECT_BASE_MS),
-  maxDelayMs: z
-    .number()
-    .int()
-    .min(MIN_RECONNECT_BASE_MS)
-    .max(MAX_RECONNECT_MAX_MS)
-    .default(DEFAULT_RECONNECT_MAX_MS),
-})
+export const BililiveReconnectConfigSchema = z
+  .object({
+    baseDelayMs: z
+      .number()
+      .int()
+      .min(MIN_RECONNECT_BASE_MS)
+      .max(MAX_RECONNECT_MAX_MS)
+      .default(DEFAULT_RECONNECT_BASE_MS),
+    maxDelayMs: z
+      .number()
+      .int()
+      .min(MIN_RECONNECT_BASE_MS)
+      .max(MAX_RECONNECT_MAX_MS)
+      .default(DEFAULT_RECONNECT_MAX_MS),
+  })
+  .strict()
 
 /** Validated reconnect backoff configuration type. */
 export type BililiveReconnectConfig = z.infer<typeof BililiveReconnectConfigSchema>
@@ -232,26 +240,32 @@ const commonRoomOptionsShape = {
  * operating in `open`, `hybrid`, or `web` mode.
  */
 export const BililiveRoomConfig = z.discriminatedUnion('mode', [
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal(BililiveMode.OPEN),
-    credentials: OpenCredentialsSchema,
-    ...commonRoomOptionsShape,
-  }),
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal(BililiveMode.HYBRID),
-    roomId: z.string().regex(ROOM_ID_PATTERN),
-    credentials: HybridCredentialsSchema,
-    ...commonRoomOptionsShape,
-  }),
-  z.object({
-    id: z.string().min(1),
-    mode: z.literal(BililiveMode.WEB),
-    roomId: z.string().regex(ROOM_ID_PATTERN),
-    webCookie: z.string().optional().meta({ secret: true }),
-    ...commonRoomOptionsShape,
-  }),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal(BililiveMode.OPEN),
+      credentials: OpenCredentialsSchema,
+      ...commonRoomOptionsShape,
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal(BililiveMode.HYBRID),
+      roomId: z.string().regex(ROOM_ID_PATTERN),
+      credentials: HybridCredentialsSchema,
+      ...commonRoomOptionsShape,
+    })
+    .strict(),
+  z
+    .object({
+      id: z.string().min(1),
+      mode: z.literal(BililiveMode.WEB),
+      roomId: z.string().regex(ROOM_ID_PATTERN),
+      webCookie: z.string().optional().meta({ secret: true }),
+      ...commonRoomOptionsShape,
+    })
+    .strict(),
 ])
 
 /** Validated single-room configuration discriminated union type. */
@@ -261,18 +275,20 @@ export type BililiveRoomConfig = z.infer<typeof BililiveRoomConfig>
  * Complete synchronous Zod v4 configuration schema for `@elysia-ai/adapter-bililive`.
  * Nested object defaults strictly use `.prefault({})` per Zod v4 conventions.
  */
-export const BililivePluginConfig = z.object({
-  rooms: z.array(BililiveRoomConfig).default([]),
-  eventRetentionDays: z
-    .number()
-    .int()
-    .min(MIN_EVENT_RETENTION_DAYS)
-    .max(MAX_EVENT_RETENTION_DAYS)
-    .default(DEFAULT_EVENT_RETENTION_DAYS),
-  sendIntervalMs: z.number().int().min(MIN_SEND_INTERVAL_MS).default(DEFAULT_SEND_INTERVAL_MS),
-  autoMigrateLegacyOpenIdentities: z.boolean().default(true),
-  reconnect: BililiveReconnectConfigSchema.prefault({}),
-})
+export const BililivePluginConfig = z
+  .object({
+    rooms: z.array(BililiveRoomConfig).default([]),
+    eventRetentionDays: z
+      .number()
+      .int()
+      .min(MIN_EVENT_RETENTION_DAYS)
+      .max(MAX_EVENT_RETENTION_DAYS)
+      .default(DEFAULT_EVENT_RETENTION_DAYS),
+    sendIntervalMs: z.number().int().min(MIN_SEND_INTERVAL_MS).default(DEFAULT_SEND_INTERVAL_MS),
+    autoMigrateLegacyOpenIdentities: z.boolean().default(true),
+    reconnect: BililiveReconnectConfigSchema.prefault({}),
+  })
+  .strict()
 
 /** Validated plugin configuration type inferred from {@link BililivePluginConfig}. */
 export type BililivePluginConfig = z.infer<typeof BililivePluginConfig>

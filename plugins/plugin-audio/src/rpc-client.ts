@@ -5,7 +5,7 @@
  * protocol/role verification (`protocolVersion === 1 && role === 'audio-executor'`),
  * 30s `system.ping` heartbeats triggering reconnect after 2 consecutive failures,
  * monotonic connection epoch fencing, request timeout / `AbortSignal` propagation,
- * and `tts` -> `voice` channel alias normalization.
+ * and canonical `music` / `voice` channel validation.
  */
 
 import { type CancellableOptions, isPlainRecord } from '@elysia-ai/kernel'
@@ -424,8 +424,8 @@ export class AudioRpcClient {
   /**
    * Send a JSON-RPC 2.0 request to the connected audio executor.
    *
-   * Automatically maps `params.channel === 'tts'` to `'voice'` and enforces
-   * per-call timeout and `AbortSignal` cancellation.
+   * Validates canonical `params.channel` (`music` or `voice`) when supplied and
+   * enforces per-call timeout and `AbortSignal` cancellation.
    *
    * @typeParam TResult - Expected JSON-RPC `result` type.
    * @param method - JSON-RPC method name.

@@ -449,9 +449,17 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     expect(audio.getState().music.playing).toBe(true)
     expect(audio.getState().voice.playing).toBe(false)
 
-    // Start voice using legacy 'tts' alias -> normalizes to 'voice' and ducks music to 21.
+    // Legacy 'tts' alias is rejected; canonical 'voice' bus ducks music to 21.
+    await expect(
+      audio.play({
+        channel: 'tts' as AudioChannel,
+        audioBase64: Buffer.from('RIFFmockwav').toString('base64'),
+        format: 'wav',
+      }),
+    ).rejects.toMatchObject({ code: AudioErrorCode.INVALID_CHANNEL })
+
     await audio.play({
-      channel: 'tts',
+      channel: AudioChannel.VOICE,
       audioBase64: Buffer.from('RIFFmockwav').toString('base64'),
       format: 'wav',
       title: 'Greeting',
@@ -637,6 +645,10 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
       'audio.setDevice',
       'audio.setVolume',
     ])
+    const rpcListDevices = mockWebui.registeredRpcs.get('audio.listDevices')
+    const listedDevices = await rpcListDevices?.handler(rpcListDevices.input.parse(undefined))
+    expect(rpcListDevices?.output.parse(listedDevices)).toEqual({ items: MOCK_DEVICES })
+
     const rpcSetVolume = mockWebui.registeredRpcs.get('audio.setVolume')
     await rpcSetVolume?.handler({ channel: AudioChannel.MUSIC, volume: TEST_RPC_UPDATED_VOLUME })
     expect(kernel.root.audio.getState().music.volume).toBe(TEST_RPC_UPDATED_VOLUME)
@@ -1340,5 +1352,55 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
 
     unsubscribeLogs()
     await audioFiber.dispose()
+  })
+
+  it('hot-rebinds all 4 audio RPCs when webui mounts after AudioService or reloads', async () => {
+    const executor = await startMockAudioExecutor({ token: SECRET_TOKEN_VALUE })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const audioFiber = await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({ rootDir: dir }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+      },
+    )
+
+    const lateWebuiFiber = await kernel.mountRootChild(
+      RootChildGroup.CONTROL_PLANE,
+      MockWebuiControlPlaneService,
+    )
+    const lateWebui = kernel.root.get('webui', true) as MockWebuiControlPlaneService
+    expect([...lateWebui.registeredRpcs.keys()].sort()).toEqual([
+      'audio.getState',
+      'audio.listDevices',
+      'audio.setDevice',
+      'audio.setVolume',
+    ])
+
+    await lateWebuiFiber.dispose()
+    expect(lateWebui.registeredRpcs.size).toBe(0)
+
+    const reloadedWebuiFiber = await kernel.mountRootChild(
+      RootChildGroup.CONTROL_PLANE,
+      MockWebuiControlPlaneService,
+    )
+    const reloadedWebui = kernel.root.get('webui', true) as MockWebuiControlPlaneService
+    expect([...reloadedWebui.registeredRpcs.keys()].sort()).toEqual([
+      'audio.getState',
+      'audio.listDevices',
+      'audio.setDevice',
+      'audio.setVolume',
+    ])
+
+    await audioFiber.dispose()
+    expect(reloadedWebui.registeredRpcs.size).toBe(0)
+    await reloadedWebuiFiber.dispose()
   })
 })

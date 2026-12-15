@@ -32,9 +32,10 @@ describe('AudioPluginConfig schema and Auto-Ducking state machine', () => {
     vi.useRealTimers()
   })
 
-  it('applies Zod v4 defaults via .prefault({}) and marks token as secret', () => {
-    const parsed = AudioPluginConfig.parse({})
+  it('applies Zod v4 defaults via .prefault({}), enforces strict/mode superRefine, and marks token as secret', () => {
+    const parsed = AudioPluginConfig.parse({ executablePath: '/mock/elysia-audio-executor' })
     expect(parsed.mode).toBe(AudioExecutorMode.MANAGED)
+    expect(parsed.executablePath).toBe('/mock/elysia-audio-executor')
     expect(parsed.port).toBe(DEFAULT_EXECUTOR_PORT)
     expect(parsed.musicVolume).toBe(DEFAULT_MUSIC_VOLUME)
     expect(parsed.voiceVolume).toBe(DEFAULT_VOICE_VOLUME)
@@ -59,7 +60,27 @@ describe('AudioPluginConfig schema and Auto-Ducking state machine', () => {
       allowedFileRoots: expect.any(Object),
     })
 
-    expect(AudioPluginConfig.parse({ port: 0 }).port).toBe(0)
+    expect(
+      AudioPluginConfig.parse({ executablePath: '/mock/elysia-audio-executor', port: 0 }).port,
+    ).toBe(0)
+    expect(
+      AudioPluginConfig.parse({ mode: AudioExecutorMode.ATTACH, port: DEFAULT_EXECUTOR_PORT }),
+    ).toMatchObject({ mode: AudioExecutorMode.ATTACH, port: DEFAULT_EXECUTOR_PORT })
+    expect(() => AudioPluginConfig.parse({})).toThrow()
+    expect(() => AudioPluginConfig.parse({ executablePath: '   ' })).toThrow()
+    expect(() => AudioPluginConfig.parse({ mode: AudioExecutorMode.ATTACH, port: 0 })).toThrow()
+    expect(() =>
+      AudioPluginConfig.parse({
+        mode: AudioExecutorMode.ATTACH,
+        unknownKey: true,
+      } as unknown),
+    ).toThrow()
+    expect(() =>
+      AudioPluginConfig.parse({
+        mode: AudioExecutorMode.ATTACH,
+        ducking: { unknownDuckKey: 1 } as unknown,
+      }),
+    ).toThrow()
     expect(() => AudioPluginConfig.parse({ port: 80 })).toThrow()
     expect(() => AudioPluginConfig.parse({ musicVolume: 101 })).toThrow()
     expect(() => AudioPluginConfig.parse({ ducking: { ratio: 0.01 } })).toThrow()

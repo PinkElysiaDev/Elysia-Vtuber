@@ -598,8 +598,8 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
           first_event_at: BASE_CLOCK_MS - ONE_HOUR_MS,
           last_event_at: BASE_CLOCK_MS - ONE_HOUR_MS,
           peak_online: CRASH_PEAK_ONLINE_A,
-          stats_json: '{}',
           close_reason: null,
+          updated_at: BASE_CLOCK_MS - ONE_HOUR_MS,
         },
         {
           id: 'dangling-crash-2',
@@ -611,8 +611,8 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
           first_event_at: null,
           last_event_at: null,
           peak_online: CRASH_PEAK_ONLINE_B,
-          stats_json: '{}',
           close_reason: null,
+          updated_at: BASE_CLOCK_MS - FIVE_SECONDS_MS,
         },
       ])
       .execute()
@@ -701,8 +701,8 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
         first_event_at: null,
         last_event_at: null,
         peak_online: 0,
-        stats_json: '{}',
         close_reason: null,
+        updated_at: BASE_CLOCK_MS - ONE_SECOND_MS,
       })
       .execute()
 

@@ -226,7 +226,7 @@ describe('AudioRpcClient WS JSON-RPC 2.0 protocol, auth, heartbeat, and cancella
     expect(client.isConnected).toBe(false)
   })
 
-  it('correlates out-of-order responses, maps tts channel alias, and handles timeouts/AbortSignal', async () => {
+  it('correlates out-of-order responses, enforces canonical voice channel, and handles timeouts/AbortSignal', async () => {
     const delayedResponders: Array<() => void> = []
     const server = await startMockExecutor({
       onRequest: (request, socket) => {
@@ -274,11 +274,18 @@ describe('AudioRpcClient WS JSON-RPC 2.0 protocol, auth, heartbeat, and cancella
     clients.push(client)
     await client.connect()
 
-    const aliasResult = await client.call<{ readonly echoChannel: string }>(
+    expect(() =>
+      client.call(ExecutorRpcMethod.PLAYER_PLAY, {
+        channel: 'tts',
+        url: 'https://example.com/speech.wav',
+      }),
+    ).toThrowError(ElysiaError)
+
+    const voiceResult = await client.call<{ readonly echoChannel: string }>(
       ExecutorRpcMethod.PLAYER_PLAY,
-      { channel: 'tts', url: 'https://example.com/speech.wav' },
+      { channel: AudioChannel.VOICE, url: 'https://example.com/speech.wav' },
     )
-    expect(aliasResult.echoChannel).toBe(AudioChannel.VOICE)
+    expect(voiceResult.echoChannel).toBe(AudioChannel.VOICE)
 
     const firstCall = client.call<{ readonly tag: string }>('test.delayed', { tag: 'first' })
     const secondCall = client.call<{ readonly tag: string }>('test.delayed', { tag: 'second' })
@@ -318,14 +325,19 @@ describe('AudioRpcClient WS JSON-RPC 2.0 protocol, auth, heartbeat, and cancella
     expect(() => client.call('test.never', {}, { timeoutMs: Number.NaN })).toThrowError(ElysiaError)
 
     server.sendNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
-      channel: 'tts',
+      channel: AudioChannel.VOICE,
       url: 'https://example.com/speech.wav',
       reason: AudioEndedReason.COMPLETED,
     })
     server.sendNotification(ExecutorNotificationMethod.PLAYER_PROGRESS, {
-      channel: 'tts',
+      channel: AudioChannel.VOICE,
       positionMs: 1_234.6,
       durationMs: 5_000,
+    })
+    server.sendNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: 'tts',
+      url: 'https://example.com/legacy.wav',
+      reason: AudioEndedReason.COMPLETED,
     })
     server.sendNotification(ExecutorNotificationMethod.PLAYER_LEVELS, {
       music: { rms: 0.25, peak: 1.5 },

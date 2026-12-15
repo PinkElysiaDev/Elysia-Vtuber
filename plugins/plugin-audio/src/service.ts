@@ -30,7 +30,6 @@ import {
   AUDIO_SERVICE_KEY,
   AUDIO_VOLATILE_LEVELS_TOPIC,
   AudioChannel,
-  type AudioChannelInput,
   type AudioChannelState,
   type AudioDeviceInfo,
   type AudioEndedEvent,
@@ -48,7 +47,6 @@ import {
   createAudioError,
   DEFAULT_HTTP_AUDIO_CACHE_DIR,
   formatAudioErrorMessage,
-  LEGACY_VOICE_CHANNEL_ALIAS,
   MAX_AUDIO_VOLUME,
   MIN_AUDIO_VOLUME,
   normalizeAudioChannel,
@@ -72,19 +70,16 @@ const AUDIO_SERVICE_EFFECT_LABEL = 'plugin-audio:service'
 const AUDIO_LEVELS_EFFECT_LABEL = 'plugin-audio:levels-subscriber'
 const AUDIO_EXECUTOR_SECRET_KEY = 'audio.executor_token'
 const WEBUI_SERVICE_KEY = 'webui'
+const INTERNAL_SERVICE_EVENT = 'internal/service'
 const GENERATED_TOKEN_BYTES = 24
 const WEBUI_RPC_NAMESPACE = 'audio'
 const WEBUI_RPC_ACCESS_OWNER = 'owner' as const
 const WEBUI_RPC_ACCESS_OBSERVER = 'observer' as const
 const MAX_BRIDGED_URL_ALIASES = 64
 
-const AudioChannelParamSchema = z.enum([
-  AudioChannel.MUSIC,
-  AudioChannel.VOICE,
-  LEGACY_VOICE_CHANNEL_ALIAS,
-])
+const AudioChannelParamSchema = z.enum([AudioChannel.MUSIC, AudioChannel.VOICE])
 
-const EmptyRpcInputSchema = z.object({}).strict()
+const EmptyRpcInputSchema = z.object({}).strict().prefault({})
 
 const SetVolumeRpcInputSchema = z
   .object({
@@ -117,13 +112,19 @@ const AudioStateOutputSchema = z.object({
   voice: AudioChannelStateOutputSchema,
 })
 
-const AudioDeviceListOutputSchema = z.array(
-  z.object({
-    id: z.string(),
-    name: z.string(),
-    isDefault: z.boolean(),
-  }),
-)
+const AudioDeviceListOutputSchema = z
+  .object({
+    items: z.array(
+      z
+        .object({
+          id: z.string(),
+          name: z.string(),
+          isDefault: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict()
 
 /**
  * Structural RPC method registration contract compatible with `ctx.webui.registerRpc`
@@ -416,6 +417,8 @@ export class AudioService extends Service implements AudioServiceApi {
   private activeDeviceId: string
   private rpcClient: AudioRpcClient | null = null
   private processManager: ExecutorProcessManager | null = null
+  private boundWebui: WebuiAudioSeam | null = null
+  private detachFromWebui: Disposable | null = null
 
   /**
    * Construct a new {@link AudioService} bound to the owning Cordis {@link Context}.
@@ -508,7 +511,8 @@ export class AudioService extends Service implements AudioServiceApi {
         throw error
       }
 
-      const webuiDisposables = this.registerOptionalWebuiRpcs()
+      const disposeWebuiListener = this.attachWebuiLifecycleListener()
+      this.syncWebuiBindings()
       this.serviceCtx
         .logger(AUDIO_LOGGER_SCOPE)
         .info(
@@ -517,9 +521,8 @@ export class AudioService extends Service implements AudioServiceApi {
         )
 
       return async () => {
-        for (const disposeRpc of webuiDisposables) {
-          disposeRpc()
-        }
+        disposeWebuiListener()
+        this.unbindWebui()
         this.cancelAllPendingHttpBridges()
         this.httpBridge.abortAll()
         this.ducking.dispose()
@@ -535,7 +538,7 @@ export class AudioService extends Service implements AudioServiceApi {
   }
 
   /**
-   * Start audio playback on a single isolated bus (`music` or `voice`/`tts`).
+   * Start audio playback on a single isolated bus (`music` or `voice`).
    *
    * Bridges `http(s)://` URLs through the DNS-pinning SSRF guard into the controlled
    * local cache directory as `file://`, preserves `file://` allowlist and `audioBase64`
@@ -623,9 +626,9 @@ export class AudioService extends Service implements AudioServiceApi {
    * Stop playback on one bus without disturbing the sibling bus, cancelling any
    * in-flight HTTP audio download and cleaning up bridged temporary files.
    *
-   * @param channel - Target bus (`music`, `voice`, or `tts`).
+   * @param channel - Target bus (`music` or `voice`).
    */
-  async stop(channel: AudioChannelInput): Promise<void> {
+  async stop(channel: AudioChannel): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
     const bus = this.busState[normalizedChannel]
     bus.pendingPlaySequence += 1
@@ -654,9 +657,9 @@ export class AudioService extends Service implements AudioServiceApi {
   /**
    * Pause playback on one bus without disturbing the sibling bus.
    *
-   * @param channel - Target bus (`music`, `voice`, or `tts`).
+   * @param channel - Target bus (`music` or `voice`).
    */
-  async pause(channel: AudioChannelInput): Promise<void> {
+  async pause(channel: AudioChannel): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_PAUSE, {
       channel: normalizedChannel,
@@ -672,9 +675,9 @@ export class AudioService extends Service implements AudioServiceApi {
   /**
    * Resume paused playback on one bus without disturbing the sibling bus.
    *
-   * @param channel - Target bus (`music`, `voice`, or `tts`).
+   * @param channel - Target bus (`music` or `voice`).
    */
-  async resume(channel: AudioChannelInput): Promise<void> {
+  async resume(channel: AudioChannel): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_RESUME, {
       channel: normalizedChannel,
@@ -688,10 +691,10 @@ export class AudioService extends Service implements AudioServiceApi {
   /**
    * Seek the playback cursor on a single bus.
    *
-   * @param channel - Target bus (`music`, `voice`, or `tts`).
+   * @param channel - Target bus (`music` or `voice`).
    * @param positionMs - Non-negative target position in milliseconds.
    */
-  async seek(channel: AudioChannelInput, positionMs: number): Promise<void> {
+  async seek(channel: AudioChannel, positionMs: number): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
     const validatedPositionMs = validatePositionMs(positionMs)
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_SEEK, {
@@ -707,10 +710,10 @@ export class AudioService extends Service implements AudioServiceApi {
    * When adjusting `music` during active ducking, updates `userMusicVolume` and
    * immediately dispatches the proportionally ducked output volume to the executor.
    *
-   * @param channel - Target bus (`music`, `voice`, or `tts`).
+   * @param channel - Target bus (`music` or `voice`).
    * @param volume - New user volume in `[0, 100]`.
    */
-  async setVolume(channel: AudioChannelInput, volume: number): Promise<void> {
+  async setVolume(channel: AudioChannel, volume: number): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
     const validatedVolume = validateAudioVolume(volume)
     const rpcClient = this.requireRpcClient()
@@ -1276,14 +1279,42 @@ export class AudioService extends Service implements AudioServiceApi {
     }
   }
 
-  private registerOptionalWebuiRpcs(): readonly Disposable[] {
-    const webui = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as WebuiAudioSeam | undefined
-    if (typeof webui?.registerRpc !== 'function') return []
+  private attachWebuiLifecycleListener(): Disposable {
+    const eventBus = this.serviceCtx as unknown as {
+      on(event: string, listener: (serviceName: unknown) => void): Disposable
+    }
+    return eventBus.on(INTERNAL_SERVICE_EVENT, (serviceName) => {
+      if (serviceName === WEBUI_SERVICE_KEY) {
+        this.syncWebuiBindings()
+      }
+    })
+  }
 
-    return [
-      this.registerWebuiReadRpcs(webui.registerRpc.bind(webui)),
-      this.registerWebuiWriteRpcs(webui.registerRpc.bind(webui)),
-    ].flat()
+  private unbindWebui(): void {
+    const detach = this.detachFromWebui
+    this.detachFromWebui = null
+    this.boundWebui = null
+    detach?.()
+  }
+
+  private syncWebuiBindings(): void {
+    const candidate = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as WebuiAudioSeam | undefined
+    const webui = typeof candidate?.registerRpc === 'function' ? candidate : null
+    if (webui === this.boundWebui) return
+    this.unbindWebui()
+    if (webui === null || typeof webui.registerRpc !== 'function') return
+
+    const registerRpc = webui.registerRpc.bind(webui)
+    const disposables: Disposable[] = [
+      ...this.registerWebuiReadRpcs(registerRpc),
+      ...this.registerWebuiWriteRpcs(registerRpc),
+    ]
+    this.boundWebui = webui
+    this.detachFromWebui = () => {
+      for (const dispose of disposables.splice(0).reverse()) {
+        dispose()
+      }
+    }
   }
 
   private registerWebuiReadRpcs(
@@ -1308,7 +1339,7 @@ export class AudioService extends Service implements AudioServiceApi {
         requiresServices: [AUDIO_SERVICE_KEY],
         input: EmptyRpcInputSchema,
         output: AudioDeviceListOutputSchema,
-        handler: async () => [...(await this.listDevices())],
+        handler: async () => ({ items: [...(await this.listDevices())] }),
       }),
     ]
   }
