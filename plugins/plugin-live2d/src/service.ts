@@ -32,7 +32,6 @@ import {
   LIVE2D_EVENT_EXECUTOR_STATE,
   LIVE2D_EVENT_MODEL_LOADED,
   LIVE2D_EVENT_STAGE_CHANGED,
-  LIVE2D_EVENT_WINDOW_MOVED,
   LIVE2D_PUBLIC_BASE_PATH,
   LIVE2D_SERVICE_KEY,
   Live2dBgMode,
@@ -56,11 +55,8 @@ import {
   type Live2dWebglModelAssets,
   type Live2dWebglPushFrame,
   type Live2dWebglStatePayload,
-  type Live2dWindowConfig,
-  type Live2dWindowMovedEvent,
   parseStagePatch,
   parseTransformPatch,
-  parseWindowPatch,
   resolveConfiguredDirectory,
 } from './config.ts'
 import {
@@ -93,7 +89,7 @@ const HTTP_URL_SCHEME = 'http://'
 const HTTPS_URL_SCHEME = 'https://'
 const ENTRIES_POINTER_ROOT = '/entries'
 const CONFIG_POINTER_SEGMENT = 'config'
-const WINDOW_SECTION_KEY = 'window'
+const INTERACTION_LOCKED_SECTION_KEY = 'interactionLocked'
 const STAGE_SECTION_KEY = 'stage'
 const TRANSFORM_SECTION_KEY = 'transform'
 const DEFAULT_SUBTITLE_STYLE = 'default'
@@ -234,7 +230,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private modelState: MutableLive2dModelState
   private transformState: Live2dTransformConfig
   private stageState: Live2dStageConfig
-  private windowState: Live2dWindowConfig
+  private interactionLocked: boolean
   private webglHub: Live2dWebglHub | null = null
   private activeToken = ''
   private writebackCoordinator: Live2dConfigWritebackCoordinator | null = null
@@ -258,7 +254,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.resolvedSdkDir = resolveConfiguredDirectory(this.config.sdkDir, rootDir)
     this.transformState = { ...this.config.transform }
     this.stageState = { ...this.config.stage }
-    this.windowState = { ...this.config.window }
+    this.interactionLocked = this.config.interactionLocked
     this.modelState = {
       isLoaded: false,
       backend: Live2dRenderBackend.WEBGL_PREVIEW,
@@ -328,7 +324,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
               )
           }
         },
-        onClientWindowMoved: (event) => this.applyRemoteWindowMoved(event),
         onClientStageChanged: (event) => this.applyRemoteStageChanged(event),
       })
 
@@ -409,7 +404,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     })
   }
 
-  /** Return a full immutable parameter snapshot (model, transform, stage, window, emotions). */
+  /** Return a full immutable parameter snapshot (model, transform, stage, interactionLocked, emotions). */
   getParametersSnapshot(): Live2dParametersSnapshot {
     return Object.freeze({
       connected: this.connected,
@@ -418,7 +413,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       mouthOpenY: this.modelState.mouthOpenY,
       transform: Object.freeze({ ...this.transformState }),
       stage: Object.freeze({ ...this.stageState }),
-      window: Object.freeze({ ...this.windowState }),
+      interactionLocked: this.interactionLocked,
       emotionKeys: Object.freeze(Object.keys(this.config.emotionMap)),
     })
   }
@@ -436,7 +431,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       mouthOpenY: this.modelState.mouthOpenY,
       transform: Object.freeze({ ...this.transformState }),
       stage: Object.freeze({ ...this.stageState }),
-      window: Object.freeze({ ...this.windowState }),
+      interactionLocked: this.interactionLocked,
       subtitle: this.modelState.subtitle,
       updatedAt: this.now(),
     })
@@ -733,10 +728,10 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.pushFrame({ type: 'subtitle', subtitle })
   }
 
-  /** Lock or unlock interactive viewport dragging. */
+  /** Lock or unlock interactive viewport dragging and wheel zoom. */
   async setLocked(isLocked: boolean): Promise<void> {
     this.assertOnline()
-    this.windowState = { ...this.windowState, locked: isLocked }
+    this.interactionLocked = isLocked
     this.pushStageFrame()
   }
 
@@ -774,16 +769,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.pushStageFrame()
   }
 
-  /** Apply a partial viewport geometry/compositor patch. */
-  async applyWindow(patch: Partial<Live2dWindowConfig>): Promise<void> {
-    this.assertOnline()
-    const validated = parseWindowPatch(patch)
-    if (Object.keys(validated).length === 0) return
-
-    this.windowState = { ...this.windowState, ...validated }
-    this.pushStageFrame()
-  }
-
   /** Dispatch a lightweight 30Hz `lipSync` mouth openness update (`0..1`). */
   sendLipSync(mouthOpenY: number): void {
     const clamped = clampMouthOpenY(mouthOpenY)
@@ -796,11 +781,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
   async flushSilentWriteback(): Promise<ConfigWritebackFlushResult> {
     if (this.writebackCoordinator === null) return { isWritten: false, editCount: 0 }
     return this.writebackCoordinator.flushNow()
-  }
-
-  /** Notify the service of an interactive viewport drag or stage adjustment (with echo-suppressed writeback). */
-  reportClientWindowMoved(event: Live2dWindowMovedEvent): void {
-    this.applyRemoteWindowMoved(event)
   }
 
   /** Notify the service of an interactive stage/transform change (with echo-suppressed writeback). */
@@ -825,7 +805,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       type: 'stage',
       stage: Object.freeze({ ...this.stageState }),
       transform: Object.freeze({ ...this.transformState }),
-      window: Object.freeze({ ...this.windowState }),
+      interactionLocked: this.interactionLocked,
       updatedAt: this.now(),
     })
   }
@@ -931,19 +911,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
   }
 
-  private applyRemoteWindowMoved(event: Live2dWindowMovedEvent): void {
-    // Update local state & queue silent L0 writeback; strictly NEVER echo stage push back.
-    this.windowState = {
-      ...this.windowState,
-      ...(event.x !== undefined ? { x: event.x } : {}),
-      ...(event.y !== undefined ? { y: event.y } : {}),
-      ...(event.width !== undefined ? { width: event.width } : {}),
-      ...(event.height !== undefined ? { height: event.height } : {}),
-    }
-    this.serviceCtx.emit(LIVE2D_EVENT_WINDOW_MOVED, event)
-    this.writebackCoordinator?.queueWindowMoved(event)
-  }
-
   private applyRemoteStageChanged(event: Live2dStageChangedEvent): void {
     // Update local state & queue silent L0 writeback; strictly NEVER echo stage push back.
     if (event.stage !== undefined) {
@@ -990,10 +957,9 @@ export class Live2dService extends Service implements Live2dServiceApi {
     changedPointers: readonly string[],
   ): Promise<void> {
     const writeback = this.writebackCoordinator
-    const shouldSyncWindow =
-      hasPointerTargetingSection(changedPointers, entryIndex, WINDOW_SECTION_KEY) &&
-      writeback?.hasPendingWindowEdits !== true &&
-      !isJsonValueEqual(this.windowState, nextConfig.window)
+    const shouldSyncLocked =
+      hasPointerTargetingSection(changedPointers, entryIndex, INTERACTION_LOCKED_SECTION_KEY) &&
+      this.interactionLocked !== nextConfig.interactionLocked
     const shouldSyncStage =
       hasPointerTargetingSection(changedPointers, entryIndex, STAGE_SECTION_KEY) &&
       writeback?.hasPendingStageEdits !== true &&
@@ -1004,7 +970,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       !isJsonValueEqual(this.transformState, nextConfig.transform)
 
     try {
-      if (shouldSyncWindow) await this.applyWindow(nextConfig.window)
+      if (shouldSyncLocked) await this.setLocked(nextConfig.interactionLocked)
       if (shouldSyncStage) await this.applyStage(nextConfig.stage)
       if (shouldSyncTransform) await this.applyTransform(nextConfig.transform)
     } catch (error: unknown) {

@@ -20,7 +20,6 @@ import {
   type Live2dServiceApi,
   Live2dStageConfig,
   Live2dTransformConfig,
-  Live2dWindowConfig,
 } from '../config.ts'
 import type { Live2dPublicFetchApp, Live2dWebglHub, Live2dWsUpgradeContext } from '../webgl-hub.ts'
 
@@ -47,7 +46,7 @@ const WEBUI_SLOT_ORDER = 20
 const ACCESS_OBSERVER = 'observer' as const
 const ACCESS_OWNER = 'owner' as const
 
-const EmptyInputSchema = z.object({}).strict()
+const EmptyInputSchema = z.object({}).strict().prefault({})
 const OkOutputSchema = z.object({ ok: z.literal(true) }).strict()
 
 const ModelSnapshotOutputSchema = z.object({
@@ -76,7 +75,7 @@ const ParametersSnapshotOutputSchema = z.object({
   mouthOpenY: z.number(),
   transform: Live2dTransformConfig,
   stage: Live2dStageConfig,
-  window: Live2dWindowConfig,
+  interactionLocked: z.boolean(),
   emotionKeys: z.array(z.string()),
 })
 
@@ -103,7 +102,6 @@ const ApplyEmotionInputSchema = z.object({ emotionKey: z.string().min(1) }).stri
 const SetLockedInputSchema = z.object({ locked: z.boolean() }).strict()
 const PartialStageInputSchema = Live2dStageConfig.partial().strict()
 const PartialTransformInputSchema = Live2dTransformConfig.partial().strict()
-const PartialWindowInputSchema = Live2dWindowConfig.partial().strict()
 
 /**
  * Structural RPC method specification matching `ctx.webui.registerRpc`.
@@ -194,7 +192,7 @@ function registerReadRpcs(
       namespace: LIVE2D_WEBUI_RPC_NAMESPACE,
       method: 'rendererUrl',
       summary: 'Return the tokenized cross-platform WebGL Live2D renderer URL and backend status',
-      access: ACCESS_OBSERVER,
+      access: ACCESS_OWNER,
       requiresServices: [LIVE2D_SERVICE_KEY],
       input: EmptyInputSchema,
       output: RendererUrlOutputSchema,
@@ -315,31 +313,10 @@ function registerStageTransformRpcs(
         return { ok: true }
       },
     }),
-  ]
-}
-
-function registerWindowControlRpcs(
-  registerRpc: NonNullable<WebuiLive2dSeam['registerRpc']>,
-  live2d: Live2dServiceApi,
-): readonly Disposable[] {
-  return [
-    registerRpc({
-      namespace: LIVE2D_WEBUI_RPC_NAMESPACE,
-      method: 'applyWindow',
-      summary: 'Apply partial desktop Live2D window geometry and compositor flags',
-      access: ACCESS_OWNER,
-      requiresServices: [LIVE2D_SERVICE_KEY],
-      input: PartialWindowInputSchema,
-      output: OkOutputSchema,
-      handler: async (patch) => {
-        await live2d.applyWindow(patch)
-        return { ok: true }
-      },
-    }),
     registerRpc({
       namespace: LIVE2D_WEBUI_RPC_NAMESPACE,
       method: 'setLocked',
-      summary: 'Lock or unlock Live2D desktop window interaction',
+      summary: 'Lock or unlock interactive WebGL Live2D viewport drag and zoom',
       access: ACCESS_OWNER,
       requiresServices: [LIVE2D_SERVICE_KEY],
       input: SetLockedInputSchema,
@@ -364,7 +341,6 @@ function collectLive2dWebuiDisposables(
       ...registerModelAndExpressionRpcs(boundRegisterRpc, live2d),
       ...registerMotionAndEmotionRpcs(boundRegisterRpc, live2d),
       ...registerStageTransformRpcs(boundRegisterRpc, live2d),
-      ...registerWindowControlRpcs(boundRegisterRpc, live2d),
     )
   }
   if (typeof webui.registerSlot === 'function') {

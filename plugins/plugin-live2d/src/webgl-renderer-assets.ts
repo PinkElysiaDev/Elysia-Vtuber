@@ -895,7 +895,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         ...currentState,
         stage: frame.stage,
         transform: frame.transform,
-        window: frame.window,
+        interactionLocked: frame.interactionLocked,
       };
       updateDomFromState();
     }
@@ -941,7 +941,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   function bindInteractiveTransform() {
     if (!canvas) return;
     canvas.addEventListener('pointerdown', (event) => {
-      if (!currentState || (currentState.window && currentState.window.locked)) return;
+      if (!currentState || currentState.interactionLocked) return;
       isDraggingCanvas = true;
       dragStartX = event.clientX;
       dragStartY = event.clientY;
@@ -967,7 +967,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       }
     });
     canvas.addEventListener('wheel', (event) => {
-      if (!currentState || (currentState.window && currentState.window.locked)) return;
+      if (!currentState || currentState.interactionLocked) return;
       event.preventDefault();
       const baseScale = (currentState.transform && currentState.transform.scale) || 1;
       const nextScale = Math.max(0.2, Math.min(5.0, baseScale * (event.deltaY < 0 ? 1.05 : 0.95)));

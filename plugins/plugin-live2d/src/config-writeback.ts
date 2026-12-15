@@ -21,7 +21,6 @@ import {
   type Live2dStageChangedEvent,
   type Live2dStageConfig,
   type Live2dTransformConfig,
-  type Live2dWindowMovedEvent,
 } from './config.ts'
 
 /** Audit actor identifier marking silent executor-originated L0 config writebacks. */
@@ -33,11 +32,10 @@ export const DEFAULT_WRITEBACK_DEBOUNCE_MS = 300
 const MAX_CONFLICT_RETRIES = 2
 const ENTRIES_ROOT_SEGMENT = 'entries'
 const CONFIG_KEY_SEGMENT = 'config'
-const WINDOW_KEY_SEGMENT = 'window'
 const STAGE_KEY_SEGMENT = 'stage'
 const TRANSFORM_KEY_SEGMENT = 'transform'
 const PLUGIN_SHORT_SUFFIX = 'plugin-live2d'
-const WRITEBACK_SUMMARY = 'Silent sync of Live2D desktop window/stage state'
+const WRITEBACK_SUMMARY = 'Silent sync of Live2D stage/transform state'
 
 /** Optional instance disambiguation hint used when multiple Live2D entries exist without an explicit `entryId`. */
 export interface Live2dEntryMatchHint {
@@ -74,7 +72,6 @@ export interface ConfigWritebackFlushResult {
 }
 
 interface PendingWritebackBatch {
-  readonly window: Record<string, number>
   readonly stage: Record<string, unknown>
   readonly transform: Record<string, number>
 }
@@ -183,15 +180,14 @@ function buildPatchEdits(
   batch: PendingWritebackBatch,
 ): readonly JsoncPatchOp[] {
   const edits: JsoncPatchOp[] = []
-  appendLeafEdits(edits, entryIndex, WINDOW_KEY_SEGMENT, batch.window)
   appendLeafEdits(edits, entryIndex, STAGE_KEY_SEGMENT, batch.stage)
   appendLeafEdits(edits, entryIndex, TRANSFORM_KEY_SEGMENT, batch.transform)
   return edits
 }
 
 /**
- * Debounces and merges executor-originated desktop window drags and floating-panel stage edits
- * into comment-preserving L0 `ctx.config.patch()` writes while tracking echo suppression state.
+ * Debounces and merges interactive stage/transform edits into comment-preserving L0
+ * `ctx.config.patch()` writes while tracking echo suppression state.
  */
 export class Live2dConfigWritebackCoordinator {
   private readonly configService: ConfigService
@@ -201,7 +197,6 @@ export class Live2dConfigWritebackCoordinator {
   private readonly debounceMs: number
   private readonly onWriteError: ((message: string, error: unknown) => void) | undefined
 
-  private pendingWindow: Partial<Live2dWindowMovedEvent> = {}
   private pendingStage: Partial<Live2dStageConfig> = {}
   private pendingTransform: Partial<Live2dTransformConfig> = {}
   private debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -228,12 +223,7 @@ export class Live2dConfigWritebackCoordinator {
     return this.isFlushingSilently
   }
 
-  /** Whether desktop window coordinates/dimensions are currently queued for debounced writeback. */
-  get hasPendingWindowEdits(): boolean {
-    return Object.keys(this.pendingWindow).length > 0
-  }
-
-  /** Whether stage physics/background changes are currently queued for debounced writeback. */
+  /** Whether stage sway/background changes are currently queued for debounced writeback. */
   get hasPendingStageEdits(): boolean {
     return Object.keys(this.pendingStage).length > 0
   }
@@ -243,35 +233,15 @@ export class Live2dConfigWritebackCoordinator {
     return Object.keys(this.pendingTransform).length > 0
   }
 
-  /** Whether unsaved window, stage, or transform edits are buffered waiting for debounce flush. */
+  /** Whether unsaved stage or transform edits are buffered waiting for debounce flush. */
   get hasPendingEdits(): boolean {
-    return this.hasPendingWindowEdits || this.hasPendingStageEdits || this.hasPendingTransformEdits
+    return this.hasPendingStageEdits || this.hasPendingTransformEdits
   }
 
   /**
-   * Queue a desktop `window.moved` notification for debounced L0 silent writeback.
+   * Queue a `live2d/stage-changed` notification for debounced L0 silent writeback.
    *
-   * Multiple consecutive drag events merge to the latest coordinates before patching.
-   *
-   * @param event - Validated window coordinate/dimension delta from the executor.
-   */
-  queueWindowMoved(event: Live2dWindowMovedEvent): void {
-    if (this.isDisposed) return
-    if (event.x !== undefined) this.pendingWindow = { ...this.pendingWindow, x: event.x }
-    if (event.y !== undefined) this.pendingWindow = { ...this.pendingWindow, y: event.y }
-    if (event.width !== undefined) {
-      this.pendingWindow = { ...this.pendingWindow, width: event.width }
-    }
-    if (event.height !== undefined) {
-      this.pendingWindow = { ...this.pendingWindow, height: event.height }
-    }
-    this.scheduleDebounceFlush()
-  }
-
-  /**
-   * Queue an executor `live2d.stageChanged` notification for debounced L0 silent writeback.
-   *
-   * @param event - Validated partial stage and/or transform update from the executor.
+   * @param event - Validated partial stage and/or transform update from an unlocked viewer.
    */
   queueStageChanged(event: Live2dStageChangedEvent): void {
     if (this.isDisposed) return
@@ -315,18 +285,15 @@ export class Live2dConfigWritebackCoordinator {
   dispose(): void {
     this.isDisposed = true
     this.clearDebounceTimer()
-    this.pendingWindow = {}
     this.pendingStage = {}
     this.pendingTransform = {}
   }
 
   private takePendingBatch(): PendingWritebackBatch {
     const batch: PendingWritebackBatch = {
-      window: { ...this.pendingWindow } as Record<string, number>,
       stage: { ...this.pendingStage },
       transform: { ...this.pendingTransform } as Record<string, number>,
     }
-    this.pendingWindow = {}
     this.pendingStage = {}
     this.pendingTransform = {}
     return batch

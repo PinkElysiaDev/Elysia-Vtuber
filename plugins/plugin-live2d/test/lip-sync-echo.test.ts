@@ -16,10 +16,8 @@ import {
   type AudioLevelsFrameLike,
   type AudioLevelsSeam,
   createLive2dPlugin,
-  DEFAULT_WINDOW_HEIGHT,
-  DEFAULT_WINDOW_WIDTH,
   LIVE2D_EVENT_MODEL_LOADED,
-  LIVE2D_EVENT_WINDOW_MOVED,
+  LIVE2D_EVENT_STAGE_CHANGED,
   LIVE2D_EXPRESS_TOOL_NAME,
   LIVE2D_PACKAGE_NAME,
   LIVE2D_PUBLIC_BASE_PATH,
@@ -28,6 +26,7 @@ import {
   LipSyncProcessor,
   Live2dErrorCode,
   Live2dRenderBackend,
+  type Live2dStageChangedEvent,
   type Live2dWebglPushFrame,
   type WebuiLive2dRpcSpecLike,
   type WebuiLive2dSeam,
@@ -163,12 +162,11 @@ async function createLive2dTestWorkspace(options?: {
               config: {
                 port: 0,
                 standaloneEnabled: true,
-                window: {
-                  width: DEFAULT_WINDOW_WIDTH,
-                  height: DEFAULT_WINDOW_HEIGHT,
-                  transparent: true,
-                  alwaysOnTop: true,
-                  locked: false,
+                interactionLocked: false,
+                transform: {
+                  scale: 1,
+                  offsetX: 0,
+                  offsetY: 0,
                 },
               },
             },
@@ -310,7 +308,7 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
 })
 
 describe('Live2dService: interactive drag L0 silent writeback & zero echo suppression', () => {
-  it('coalesces rapid WebGL client window.moved drags into one L0 config patch with zero echo, while forwarding external edits', async () => {
+  it('coalesces rapid WebGL client stage.changed drags into one L0 config patch with zero echo, while forwarding external edits', async () => {
     const workspace = await createLive2dTestWorkspace({ includeConfigEntry: true })
     await workspace.kernel.mountRootChild(
       RootChildGroup.BUSINESS,
@@ -332,8 +330,8 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     const viewer = await connectWebglViewerWs(rendererUrl as string, AUTH_TOKEN)
     cleanupCallbacks.push(() => viewer.close())
 
-    const movedEvents: Array<{ readonly x?: number; readonly y?: number }> = []
-    workspace.kernel.root.on(LIVE2D_EVENT_WINDOW_MOVED, (event) => movedEvents.push(event))
+    const stageEvents: Live2dStageChangedEvent[] = []
+    workspace.kernel.root.on(LIVE2D_EVENT_STAGE_CHANGED, (event) => stageEvents.push(event))
 
     let reconciledCount = 0
     workspace.kernel.root.on('config/reconciled', () => {
@@ -342,26 +340,36 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
 
     viewer.frames.length = 0
     viewer.socket.send(
-      JSON.stringify({ type: 'window.moved', window: { x: FIRST_DRAG_X, y: FIRST_DRAG_Y } }),
+      JSON.stringify({
+        type: 'stage.changed',
+        transform: { offsetX: FIRST_DRAG_X, offsetY: FIRST_DRAG_Y },
+      }),
     )
     viewer.socket.send(
-      JSON.stringify({ type: 'window.moved', window: { x: SECOND_DRAG_X, y: SECOND_DRAG_Y } }),
+      JSON.stringify({
+        type: 'stage.changed',
+        transform: { offsetX: SECOND_DRAG_X, offsetY: SECOND_DRAG_Y },
+      }),
     )
     viewer.socket.send(
-      JSON.stringify({ type: 'window.moved', window: { x: FINAL_DRAG_X, y: FINAL_DRAG_Y } }),
+      JSON.stringify({
+        type: 'stage.changed',
+        transform: { offsetX: FINAL_DRAG_X, offsetY: FINAL_DRAG_Y },
+      }),
     )
     viewer.socket.send(JSON.stringify({ type: 'stage.changed', stage: { windX: STAGE_WIND_X } }))
 
     await waitForCondition(() => reconciledCount === 1)
-    expect(movedEvents).toHaveLength(3)
+    expect(stageEvents).toHaveLength(4)
 
     const entry = workspace.kernel.root.config
       .getSnapshot()
       .data.entries.find((item) => item.id === LIVE2D_ENTRY_ID)
-    const entryWindow = (entry?.config as { readonly window?: Record<string, unknown> })?.window
+    const entryTransform = (entry?.config as { readonly transform?: Record<string, unknown> })
+      ?.transform
     const entryStage = (entry?.config as { readonly stage?: Record<string, unknown> })?.stage
-    expect(entryWindow?.x).toBe(FINAL_DRAG_X)
-    expect(entryWindow?.y).toBe(FINAL_DRAG_Y)
+    expect(entryTransform?.offsetX).toBe(FINAL_DRAG_X)
+    expect(entryTransform?.offsetY).toBe(FINAL_DRAG_Y)
     expect(entryStage?.windX).toBe(STAGE_WIND_X)
 
     const persistedText = await readFile(workspace.configPath, 'utf8')
@@ -370,15 +378,16 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     // Zero stage echoes sent back to WebGL clients for our own silent writeback.
     expect(viewer.frames.filter((frame) => frame.type === 'stage')).toHaveLength(0)
 
-    // External admin config patch MUST push updated stage/window state to WebGL clients!
+    // External admin config patch MUST push updated stage/transform/interactionLocked state to WebGL clients!
     const snapshot = workspace.kernel.root.config.getSnapshot()
     await workspace.kernel.root.config.patch({
       expectedRev: snapshot.rev,
       actor: 'webui:admin',
-      summary: 'Admin repositioned Live2D viewport',
+      summary: 'Admin repositioned Live2D viewport and locked interaction',
       edits: [
-        { path: ['entries', 0, 'config', 'window', 'x'], value: EXTERNAL_WINDOW_X },
-        { path: ['entries', 0, 'config', 'window', 'y'], value: EXTERNAL_WINDOW_Y },
+        { path: ['entries', 0, 'config', 'transform', 'offsetX'], value: EXTERNAL_WINDOW_X },
+        { path: ['entries', 0, 'config', 'transform', 'offsetY'], value: EXTERNAL_WINDOW_Y },
+        { path: ['entries', 0, 'config', 'interactionLocked'], value: true },
       ],
     })
 
@@ -386,13 +395,14 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
       viewer.frames.some(
         (frame) =>
           frame.type === 'stage' &&
-          frame.window.x === EXTERNAL_WINDOW_X &&
-          frame.window.y === EXTERNAL_WINDOW_Y,
+          frame.transform.offsetX === EXTERNAL_WINDOW_X &&
+          frame.transform.offsetY === EXTERNAL_WINDOW_Y &&
+          frame.interactionLocked === true,
       ),
     )
   })
 
-  it('prevents echo snap-back when unrelated entries or non-window fields patch during the drag debounce window, and blocks bgImage traversal under transparent mode', async () => {
+  it('prevents echo snap-back when unrelated entries or sibling fields patch during the drag debounce window, and blocks bgImage traversal under transparent mode', async () => {
     const workspace = await createLive2dTestWorkspace({ includeConfigEntry: true })
     await workspace.kernel.mountRootChild(
       RootChildGroup.BUSINESS,
@@ -414,9 +424,12 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     viewer.frames.length = 0
 
     viewer.socket.send(
-      JSON.stringify({ type: 'window.moved', window: { x: RACE_DRAG_X, y: RACE_DRAG_Y } }),
+      JSON.stringify({
+        type: 'stage.changed',
+        transform: { offsetX: RACE_DRAG_X, offsetY: RACE_DRAG_Y },
+      }),
     )
-    await waitForCondition(() => live2d.getParametersSnapshot().window.x === RACE_DRAG_X)
+    await waitForCondition(() => live2d.getParametersSnapshot().transform.offsetX === RACE_DRAG_X)
 
     const revBeforeUnrelated = workspace.kernel.root.config.getSnapshot().rev
     await workspace.kernel.root.config.patch({
@@ -430,21 +443,23 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     await workspace.kernel.root.config.patch({
       expectedRev: revBeforeSibling,
       actor: 'webui:admin',
-      summary: 'Adjust lipSyncGain while dragging window',
+      summary: 'Adjust lipSyncGain while dragging canvas',
       edits: [{ path: ['entries', 0, 'config', 'lipSyncGain'], value: UPDATED_LIP_SYNC_GAIN }],
     })
 
     expect(viewer.frames.filter((frame) => frame.type === 'stage')).toHaveLength(0)
-    expect(live2d.getParametersSnapshot().window.x).toBe(RACE_DRAG_X)
-    expect(live2d.getParametersSnapshot().window.y).toBe(RACE_DRAG_Y)
+    expect(live2d.getParametersSnapshot().transform.offsetX).toBe(RACE_DRAG_X)
+    expect(live2d.getParametersSnapshot().transform.offsetY).toBe(RACE_DRAG_Y)
 
     await waitForCondition(() => {
       const entry = workspace.kernel.root.config
         .getSnapshot()
         .data.entries.find((item) => item.id === LIVE2D_ENTRY_ID)
-      const persistedWindow = (entry?.config as { readonly window?: Record<string, unknown> })
-        ?.window
-      return persistedWindow?.x === RACE_DRAG_X && persistedWindow?.y === RACE_DRAG_Y
+      const persistedTransform = (entry?.config as { readonly transform?: Record<string, unknown> })
+        ?.transform
+      return (
+        persistedTransform?.offsetX === RACE_DRAG_X && persistedTransform?.offsetY === RACE_DRAG_Y
+      )
     })
     expect(viewer.frames.filter((frame) => frame.type === 'stage')).toHaveLength(0)
 
@@ -616,6 +631,8 @@ describe('Live2dService: WebGL streaming, isolated optional addons & security ch
     )
 
     expect(registeredSlots.some((slot) => slot.slotId === LIVE2D_WEBUI_SLOT_ID)).toBe(true)
+    expect(registeredRpcs.get('live2d/rendererUrl')?.access).toBe('owner')
+    expect(registeredRpcs.has('live2d/applyWindow')).toBe(false)
 
     const expressResult = await registeredTools
       .get(LIVE2D_EXPRESS_TOOL_NAME)

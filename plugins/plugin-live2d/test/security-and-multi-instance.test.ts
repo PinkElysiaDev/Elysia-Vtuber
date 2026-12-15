@@ -14,11 +14,10 @@ import WebSocket from 'ws'
 import {
   CUBISM_CORE_JS_FILENAME,
   createLive2dPlugin,
-  DEFAULT_WINDOW_HEIGHT,
-  DEFAULT_WINDOW_WIDTH,
   findLive2dEntryIndex,
   LIVE2D_PACKAGE_NAME,
   Live2dConfigWritebackCoordinator,
+  Live2dPluginConfig,
   Live2dRenderBackend,
   type Live2dService,
 } from '../src/index.ts'
@@ -100,14 +99,11 @@ async function createMultiInstanceWorkspace(
         config: {
           port: port1,
           standaloneEnabled: false,
-          window: {
-            x: 10,
-            y: 20,
-            width: DEFAULT_WINDOW_WIDTH,
-            height: DEFAULT_WINDOW_HEIGHT,
-            transparent: true,
-            alwaysOnTop: true,
-            locked: false,
+          interactionLocked: false,
+          transform: {
+            scale: 1,
+            offsetX: 10,
+            offsetY: 20,
           },
         },
       },
@@ -118,14 +114,11 @@ async function createMultiInstanceWorkspace(
         config: {
           port: port2,
           standaloneEnabled: false,
-          window: {
-            x: 300,
-            y: 400,
-            width: 800,
-            height: 1_000,
-            transparent: true,
-            alwaysOnTop: true,
-            locked: false,
+          interactionLocked: false,
+          transform: {
+            scale: 1,
+            offsetX: 300,
+            offsetY: 400,
           },
         },
       },
@@ -258,25 +251,31 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
     expect(findLive2dEntryIndex(entries, undefined, { port: 60_999 })).toBe(-1)
     expect(findLive2dEntryIndex(entries, undefined)).toBe(-1)
 
+    // Strict schema rejects deprecated desktop window.* and dead physics keys.
+    expect(Live2dPluginConfig.safeParse({ window: { width: 720 } }).success).toBe(false)
+    expect(Live2dPluginConfig.safeParse({ stage: { windY: 1 } }).success).toBe(false)
+
     const coordinator = new Live2dConfigWritebackCoordinator({
       configService: workspace.kernel.root.config,
       entryId: SECONDARY_ENTRY_ID,
       debounceMs: WRITEBACK_DEBOUNCE_MS,
     })
-    coordinator.queueWindowMoved({ x: 910, y: 920 })
+    coordinator.queueStageChanged({ transform: { offsetX: 910, offsetY: 920 } })
     const flushRes = await coordinator.flushNow()
     expect(flushRes.isWritten).toBe(true)
     coordinator.dispose()
 
     const afterDirect = workspace.kernel.root.config.getSnapshot().data.entries
-    const firstWin = (afterDirect[0]?.config as { readonly window?: Record<string, unknown> })
-      ?.window
-    const secondWin = (afterDirect[1]?.config as { readonly window?: Record<string, unknown> })
-      ?.window
-    expect(firstWin?.x).toBe(10)
-    expect(firstWin?.y).toBe(20)
-    expect(secondWin?.x).toBe(910)
-    expect(secondWin?.y).toBe(920)
+    const firstTransform = (
+      afterDirect[0]?.config as { readonly transform?: Record<string, unknown> }
+    )?.transform
+    const secondTransform = (
+      afterDirect[1]?.config as { readonly transform?: Record<string, unknown> }
+    )?.transform
+    expect(firstTransform?.offsetX).toBe(10)
+    expect(firstTransform?.offsetY).toBe(20)
+    expect(secondTransform?.offsetX).toBe(910)
+    expect(secondTransform?.offsetY).toBe(920)
 
     let secondaryFiberUid: number | null = null
     class StubLoaderService extends Service {
@@ -310,23 +309,23 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
     secondaryFiberUid = secondaryFiber.uid
 
     const live2d = workspace.kernel.root.live2d as Live2dService
-    live2d.reportClientWindowMoved({ x: 777, y: 666 })
+    live2d.reportClientStageChanged({ transform: { offsetX: 777, offsetY: 666 } })
     await waitForCondition(() => {
       const latest = workspace.kernel.root.config.getSnapshot().data.entries
-      const w = (latest[1]?.config as { readonly window?: Record<string, unknown> })?.window
-      return w?.x === 777 && w?.y === 666
+      const t = (latest[1]?.config as { readonly transform?: Record<string, unknown> })?.transform
+      return t?.offsetX === 777 && t?.offsetY === 666
     })
 
     const finalEntries = workspace.kernel.root.config.getSnapshot().data.entries
-    const finalPrimaryWin = (
-      finalEntries[0]?.config as { readonly window?: Record<string, unknown> }
-    )?.window
-    const finalSecondaryWin = (
-      finalEntries[1]?.config as { readonly window?: Record<string, unknown> }
-    )?.window
-    expect(finalPrimaryWin?.x).toBe(10)
-    expect(finalPrimaryWin?.y).toBe(20)
-    expect(finalSecondaryWin?.x).toBe(777)
-    expect(finalSecondaryWin?.y).toBe(666)
+    const finalPrimaryTransform = (
+      finalEntries[0]?.config as { readonly transform?: Record<string, unknown> }
+    )?.transform
+    const finalSecondaryTransform = (
+      finalEntries[1]?.config as { readonly transform?: Record<string, unknown> }
+    )?.transform
+    expect(finalPrimaryTransform?.offsetX).toBe(10)
+    expect(finalPrimaryTransform?.offsetY).toBe(20)
+    expect(finalSecondaryTransform?.offsetX).toBe(777)
+    expect(finalSecondaryTransform?.offsetY).toBe(666)
   })
 })

@@ -366,7 +366,8 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
 
     const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
     await writeStructuredLive2dModelFixture(modelDir)
-    await live2d.loadModel('demo/demo.model3.json')
+    const demoLoadOutcome = await live2d.loadModel('demo/demo.model3.json')
+    expect(demoLoadOutcome.ok).toBe(true)
 
     const loadedState = live2d.getWebglState()
     expect(loadedState.model.loaded).toBe(true)
@@ -405,7 +406,7 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     )
 
     server = await startLiveServer()
-    const sdkDir = path.join(server.workspace.rootDir, 'data', 'live2d-sdk')
+    const sdkDir = path.join(server.workspace.rootDir, 'data', 'live2d_sdk')
     await fs.mkdir(sdkDir, { recursive: true })
     await fs.copyFile(cubismCorePath as string, path.join(sdkDir, 'live2dcubismcore.min.js'))
     const modelsDest = path.join(server.workspace.rootDir, 'data', 'models', 'real')
@@ -427,7 +428,8 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     )
     const live2d = kernel.root.get('live2d', true) as Live2dService
     const liveStudio = kernel.root.get('liveStudio', true) as LiveStudioService
-    await live2d.loadModel(`real/${modelJson as string}`)
+    const cubismLoadOutcome = await live2d.loadModel(`real/${modelJson as string}`)
+    expect(cubismLoadOutcome.ok).toBe(true)
     const issued = await liveStudio.issueOverlayToken({
       label: 'E2E Cubism Live2D Overlay',
       views: [OverlayViewKind.LIVE2D],
