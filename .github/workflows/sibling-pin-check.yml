@@ -25,7 +25,7 @@ jobs:
       - name: Compare sibling-refs.json against remote main HEADs
         run: |
           set +e
-          OUTPUT="$(node scripts/sync-sibling-refs.mjs --check --source=remote 2>&1)"
+          OUTPUT="$(node scripts/sync-sibling-refs.mjs --check --require-file --source=remote 2>&1)"
           CODE=$?
           set -e
           echo "${OUTPUT}"

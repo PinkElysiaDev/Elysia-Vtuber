@@ -31,6 +31,7 @@ const SIBLING_REFS_FILENAME = 'sibling-refs.json'
 const DEFAULT_GITHUB_ORG = 'PinkElysiaDev'
 const DEFAULT_BRANCH_REF = 'refs/heads/main'
 const SHA_PATTERN = /^[0-9a-f]{40}$/
+const SAFE_GIT_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 
 export const EXIT_OK = 0
 export const EXIT_ERROR = 1
@@ -55,14 +56,78 @@ function runGit(args, cwd) {
   return result.stdout.trim()
 }
 
-function resolveLocalRepoHead(parentDir, repoName) {
-  const candidateDir = path.join(parentDir, repoName)
+function assertSafeGitSegment(value, label) {
+  if (
+    typeof value !== 'string' ||
+    !SAFE_GIT_SEGMENT_PATTERN.test(value) ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('..')
+  ) {
+    throw new Error(
+      `Unsafe ${label} "${String(value)}" (must match ${SAFE_GIT_SEGMENT_PATTERN.source})`,
+    )
+  }
+}
+
+function isChildDirectlyInsideDir(childPath, parentDir) {
+  const resolvedParent = path.resolve(parentDir)
+  const resolvedChild = path.resolve(childPath)
+  const rel = path.relative(resolvedParent, resolvedChild)
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep)
+}
+
+function tryRunGit(args, cwd) {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  return {
+    ok: !result.error && result.status === 0,
+    stdout: (result.stdout || '').trim(),
+    stderr: (result.stderr || '').trim(),
+  }
+}
+
+function assertLocalHeadIsPushed(repoDir, repoName, sha) {
+  const upstreamProbe = tryRunGit(['rev-parse', '--verify', '--quiet', '@{u}'], repoDir)
+  if (!upstreamProbe.ok || !SHA_PATTERN.test(upstreamProbe.stdout)) {
+    // Check if any remote-tracking ref contains HEAD when no explicit upstream is configured.
+    const remotes = tryRunGit(['remote'], repoDir)
+    if (!remotes.ok || remotes.stdout.length === 0) return
+    const containing = tryRunGit(['branch', '-r', '--contains', sha], repoDir)
+    if (containing.ok && containing.stdout.length > 0) return
+    throw new Error(
+      `Local sibling "${repoName}" HEAD ${sha} is not pushed to any remote-tracking branch; push "${repoName}" first or pass --allow-unpushed`,
+    )
+  }
+  const ancestorCheck = tryRunGit(['merge-base', '--is-ancestor', sha, '@{u}'], repoDir)
+  if (!ancestorCheck.ok) {
+    throw new Error(
+      `Local sibling "${repoName}" HEAD ${sha} is ahead of upstream ${upstreamProbe.stdout}; push "${repoName}" first or pass --allow-unpushed`,
+    )
+  }
+}
+
+function resolveLocalRepoHead(parentDir, repoName, allowUnpushed) {
+  assertSafeGitSegment(repoName, 'repository name')
+  const candidateDir = path.resolve(parentDir, repoName)
+  if (!isChildDirectlyInsideDir(candidateDir, parentDir)) {
+    throw new Error(`Sibling repository "${repoName}" escapes parent directory "${parentDir}"`)
+  }
   if (!fs.existsSync(path.join(candidateDir, '.git'))) return null
   const sha = runGit(['rev-parse', 'HEAD'], candidateDir)
-  return SHA_PATTERN.test(sha) ? sha : null
+  if (!SHA_PATTERN.test(sha)) return null
+  if (!allowUnpushed) {
+    assertLocalHeadIsPushed(candidateDir, repoName, sha)
+  }
+  return sha
 }
 
 function resolveRemoteRepoHead(repoName, githubOrg, branchRef) {
+  assertSafeGitSegment(githubOrg, 'GitHub org')
+  assertSafeGitSegment(repoName, 'repository name')
   const remoteUrl = `https://github.com/${githubOrg}/${repoName}.git`
   const output = runGit(['ls-remote', remoteUrl, branchRef], DEFAULT_REPO_ROOT)
   const firstToken = output.split(/\s+/)[0] ?? ''
@@ -72,10 +137,10 @@ function resolveRemoteRepoHead(repoName, githubOrg, branchRef) {
   return firstToken
 }
 
-function resolveTargetSha(repoName, rootDir, source, githubOrg, branchRef) {
+function resolveTargetSha(repoName, rootDir, source, githubOrg, branchRef, allowUnpushed) {
   const parentDir = path.dirname(rootDir)
   if (source === 'local') {
-    const localSha = resolveLocalRepoHead(parentDir, repoName)
+    const localSha = resolveLocalRepoHead(parentDir, repoName, allowUnpushed)
     if (localSha === null) {
       throw new Error(`Local sibling repository "${repoName}" not found beside ${rootDir}`)
     }
@@ -84,7 +149,7 @@ function resolveTargetSha(repoName, rootDir, source, githubOrg, branchRef) {
   if (source === 'remote') {
     return { sha: resolveRemoteRepoHead(repoName, githubOrg, branchRef), resolvedFrom: 'remote' }
   }
-  const localSha = resolveLocalRepoHead(parentDir, repoName)
+  const localSha = resolveLocalRepoHead(parentDir, repoName, allowUnpushed)
   if (localSha !== null) {
     return { sha: localSha, resolvedFrom: 'local' }
   }
@@ -94,22 +159,28 @@ function resolveTargetSha(repoName, rootDir, source, githubOrg, branchRef) {
 /**
  * Inspect or synchronize `sibling-refs.json` entries for a repository.
  *
- * @param {{ rootDir?: string, source?: 'auto' | 'local' | 'remote', write?: boolean, githubOrg?: string, branchRef?: string }} [options]
+ * @param {{ rootDir?: string, source?: 'auto' | 'local' | 'remote', write?: boolean, requireFile?: boolean, allowUnpushed?: boolean, githubOrg?: string, branchRef?: string }} [options]
  * @returns {{ hasFile: boolean, filePath: string, entries: Array<{ repo: string, pinned: string, latest: string, resolvedFrom: string, isDrifted: boolean }>, driftedCount: number, wroteFile: boolean }}
  */
 export function syncSiblingRefs(options = {}) {
   const rootDir = path.resolve(options.rootDir ?? DEFAULT_REPO_ROOT)
   const source = options.source ?? 'auto'
   const shouldWrite = options.write === true
+  const requireFile = options.requireFile === true
+  const allowUnpushed = options.allowUnpushed === true
   const githubOrg = options.githubOrg ?? DEFAULT_GITHUB_ORG
   const branchRef = options.branchRef ?? DEFAULT_BRANCH_REF
 
   if (!VALID_SOURCES.has(source)) {
     throw new Error(`Unsupported source "${String(source)}"; expected auto, local, or remote`)
   }
+  assertSafeGitSegment(githubOrg, 'GitHub org')
 
   const filePath = path.join(rootDir, SIBLING_REFS_FILENAME)
   if (!fs.existsSync(filePath)) {
+    if (requireFile) {
+      throw new Error(`Required ${SIBLING_REFS_FILENAME} not found in ${rootDir}`)
+    }
     return { hasFile: false, filePath, entries: [], driftedCount: 0, wroteFile: false }
   }
 
@@ -118,7 +189,15 @@ export function syncSiblingRefs(options = {}) {
   const entries = []
 
   for (const [repoName, pinnedSha] of Object.entries(current)) {
-    const resolved = resolveTargetSha(repoName, rootDir, source, githubOrg, branchRef)
+    assertSafeGitSegment(repoName, 'repository name')
+    const resolved = resolveTargetSha(
+      repoName,
+      rootDir,
+      source,
+      githubOrg,
+      branchRef,
+      allowUnpushed,
+    )
     const isDrifted = pinnedSha !== resolved.sha
     next[repoName] = resolved.sha
     entries.push({
@@ -145,6 +224,8 @@ function parseCliArgs(argv) {
   let source = 'auto'
   let shouldWrite = false
   let shouldCheck = false
+  let requireFile = false
+  let allowUnpushed = false
   let isJson = false
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -153,6 +234,10 @@ function parseCliArgs(argv) {
       shouldCheck = true
     } else if (arg === '--write') {
       shouldWrite = true
+    } else if (arg === '--require-file') {
+      requireFile = true
+    } else if (arg === '--allow-unpushed') {
+      allowUnpushed = true
     } else if (arg === '--json') {
       isJson = true
     } else if (arg.startsWith('--source=')) {
@@ -168,7 +253,15 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { rootDir, source, shouldWrite, shouldCheck: shouldCheck || !shouldWrite, isJson }
+  return {
+    rootDir,
+    source,
+    shouldWrite,
+    shouldCheck: shouldCheck || !shouldWrite,
+    requireFile,
+    allowUnpushed,
+    isJson,
+  }
 }
 
 /**
@@ -181,7 +274,7 @@ export function runSyncSiblingRefsCli(argv = process.argv.slice(CLI_ARGS_OFFSET)
   const parsed = parseCliArgs(argv)
   if (!VALID_SOURCES.has(parsed.source)) {
     console.error(
-      'Usage: node scripts/sync-sibling-refs.mjs [--check | --write] [--source=auto|local|remote] [--root <dir>] [--json]',
+      'Usage: node scripts/sync-sibling-refs.mjs [--check | --write] [--source=auto|local|remote] [--require-file] [--allow-unpushed] [--root <dir>] [--json]',
     )
     return EXIT_ERROR
   }
@@ -192,6 +285,8 @@ export function runSyncSiblingRefsCli(argv = process.argv.slice(CLI_ARGS_OFFSET)
       rootDir: parsed.rootDir,
       source: parsed.source,
       write: parsed.shouldWrite,
+      requireFile: parsed.requireFile,
+      allowUnpushed: parsed.allowUnpushed,
     })
   } catch (error) {
     console.error(

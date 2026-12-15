@@ -38,7 +38,7 @@ const MAX_INTERPROCEDURAL_DEPTH = 8
 
 const SCAN_ROOT_DIRS = ['packages', 'plugins']
 const SOURCE_DIR_NAME = 'src'
-const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts'])
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', 'build', 'coverage'])
 const REQUIRED_CAPABILITIES_PROP = 'requiredCapabilities'
 const DEFAULT_TIER_PROP = 'defaultTier'
@@ -47,7 +47,23 @@ const REGISTER_CAPABILITY_METHOD = 'registerCapability'
 const COMMAND_REGISTER_METHODS = new Set(['register', 'registerCommand'])
 const DYNAMIC_ALLOW_MARKER = 'check-capabilities: dynamic'
 const ITERATION_ARRAY_METHODS = new Set(['map', 'forEach', 'flatMap', 'filter'])
-const TS_IMPORT_EXTENSIONS = ['.ts', '.tsx', '.mts', '/index.ts', '/index.tsx', '/index.mts']
+const ARRAY_MUTATOR_METHODS = new Set(['push', 'unshift', 'splice'])
+const TS_IMPORT_EXTENSIONS = [
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '/index.ts',
+  '/index.tsx',
+  '/index.mts',
+  '/index.cts',
+  '/index.js',
+  '/index.mjs',
+]
 
 export const CAPABILITY_RULE_CODE = 'CAPABILITY/unregistered'
 export const CAPABILITY_UNANALYZABLE_CODE = 'CAPABILITY/unanalyzable'
@@ -63,22 +79,29 @@ function getNodeLine(sourceFile, node) {
   )
 }
 
+function resolveScriptKindForFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase()
+  if (ext === '.tsx') return ts.ScriptKind.TSX
+  if (ext === '.jsx') return ts.ScriptKind.JSX
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return ts.ScriptKind.JS
+  return ts.ScriptKind.TS
+}
+
 function hasDynamicAllowComment(sourceFile, node) {
   if (node === undefined) return false
   const fullText = sourceFile.getFullText()
-  const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line
-  const lineStart = sourceFile.getPositionOfLineAndCharacter(line, 0)
-  const prevLineStart = line > 0 ? sourceFile.getPositionOfLineAndCharacter(line - 1, 0) : lineStart
-  const snippet = fullText.slice(prevLineStart, node.getEnd())
-  return snippet.includes(DYNAMIC_ALLOW_MARKER)
+  const leading = ts.getLeadingCommentRanges(fullText, node.getFullStart()) ?? []
+  const trailing = ts.getTrailingCommentRanges(fullText, node.getEnd()) ?? []
+  for (const range of [...leading, ...trailing]) {
+    if (fullText.slice(range.pos, range.end).includes(DYNAMIC_ALLOW_MARKER)) {
+      return true
+    }
+  }
+  return false
 }
 
 function hasDynamicMarkerOnSink(sourceFile, expr, sinkNode) {
-  return (
-    hasDynamicAllowComment(sourceFile, expr) ||
-    hasDynamicAllowComment(sourceFile, sinkNode) ||
-    hasDynamicAllowComment(sourceFile, sinkNode?.parent)
-  )
+  return hasDynamicAllowComment(sourceFile, expr) || hasDynamicAllowComment(sourceFile, sinkNode)
 }
 
 function unwrapExpression(node) {
@@ -424,6 +447,8 @@ function collectFileValueBindings(sourceFile) {
   const objectBindings = new Map()
   const arrayBindings = new Map()
   const topFunctions = new Map()
+  const reassignedVars = new Set()
+  const arrayMutationArgs = new Map()
 
   const recordBinding = (name, expr) => {
     if (!varBindings.has(name)) varBindings.set(name, [])
@@ -442,7 +467,21 @@ function collectFileValueBindings(sourceFile) {
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
       ts.isIdentifier(node.left)
     ) {
+      reassignedVars.add(node.left.text)
       recordBinding(node.left.text, node.right)
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      ARRAY_MUTATOR_METHODS.has(node.expression.name.text)
+    ) {
+      const targetName = node.expression.expression.text
+      const method = node.expression.name.text
+      const pushedArgs = method === 'splice' ? node.arguments.slice(2) : node.arguments
+      if (pushedArgs.length > 0) {
+        if (!arrayMutationArgs.has(targetName)) arrayMutationArgs.set(targetName, [])
+        arrayMutationArgs.get(targetName).push(...pushedArgs)
+      }
     } else if (ts.isFunctionDeclaration(node) && node.name !== undefined) {
       topFunctions.set(node.name.text, node)
     }
@@ -450,7 +489,14 @@ function collectFileValueBindings(sourceFile) {
   }
   visit(sourceFile)
 
-  return { varBindings, objectBindings, arrayBindings, topFunctions }
+  return {
+    varBindings,
+    objectBindings,
+    arrayBindings,
+    topFunctions,
+    reassignedVars,
+    arrayMutationArgs,
+  }
 }
 
 function tryEvalStringSet(expr, localBindings, globalStrings, globalObjects, visited = new Set()) {
@@ -1132,27 +1178,69 @@ function tryResolveLocalObjectArrayProp(propAccess, bindings) {
   return propExpr ? unwrapFrozenArray(propExpr) : null
 }
 
+function resolveIdentifierArrayCandidates(identNode, bindings) {
+  const name = identNode.text
+  const lexical = findLexicalDeclarationNode(identNode, name)
+  const mutatedArgs = bindings.arrayMutationArgs.get(name) ?? []
+  const isReassigned = bindings.reassignedVars.has(name)
+
+  if (!isReassigned && lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
+    const arr = unwrapFrozenArray(lexical.node.initializer)
+    if (arr !== null) {
+      return { arrays: [arr], mutatedArgs, hasUnanalyzableWrite: false }
+    }
+    return null
+  }
+
+  if (isReassigned) {
+    const allWrites = bindings.varBindings.get(name) ?? []
+    if (allWrites.length === 0) return null
+    const arrays = []
+    let hasUnanalyzableWrite = false
+    for (const writeExpr of allWrites) {
+      const arr = unwrapFrozenArray(writeExpr)
+      if (arr !== null) {
+        arrays.push(arr)
+      } else {
+        hasUnanalyzableWrite = true
+      }
+    }
+    return { arrays, mutatedArgs, hasUnanalyzableWrite }
+  }
+
+  return null
+}
+
 function extractRequiredCapabilities(expr, sinkNode, parsedFile, context, depth = 0) {
   const { sourceFile, relFile, bindings } = parsedFile
   const { globalStrings, globalObjects } = context
   const target = unwrapExpression(expr)
   const line = getNodeLine(sourceFile, expr)
+  const isSinkDynamicAllowed = hasDynamicMarkerOnSink(sourceFile, expr, sinkNode)
 
-  if (hasDynamicMarkerOnSink(sourceFile, expr, sinkNode)) {
-    return { capabilities: [], unanalyzable: [] }
-  }
+  const arrayNodes = []
+  const extraMutatedArgs = []
+  let hasUnanalyzableBindingWrite = false
 
-  let arrayNode = unwrapFrozenArray(target)
-  if (arrayNode === null && ts.isIdentifier(target)) {
-    const lexical = findLexicalDeclarationNode(target, target.text)
-    if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
-      arrayNode = unwrapFrozenArray(lexical.node.initializer)
+  const directArray = unwrapFrozenArray(target)
+  if (directArray !== null) {
+    arrayNodes.push(directArray)
+  } else if (ts.isIdentifier(target)) {
+    const resolvedIdent = resolveIdentifierArrayCandidates(target, bindings)
+    if (resolvedIdent !== null) {
+      arrayNodes.push(...resolvedIdent.arrays)
+      extraMutatedArgs.push(...resolvedIdent.mutatedArgs)
+      hasUnanalyzableBindingWrite = resolvedIdent.hasUnanalyzableWrite
     }
-  } else if (arrayNode === null && ts.isPropertyAccessExpression(target)) {
-    arrayNode = tryResolveLocalObjectArrayProp(target, bindings)
+  } else if (ts.isPropertyAccessExpression(target)) {
+    const propArray = tryResolveLocalObjectArrayProp(target, bindings)
+    if (propArray !== null) arrayNodes.push(propArray)
   }
 
-  if (arrayNode === null) {
+  if (arrayNodes.length === 0 && !hasUnanalyzableBindingWrite) {
+    if (isSinkDynamicAllowed) {
+      return { capabilities: [], unanalyzable: [] }
+    }
     const paramRef = resolveParameterForwardRef(target, expr)
     if (paramRef !== null && depth < MAX_INTERPROCEDURAL_DEPTH) {
       return resolveForwardedParameterAtCallSites(paramRef, expr, parsedFile, context, depth + 1)
@@ -1165,24 +1253,46 @@ function extractRequiredCapabilities(expr, sinkNode, parsedFile, context, depth 
 
   const capabilities = []
   const unanalyzable = []
+  if (hasUnanalyzableBindingWrite && !isSinkDynamicAllowed) {
+    unanalyzable.push({ file: relFile, line, snippet: expr.getText(sourceFile) })
+  }
 
   const inspectElement = (element) => {
     if (ts.isSpreadElement(element)) {
       const spreadTarget = unwrapExpression(element.expression)
-      let spreadArray = unwrapFrozenArray(spreadTarget)
-      if (spreadArray === null && ts.isIdentifier(spreadTarget)) {
-        const lexical = findLexicalDeclarationNode(spreadTarget, spreadTarget.text)
-        if (lexical?.kind === 'var' && lexical.node.initializer !== undefined) {
-          spreadArray = unwrapFrozenArray(lexical.node.initializer)
+      const spreadArrays = []
+      const spreadMutated = []
+      let spreadUnanalyzableWrite = false
+      const directSpread = unwrapFrozenArray(spreadTarget)
+      if (directSpread !== null) {
+        spreadArrays.push(directSpread)
+      } else if (ts.isIdentifier(spreadTarget)) {
+        const resolvedIdent = resolveIdentifierArrayCandidates(spreadTarget, bindings)
+        if (resolvedIdent !== null) {
+          spreadArrays.push(...resolvedIdent.arrays)
+          spreadMutated.push(...resolvedIdent.mutatedArgs)
+          spreadUnanalyzableWrite = resolvedIdent.hasUnanalyzableWrite
         }
-      } else if (spreadArray === null && ts.isPropertyAccessExpression(spreadTarget)) {
-        spreadArray = tryResolveLocalObjectArrayProp(spreadTarget, bindings)
+      } else if (ts.isPropertyAccessExpression(spreadTarget)) {
+        const propSpread = tryResolveLocalObjectArrayProp(spreadTarget, bindings)
+        if (propSpread !== null) spreadArrays.push(propSpread)
       }
-      if (spreadArray !== null) {
-        for (const innerEl of spreadArray.elements) inspectElement(innerEl)
+
+      if (spreadArrays.length > 0 || spreadUnanalyzableWrite) {
+        for (const arr of spreadArrays) {
+          for (const innerEl of arr.elements) inspectElement(innerEl)
+        }
+        for (const mutatedEl of spreadMutated) inspectElement(mutatedEl)
+        if (
+          spreadUnanalyzableWrite &&
+          !isSinkDynamicAllowed &&
+          !hasDynamicAllowComment(sourceFile, element)
+        ) {
+          unanalyzable.push({ file: relFile, line, snippet: element.getText(sourceFile) })
+        }
         return
       }
-      if (hasDynamicAllowComment(sourceFile, element)) return
+      if (isSinkDynamicAllowed || hasDynamicAllowComment(sourceFile, element)) return
 
       const candidateParamExpr =
         ts.isBinaryExpression(spreadTarget) &&
@@ -1212,13 +1322,18 @@ function extractRequiredCapabilities(expr, sinkNode, parsedFile, context, depth 
       if (val.length > 0) capabilities.push(val)
     }
     if (evaluated.isUnanalyzable) {
-      if (hasDynamicAllowComment(sourceFile, element)) return
+      if (isSinkDynamicAllowed || hasDynamicAllowComment(sourceFile, element)) return
       unanalyzable.push({ file: relFile, line, snippet: element.getText(sourceFile) })
     }
   }
 
-  for (const element of arrayNode.elements) {
-    inspectElement(element)
+  for (const arrayNode of arrayNodes) {
+    for (const element of arrayNode.elements) {
+      inspectElement(element)
+    }
+  }
+  for (const mutatedEl of extraMutatedArgs) {
+    inspectElement(mutatedEl)
   }
 
   return { capabilities, unanalyzable }
@@ -1324,6 +1439,19 @@ function collectRequiredSinksInFile(parsedFile, context) {
       const key = resolvePropertyKeyName(node.name, bindings, globalStrings, globalObjects)
       if (key === REQUIRED_CAPABILITIES_PROP) {
         sinks.push({ expr: node.initializer, sinkNode: node })
+      }
+    } else if (ts.isGetAccessorDeclaration(node) && node.body !== undefined) {
+      const key = resolvePropertyKeyName(node.name, bindings, globalStrings, globalObjects)
+      if (key === REQUIRED_CAPABILITIES_PROP) {
+        const collectGetterReturns = (child) => {
+          if (isFunctionLikeNode(child) || ts.isGetAccessorDeclaration(child)) return
+          if (ts.isReturnStatement(child) && child.expression !== undefined) {
+            sinks.push({ expr: child.expression, sinkNode: node })
+            return
+          }
+          ts.forEachChild(child, collectGetterReturns)
+        }
+        ts.forEachChild(node.body, collectGetterReturns)
       }
     } else if (
       ts.isBinaryExpression(node) &&
@@ -1507,7 +1635,7 @@ export function auditCapabilities(rootDir = DEFAULT_REPO_ROOT, options = {}) {
       raw,
       ts.ScriptTarget.Latest,
       true,
-      ts.ScriptKind.TS,
+      resolveScriptKindForFile(filePath),
     )
     return {
       filePath,

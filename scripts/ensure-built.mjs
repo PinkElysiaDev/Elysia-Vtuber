@@ -62,12 +62,14 @@ const MANIFEST_FILENAME = 'package.json'
 const WORKSPACE_MANIFEST_FILENAME = 'pnpm-workspace.yaml'
 const NODE_MODULES_DIRNAME = 'node_modules'
 const SRC_DIRNAME = 'src'
+const SCHEMAS_DIRNAME = 'schemas'
 const DIST_DIRNAME = 'dist'
 const SCRIPTS_DIRNAME = 'scripts'
 const PATCHES_DIRNAME = 'patches'
 const TSBUILDINFO_SUFFIX = '.tsbuildinfo'
 const BUILD_STAMP_FILENAME = '.elysia-build-stamp.json'
 const BUILD_STAMP_VERSION = 1
+const REPO_ROOT_INPUT_FILES = ['tsconfig.base.json', 'pnpm-lock.yaml', MANIFEST_FILENAME]
 const PACKAGE_ROOT_INPUT_FILES = [
   MANIFEST_FILENAME,
   'tsconfig.json',
@@ -169,6 +171,15 @@ function collectPackageInputFiles(pkgDir, repoRoot) {
   for (const filePath of collectFilesRecursively(path.join(pkgDir, SCRIPTS_DIRNAME))) {
     inputs.push({ label: formatRelPath(pkgDir, filePath), filePath })
   }
+  for (const filePath of collectFilesRecursively(path.join(pkgDir, SCHEMAS_DIRNAME))) {
+    inputs.push({ label: formatRelPath(pkgDir, filePath), filePath })
+  }
+  for (const rootFilename of REPO_ROOT_INPUT_FILES) {
+    const filePath = path.join(repoRoot, rootFilename)
+    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      inputs.push({ label: `repo:${rootFilename}`, filePath })
+    }
+  }
   const patchesDir = path.join(repoRoot, PATCHES_DIRNAME)
   for (const filePath of collectFilesRecursively(patchesDir)) {
     inputs.push({ label: `repo:${formatRelPath(repoRoot, filePath)}`, filePath })
@@ -209,14 +220,6 @@ function computeOutputsManifest(pkgDir) {
     combinedHash.update('\n')
   }
   return { files, digest: combinedHash.digest('hex'), count: distFiles.length }
-}
-
-function findNewestInputMtimeMs(pkgDir, repoRoot) {
-  let newestMtimeMs = 0
-  for (const item of collectPackageInputFiles(pkgDir, repoRoot)) {
-    newestMtimeMs = Math.max(newestMtimeMs, fs.statSync(item.filePath).mtimeMs)
-  }
-  return newestMtimeMs
 }
 
 function discoverWorkspaceManifests(rootDir) {
@@ -347,28 +350,20 @@ function evaluatePackageBuildState(pkg, baseDir) {
     return { name: pkg.name, reason: `missing ${DIST_DIRNAME}/ artifacts` }
   }
 
-  let oldestOutputMtimeMs = Number.POSITIVE_INFINITY
   for (const outputPath of distOutputPaths) {
     if (!fs.existsSync(outputPath)) {
       return { name: pkg.name, reason: `missing ${formatRelPath(baseDir, outputPath)}` }
     }
-    const stat = fs.statSync(outputPath)
-    if (!stat.isFile()) {
+    if (!fs.statSync(outputPath).isFile()) {
       return { name: pkg.name, reason: `non-file artifact ${formatRelPath(baseDir, outputPath)}` }
     }
-    oldestOutputMtimeMs = Math.min(oldestOutputMtimeMs, stat.mtimeMs)
   }
 
   const stampCheck = validateBuildStampIfPresent(pkg, baseDir)
-  if (stampCheck.hasStamp) {
-    return stampCheck.issue
+  if (!stampCheck.hasStamp) {
+    return { name: pkg.name, reason: `missing ${BUILD_STAMP_FILENAME}` }
   }
-
-  const newestInputMtimeMs = findNewestInputMtimeMs(pkg.dir, baseDir)
-  if (newestInputMtimeMs > oldestOutputMtimeMs) {
-    return { name: pkg.name, reason: 'source or manifest newer than dist output' }
-  }
-  return null
+  return stampCheck.issue
 }
 
 function findEnclosingRepoRoot(pkgDir) {
@@ -466,6 +461,22 @@ export function findStaleSiblingDependencies(rootDir = DEFAULT_REPO_ROOT) {
 
   for (const ref of discoverExternalSiblingRefs(rootDir)) {
     const siblingRepoRoot = findEnclosingRepoRoot(ref.siblingDir)
+    const expectedParentDir = path.dirname(path.resolve(rootDir))
+    if (
+      !isPathInsideDir(siblingRepoRoot, expectedParentDir) ||
+      path.dirname(siblingRepoRoot) !== expectedParentDir
+    ) {
+      if (!checkedSiblingBuild.has(ref.siblingDir)) {
+        checkedSiblingBuild.set(ref.siblingDir, 'outside-parent')
+        issues.push({
+          name: ref.name,
+          kind: 'missing-sibling',
+          siblingRepoRoot,
+          reason: `sibling repository escapes expected workspace parent directory (${toPosix(path.relative(rootDir, ref.siblingDir))})`,
+        })
+      }
+      continue
+    }
     const siblingManifestPath = path.join(ref.siblingDir, MANIFEST_FILENAME)
 
     if (!fs.existsSync(siblingManifestPath)) {

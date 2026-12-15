@@ -68,9 +68,15 @@ const KNOWN_REPO_DIR_NAMES = new Set([CORE_REPO_DIR, PLUGINS_REPO_DIR, VTUBER_RE
 const WINDOWS_PLATFORM = 'win32'
 const DEFAULT_WINDOWS_SHELL = 'cmd.exe'
 const WINDOWS_SHELL_FLAGS = ['/d', '/s', '/c']
-const WINDOWS_SYNC_LOCKFILE_CMD = 'pnpm.cmd install --lockfile-only --no-frozen-lockfile'
 const POSIX_PNPM_BIN = 'pnpm'
-const POSIX_SYNC_LOCKFILE_ARGS = ['install', '--lockfile-only', '--no-frozen-lockfile']
+
+function buildLockfileSyncArgs(mode) {
+  const args = ['install', '--lockfile-only', '--no-frozen-lockfile']
+  if (mode === MODE_LINK || mode === MODE_FILE) {
+    args.push('--offline')
+  }
+  return args
+}
 
 /**
  * Authoritative package-to-(repo, relativeDir) registry across the 3-repository ecosystem.
@@ -225,6 +231,7 @@ export function switchDependencyMode(options) {
   const localByName = discoverLocalPackageDirs(repoRoot, repoManifestPaths)
   const changedFiles = []
   const changes = []
+  const pendingWrites = []
 
   for (const manifestPath of manifestPaths) {
     const raw = fs.readFileSync(manifestPath, 'utf8')
@@ -262,28 +269,56 @@ export function switchDependencyMode(options) {
 
     if (isModified) {
       changedFiles.push(relManifest)
-      if (!dryRun) {
-        fs.writeFileSync(
-          manifestPath,
-          `${JSON.stringify(manifest, null, JSON_INDENT_SPACES)}\n`,
-          'utf8',
-        )
-      }
+      pendingWrites.push({
+        manifestPath,
+        originalContent: raw,
+        nextContent: `${JSON.stringify(manifest, null, JSON_INDENT_SPACES)}\n`,
+      })
     }
   }
 
-  return { changedFiles, changes }
+  if (!dryRun && pendingWrites.length > 0) {
+    const written = []
+    try {
+      for (const entry of pendingWrites) {
+        fs.writeFileSync(entry.manifestPath, entry.nextContent, 'utf8')
+        written.push(entry)
+      }
+    } catch (error) {
+      for (const entry of written.reverse()) {
+        try {
+          fs.writeFileSync(entry.manifestPath, entry.originalContent, 'utf8')
+        } catch {
+          // Best-effort rollback of remaining manifests.
+        }
+      }
+      throw error
+    }
+  }
+
+  return { changedFiles, changes, snapshots: pendingWrites }
 }
 
-function runLockfileSync(repoRoot) {
+function rollbackManifestSnapshots(snapshots) {
+  for (const entry of [...snapshots].reverse()) {
+    try {
+      fs.writeFileSync(entry.manifestPath, entry.originalContent, 'utf8')
+    } catch {
+      // Best-effort rollback on lockfile sync failure.
+    }
+  }
+}
+
+function runLockfileSync(repoRoot, mode) {
+  const args = buildLockfileSyncArgs(mode)
   const isWindows = process.platform === WINDOWS_PLATFORM
   const result = isWindows
     ? spawnSync(
         process.env.ComSpec ?? DEFAULT_WINDOWS_SHELL,
-        [...WINDOWS_SHELL_FLAGS, WINDOWS_SYNC_LOCKFILE_CMD],
+        [...WINDOWS_SHELL_FLAGS, `pnpm.cmd ${args.join(' ')}`],
         { cwd: repoRoot, env: process.env, stdio: 'inherit' },
       )
-    : spawnSync(POSIX_PNPM_BIN, POSIX_SYNC_LOCKFILE_ARGS, {
+    : spawnSync(POSIX_PNPM_BIN, args, {
         cwd: repoRoot,
         env: process.env,
         stdio: 'inherit',
@@ -357,6 +392,11 @@ export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) 
 
   if (result.changes.length === 0) {
     console.log(`[switch-dep-mode] All manifests already match mode "${parsed.mode}".`)
+    if (!parsed.dryRun && !parsed.checkOnly && parsed.shouldSyncLockfile) {
+      const repoRoot = findEnclosingRepoRoot(parsed.rootDir)
+      console.log(`[switch-dep-mode] Refreshing pnpm-lock.yaml in ${repoRoot}...`)
+      return runLockfileSync(repoRoot, parsed.mode)
+    }
     return EXIT_OK
   }
 
@@ -376,7 +416,12 @@ export function runSwitchDepModeCli(argv = process.argv.slice(CLI_ARGS_OFFSET)) 
     if (parsed.shouldSyncLockfile) {
       const repoRoot = findEnclosingRepoRoot(parsed.rootDir)
       console.log(`[switch-dep-mode] Refreshing pnpm-lock.yaml in ${repoRoot}...`)
-      return runLockfileSync(repoRoot)
+      const syncExit = runLockfileSync(repoRoot, parsed.mode)
+      if (syncExit !== EXIT_OK) {
+        console.error('[switch-dep-mode] Lockfile sync failed; rolling back manifest changes.')
+        rollbackManifestSnapshots(result.snapshots)
+      }
+      return syncExit
     }
     if (parsed.mode === MODE_SEMVER) {
       console.warn(
