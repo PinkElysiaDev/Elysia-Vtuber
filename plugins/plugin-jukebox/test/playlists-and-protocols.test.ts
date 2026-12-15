@@ -90,6 +90,8 @@ const TEST_WBI_IMG_KEY = '7cd084941338484aae1ad9425b84077c'
 const TEST_WBI_SUB_KEY = '4932caff0ff746eab6f01bf08b70ac45'
 const NETEASE_SECRET_REF = ['$', '{secret:jukebox.netease_cookie}'].join('')
 const ENV_SECRET_REF = ['$', '{env:ELYSIA_JUKEBOX_TEST_COOKIE}'].join('')
+const ASYNC_POLL_INTERVAL_MS = 5
+const ASYNC_WAIT_TIMEOUT_MS = 2_000
 
 interface CapturedFetchCall {
   readonly url: string
@@ -276,10 +278,16 @@ function createCatalogAdapter(
   }
 }
 
-async function flushAsyncEvents(): Promise<void> {
-  for (let tick = 0; tick < 8; tick += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs: number = ASYNC_WAIT_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, ASYNC_POLL_INTERVAL_MS))
   }
+  throw new Error(`Timed out after ${String(timeoutMs)}ms waiting for jukebox state transition`)
 }
 
 function buildSourceContext(overrides: Partial<MusicSourceContext> = {}): MusicSourceContext {
@@ -627,19 +635,24 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
       principal: adminPrincipal,
     })
     expect(enableRes.ok).toBe(true)
-    await flushAsyncEvents()
+    await waitForCondition(() => kernel.root.jukebox.getSnapshot().current?.isIdle === true)
 
     // Collect 2 full rounds (8 tracks) and assert ZERO repeats within each round AND across round boundary!
     const playedSongIds: string[] = []
     const firstCurrent = kernel.root.jukebox.getSnapshot().current
     expect(firstCurrent?.isIdle).toBe(true)
+    let previousItemId = firstCurrent?.id
     playedSongIds.push(firstCurrent?.songId as string)
 
     for (let step = 1; step < 8; step += 1) {
       audio.emitCompleted()
-      await flushAsyncEvents()
+      await waitForCondition(() => {
+        const current = kernel.root.jukebox.getSnapshot().current
+        return current !== null && current.id !== previousItemId
+      })
       const nextCurrent = kernel.root.jukebox.getSnapshot().current
       expect(nextCurrent?.isIdle).toBe(true)
+      previousItemId = nextCurrent?.id
       playedSongIds.push(nextCurrent?.songId as string)
     }
 
@@ -688,7 +701,7 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     expect(remainingDbItems).toHaveLength(0)
 
     audio.emitCompleted()
-    await flushAsyncEvents()
+    await waitForCondition(() => kernel.root.jukebox.getSnapshot().current === null)
     expect(kernel.root.jukebox.getSnapshot().current).toBeNull()
   })
 
