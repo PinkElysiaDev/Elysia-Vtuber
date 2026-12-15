@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseService } from '@elysia-ai/database'
 import { isPlainRecord } from '@elysia-ai/kernel'
+import { sql } from 'kysely'
 import {
   createJukeboxError,
   DEFAULT_MAX_PLAYLIST_ITEMS,
@@ -21,7 +22,6 @@ import {
 } from './config.ts'
 import { asJukeboxDb, mapPlaylistItemRow, mapPlaylistRow } from './migrations.ts'
 
-const EMPTY_STRING = ''
 const MAX_POSITION_CONFLICT_RETRIES = 3
 const POSTGRES_UNIQUE_VIOLATION_CODE = '23505'
 const SQLITE_UNIQUE_CONSTRAINT_CODE = 'SQLITE_CONSTRAINT_UNIQUE'
@@ -105,13 +105,26 @@ export class JukeboxPlaylistStore {
    * @returns Frozen list of {@link JukeboxPlaylistRecord} entries.
    */
   async listPlaylists(): Promise<readonly JukeboxPlaylistRecord[]> {
-    const rows = await asJukeboxDb(this.db.kysely)
+    const db = asJukeboxDb(this.db.kysely)
+    const rows = await db
       .selectFrom('jukebox__playlists')
       .selectAll()
       .orderBy('sort_order', 'asc')
       .orderBy('created_at', 'asc')
       .execute()
-    return Object.freeze(rows.map(mapPlaylistRow))
+    if (rows.length === 0) return Object.freeze([])
+
+    const countRows = await db
+      .selectFrom('jukebox__playlist_items')
+      .select(['playlist_id', sql<number>`COUNT(*)`.as('item_count')])
+      .groupBy('playlist_id')
+      .execute()
+    const countByPlaylistId = new Map<string, number>()
+    for (const countRow of countRows) {
+      countByPlaylistId.set(countRow.playlist_id, Number(countRow.item_count))
+    }
+
+    return Object.freeze(rows.map((row) => mapPlaylistRow(row, countByPlaylistId.get(row.id) ?? 0)))
   }
 
   /**
@@ -175,16 +188,12 @@ export class JukeboxPlaylistStore {
         enabled: input.enabled === false ? 0 : 1,
         loop_mode: input.loopMode ?? JukeboxPlaylistLoopMode.CYCLE,
         sort_order: sortOrder,
-        source: (input.source ?? EMPTY_STRING).trim(),
-        ref: (input.ref ?? EMPTY_STRING).trim(),
-        item_count: 0,
-        last_resolved_at: null,
         created_at: timestamp,
         updated_at: timestamp,
       }
 
       await trx.insertInto('jukebox__playlists').values(row).execute()
-      return mapPlaylistRow(row)
+      return mapPlaylistRow(row, 0)
     })
   }
 
@@ -192,7 +201,7 @@ export class JukeboxPlaylistStore {
    * Partially update an existing playlist in `jukebox__playlists`.
    *
    * @param playlistId - Target playlist ID.
-   * @param patch - Fields to update (`name`, `kind`, `enabled`, `loopMode`, `sortOrder`, `source`, `ref`).
+   * @param patch - Fields to update (`name`, `kind`, `enabled`, `loopMode`, `sortOrder`).
    * @returns Updated {@link JukeboxPlaylistRecord}.
    * @throws {ElysiaError} With `RUNTIME_JUKEBOX_ITEM_NOT_FOUND` if the playlist does not exist.
    */
@@ -222,8 +231,6 @@ export class JukeboxPlaylistStore {
         enabled: patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled,
         loop_mode: patch.loopMode ?? existing.loop_mode,
         sort_order: normalizeSortOrder(patch.sortOrder, existing.sort_order),
-        source: patch.source !== undefined ? patch.source.trim() : existing.source,
-        ref: patch.ref !== undefined ? patch.ref.trim() : existing.ref,
         updated_at: this.now(),
       }
 
@@ -235,14 +242,18 @@ export class JukeboxPlaylistStore {
           enabled: nextRow.enabled,
           loop_mode: nextRow.loop_mode,
           sort_order: nextRow.sort_order,
-          source: nextRow.source,
-          ref: nextRow.ref,
           updated_at: nextRow.updated_at,
         })
         .where('id', '=', playlistId)
         .execute()
 
-      return mapPlaylistRow(nextRow)
+      const countRow = await trx
+        .selectFrom('jukebox__playlist_items')
+        .select(sql<number>`COUNT(*)`.as('item_count'))
+        .where('playlist_id', '=', playlistId)
+        .executeTakeFirst()
+
+      return mapPlaylistRow(nextRow, Number(countRow?.item_count ?? 0))
     })
   }
 
@@ -268,17 +279,15 @@ export class JukeboxPlaylistStore {
   }
 
   /**
-   * Append a canonical track to `jukebox__playlist_items` and update `jukebox__playlists.item_count`.
+   * Append a canonical track to `jukebox__playlist_items` and touch `jukebox__playlists.updated_at`.
    *
    * @param playlistId - Target playlist ID.
    * @param track - Canonical track metadata to persist.
-   * @param resolvedAt - Optional timestamp recorded in `last_resolved_at`.
    * @returns Newly persisted {@link JukeboxPlaylistItemRecord}.
    */
   async addPlaylistItem(
     playlistId: string,
     track: JukeboxTrack,
-    resolvedAt?: number | null,
   ): Promise<JukeboxPlaylistItemRecord> {
     if (track.songId.trim().length === 0 || track.title.trim().length === 0) {
       throw createJukeboxError({
@@ -293,7 +302,7 @@ export class JukeboxPlaylistStore {
           const trx = asJukeboxDb(rawTrx)
           const playlist = await trx
             .selectFrom('jukebox__playlists')
-            .select(['id', 'last_resolved_at'])
+            .select('id')
             .where('id', '=', playlistId)
             .executeTakeFirst()
           if (playlist === undefined) {
@@ -338,11 +347,7 @@ export class JukeboxPlaylistStore {
           await trx.insertInto('jukebox__playlist_items').values(insertedRow).execute()
           await trx
             .updateTable('jukebox__playlists')
-            .set({
-              item_count: existingItems.length + 1,
-              last_resolved_at: resolvedAt !== undefined ? resolvedAt : playlist.last_resolved_at,
-              updated_at: timestamp,
-            })
+            .set({ updated_at: timestamp })
             .where('id', '=', playlistId)
             .execute()
 
@@ -362,8 +367,7 @@ export class JukeboxPlaylistStore {
   }
 
   /**
-   * Remove a single item from `jukebox__playlist_items`, compact remaining positions, and update
-   * `jukebox__playlists.item_count`.
+   * Remove a single item from `jukebox__playlist_items` and compact remaining positions.
    *
    * @param playlistId - Owning playlist ID.
    * @param itemId - Item ID inside `jukebox__playlist_items`.
@@ -400,10 +404,7 @@ export class JukeboxPlaylistStore {
 
       await trx
         .updateTable('jukebox__playlists')
-        .set({
-          item_count: remaining.length,
-          updated_at: this.now(),
-        })
+        .set({ updated_at: this.now() })
         .where('id', '=', playlistId)
         .execute()
 
@@ -489,10 +490,7 @@ export class JukeboxPlaylistStore {
 
       await trx
         .updateTable('jukebox__playlists')
-        .set({
-          item_count: updatedRecords.length,
-          updated_at: this.now(),
-        })
+        .set({ updated_at: this.now() })
         .where('id', '=', playlistId)
         .execute()
 

@@ -665,10 +665,6 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
         enabled: 1,
         loop_mode: JukeboxPlaylistLoopMode.CYCLE,
         sort_order: 1,
-        source: MusicSourceKind.NETEASE,
-        ref: 'idle-1',
-        item_count: 2,
-        last_resolved_at: BASE_CLOCK_MS,
         created_at: BASE_CLOCK_MS,
         updated_at: BASE_CLOCK_MS,
       })

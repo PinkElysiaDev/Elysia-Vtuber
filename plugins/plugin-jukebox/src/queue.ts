@@ -173,6 +173,7 @@ function toQueueInsertRow(item: JukeboxQueueItem) {
     viewer_no: item.viewerNo,
     user_name: item.userName,
     requested_at: item.requestedAt,
+    updated_at: item.requestedAt,
     is_idle: item.isIdle ? 1 : 0,
     state: item.state,
   }
@@ -1266,7 +1267,7 @@ export class JukeboxQueueEngine {
       if (this.deps.config.persistQueue) {
         await trx
           .updateTable('jukebox__queue')
-          .set({ state: JukeboxQueueItemState.PLAYING })
+          .set({ state: JukeboxQueueItemState.PLAYING, updated_at: startedAt })
           .where('id', '=', item.id)
           .execute()
       }
@@ -1316,12 +1317,13 @@ export class JukeboxQueueEngine {
 
   private async persistPendingOrderingLocked(): Promise<void> {
     if (!this.deps.config.persistQueue) return
+    const updatedAt = this.now()
     await this.deps.db.transaction(async (rawTrx) => {
       const trx = asJukeboxDb(rawTrx)
       for (const item of this.pendingItems) {
         await trx
           .updateTable('jukebox__queue')
-          .set({ priority: item.priority, position: item.position })
+          .set({ priority: item.priority, position: item.position, updated_at: updatedAt })
           .where('id', '=', item.id)
           .execute()
       }

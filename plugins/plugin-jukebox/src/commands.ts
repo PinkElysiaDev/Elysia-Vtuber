@@ -36,16 +36,16 @@ import { extractSongRefFromOfficialUrl } from './sources/index.ts'
 import { identifySourceByUrl } from './ssrf-guard.ts'
 
 /** Permission capability required to request songs via `/点歌`. */
-export const JUKEBOX_CAPABILITY_REQUEST = 'jukebox.request' as const
+export const JUKEBOX_CAPABILITY_REQUEST = 'jukebox:request' as const
 
 /** Permission capability required to skip or vote-skip via `/切歌`. */
-export const JUKEBOX_CAPABILITY_SKIP = 'jukebox.skip' as const
+export const JUKEBOX_CAPABILITY_SKIP = 'jukebox:skip' as const
 
 /** Permission capability required to cancel one's own pending request via `/撤回点歌`. */
-export const JUKEBOX_CAPABILITY_CANCEL_OWN = 'jukebox.cancel_own' as const
+export const JUKEBOX_CAPABILITY_CANCEL_OWN = 'jukebox:cancel_own' as const
 
 /** Administrative permission capability required for `/拉黑歌曲`, force-skip, and queue moderation. */
-export const JUKEBOX_CAPABILITY_MANAGE = 'jukebox.manage' as const
+export const JUKEBOX_CAPABILITY_MANAGE = 'jukebox:manage' as const
 
 /** Agent tool identifier exposed for `/点歌`. */
 export const JUKEBOX_TOOL_REQUEST_SONG = 'jukebox.request_song' as const

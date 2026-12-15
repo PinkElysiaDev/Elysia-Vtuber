@@ -65,6 +65,7 @@ import {
   JukeboxPluginConfig,
   type JukeboxPluginConfigInput,
   type JukeboxQueueItem,
+  JukeboxQueueItemState,
   type JukeboxServiceApi,
   type JukeboxSnapshot,
   type JukeboxSourceConfigUpdate,
@@ -95,6 +96,7 @@ import {
   assertSecretReferenceOnly,
   assertUsableOutboundCredential,
   defaultJukeboxDnsLookup,
+  isMaskedSecretPlaceholder,
   type JukeboxDnsLookupFn,
 } from './ssrf-guard.ts'
 
@@ -111,10 +113,27 @@ const DB_SERVICE_KEY = 'db'
 const CONFIG_SERVICE_KEY = 'config'
 const BILILIVE_SERVICE_KEY = 'bililive'
 const WEBUI_SERVICE_KEY = 'webui'
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const WEBUI_RPC_NAMESPACE = 'jukebox'
 const WEBUI_ACCESS_OBSERVER = 'observer' as const
 const WEBUI_ACCESS_OWNER = 'owner' as const
 const SUPERCHAT_REQUEST_PATTERN = /^\/?点歌[\s:：]+(.+)$/
+
+const JUKEBOX_EXPLORER_TABLES = Object.freeze([
+  { table: 'jukebox__queue', defaultSortColumn: 'position', defaultSortDirection: 'asc' },
+  { table: 'jukebox__playlists', defaultSortColumn: 'sort_order', defaultSortDirection: 'asc' },
+  {
+    table: 'jukebox__playlist_items',
+    defaultSortColumn: 'position',
+    defaultSortDirection: 'asc',
+  },
+  {
+    table: 'jukebox__play_history',
+    defaultSortColumn: 'started_at',
+    defaultSortDirection: 'desc',
+  },
+  { table: 'jukebox__blocks', defaultSortColumn: 'created_at', defaultSortDirection: 'desc' },
+] as const)
 
 const ONLINE_SOURCES: readonly OnlineMusicSourceKind[] = Object.freeze([
   MusicSourceKind.NETEASE,
@@ -132,7 +151,7 @@ const SECRET_CONFIG_KEY_BY_SOURCE: Readonly<Record<OnlineMusicSourceKind, string
   [MusicSourceKind.KUWO]: 'kuwoCookie',
 })
 
-const EmptyRpcInputSchema = z.object({}).strict()
+const EmptyRpcInputSchema = z.object({}).strict().prefault({})
 const SearchRpcInputSchema = z
   .object({
     query: z.string().min(1),
@@ -142,40 +161,40 @@ const SearchRpcInputSchema = z
   .strict()
 const QueueIdRpcInputSchema = z.object({ id: z.string().min(1) }).strict()
 const PlaylistIdRpcInputSchema = z.object({ playlistId: z.string().min(1) }).strict()
+const RuleIdRpcInputSchema = z.object({ ruleId: z.string().min(1) }).strict()
 const ReorderRpcInputSchema = z.object({ orderedIds: z.array(z.string().min(1)) }).strict()
+const OnlineMusicSourceSchema = z.enum([
+  MusicSourceKind.NETEASE,
+  MusicSourceKind.QQMUSIC,
+  MusicSourceKind.BILIBILI,
+  MusicSourceKind.KUGOU,
+  MusicSourceKind.KUWO,
+])
 const UpdateSourceConfigRpcInputSchema = z
   .object({
-    source: z.enum([
-      MusicSourceKind.NETEASE,
-      MusicSourceKind.QQMUSIC,
-      MusicSourceKind.BILIBILI,
-      MusicSourceKind.KUGOU,
-      MusicSourceKind.KUWO,
-    ]),
+    source: OnlineMusicSourceSchema,
     endpoint: z.string().optional(),
     cookieSecretRef: z.string().optional(),
   })
   .strict()
+const BlockTargetSchema = z.enum([
+  JukeboxBlockTarget.ANY,
+  JukeboxBlockTarget.TITLE,
+  JukeboxBlockTarget.ARTIST,
+  JukeboxBlockTarget.SONG,
+])
+const BlockMatchModeSchema = z.enum([
+  JukeboxBlockMatchMode.CONTAINS,
+  JukeboxBlockMatchMode.EXACT,
+  JukeboxBlockMatchMode.REGEX,
+])
 const AddBlockRpcInputSchema = z
   .object({
     source: z.union([MusicSourceKindSchema, z.literal('')]).optional(),
     songId: z.string().optional(),
     pattern: z.string().optional(),
-    target: z
-      .enum([
-        JukeboxBlockTarget.ANY,
-        JukeboxBlockTarget.TITLE,
-        JukeboxBlockTarget.ARTIST,
-        JukeboxBlockTarget.SONG,
-      ])
-      .optional(),
-    matchMode: z
-      .enum([
-        JukeboxBlockMatchMode.CONTAINS,
-        JukeboxBlockMatchMode.EXACT,
-        JukeboxBlockMatchMode.REGEX,
-      ])
-      .optional(),
+    target: BlockTargetSchema.optional(),
+    matchMode: BlockMatchModeSchema.optional(),
     reason: z.string().optional(),
   })
   .strict()
@@ -191,20 +210,16 @@ const CreatePlaylistRpcInputSchema = z
     enabled: z.boolean().optional(),
     loopMode: PlaylistLoopModeSchema.optional(),
     sortOrder: z.number().int().optional(),
-    source: z.string().optional(),
-    ref: z.string().optional(),
   })
   .strict()
 const UpdatePlaylistRpcInputSchema = z
   .object({
-    id: z.string().min(1),
+    playlistId: z.string().min(1),
     name: z.string().trim().min(1).optional(),
     kind: PlaylistKindSchema.optional(),
     enabled: z.boolean().optional(),
     loopMode: PlaylistLoopModeSchema.optional(),
     sortOrder: z.number().int().optional(),
-    source: z.string().optional(),
-    ref: z.string().optional(),
   })
   .strict()
 const TrackRpcInputSchema = z
@@ -241,7 +256,109 @@ const ReorderPlaylistItemsRpcInputSchema = z
     orderedItemIds: z.array(z.string().min(1)),
   })
   .strict()
-const AnyRpcOutputSchema = z.unknown()
+
+const TrackOutputSchema = z
+  .object({
+    source: MusicSourceKindSchema,
+    songId: z.string(),
+    title: z.string(),
+    artist: z.string(),
+    album: z.string(),
+    durationMs: z.number().int().min(0),
+    coverUrl: z.string(),
+  })
+  .strict()
+
+const QueueItemOutputSchema = TrackOutputSchema.extend({
+  id: z.string(),
+  position: z.number().int(),
+  userId: z.string(),
+  viewerNo: z.number().int().nullable(),
+  userName: z.string(),
+  isIdle: z.boolean(),
+  priority: z.number().int(),
+  requestedAt: z.number().int(),
+  state: z.enum([JukeboxQueueItemState.PENDING, JukeboxQueueItemState.PLAYING]),
+}).strict()
+
+const SnapshotOutputSchema = z
+  .object({
+    current: QueueItemOutputSchema.nullable(),
+    queue: z.array(QueueItemOutputSchema),
+    paused: z.boolean(),
+  })
+  .strict()
+
+const BlockRuleOutputSchema = z
+  .object({
+    id: z.string(),
+    source: z.string(),
+    songId: z.string(),
+    pattern: z.string(),
+    target: BlockTargetSchema,
+    matchMode: BlockMatchModeSchema,
+    enabled: z.boolean(),
+    reason: z.string(),
+    createdBy: z.string(),
+    createdAt: z.number().int(),
+  })
+  .strict()
+
+const PlaylistRecordOutputSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    kind: PlaylistKindSchema,
+    enabled: z.boolean(),
+    loopMode: PlaylistLoopModeSchema,
+    sortOrder: z.number().int(),
+    itemCount: z.number().int().min(0),
+    createdAt: z.number().int(),
+    updatedAt: z.number().int(),
+  })
+  .strict()
+
+const PlaylistItemRecordOutputSchema = TrackOutputSchema.extend({
+  id: z.string(),
+  playlistId: z.string(),
+  position: z.number().int(),
+  addedAt: z.number().int(),
+}).strict()
+
+const MaskedSourceConfigOutputSchema = z
+  .object({
+    endpoints: z
+      .object({
+        netease: z.string(),
+        qqmusic: z.string(),
+        bilibili: z.string(),
+        kugou: z.string(),
+        kuwo: z.string(),
+      })
+      .strict(),
+    secrets: z
+      .object({
+        netease: z.string().nullable(),
+        qqmusic: z.string().nullable(),
+        bilibili: z.string().nullable(),
+        kugou: z.string().nullable(),
+        kuwo: z.string().nullable(),
+      })
+      .strict(),
+  })
+  .strict()
+
+const OkOutputSchema = z.object({ ok: z.literal(true) }).strict()
+const DeletedOutputSchema = z.object({ isDeleted: z.boolean() }).strict()
+
+function createItemsOutputSchema<T extends z.ZodType>(itemSchema: T) {
+  return z.object({ items: z.array(itemSchema) }).strict()
+}
+
+const TrackListOutputSchema = createItemsOutputSchema(TrackOutputSchema)
+const BlockRuleListOutputSchema = createItemsOutputSchema(BlockRuleOutputSchema)
+const PlaylistListOutputSchema = createItemsOutputSchema(PlaylistRecordOutputSchema)
+const PlaylistItemListOutputSchema = createItemsOutputSchema(PlaylistItemRecordOutputSchema)
 
 interface ScopedEventBusSeam {
   on(event: string, listener: (payload: unknown) => void): Disposable
@@ -339,15 +456,18 @@ function extractSuperchatSongQuery(message: string): string | null {
 }
 
 /**
- * Resolve an online music source's configured Cookie secret reference strictly via
- * `${secret:<key>}` or `${env:<VAR>}`, rejecting raw plaintext cookies and masked
- * placeholders instead of ever downgrading to plaintext transmission.
+ * Resolve an online music source's configured Cookie value.
  *
- * @param configured - Raw configured secret reference value from `sourceSecrets.*`.
+ * Accepts either a Core-resolved credential value (pre-expanded from `${secret:...}` /
+ * `${env:...}` by `@elysia-ai/kernel` `ConfigService` after `.meta({ secret: true })` and
+ * `strictSecrets` checks) or a deferred `${secret:<key>}` / `${env:<VAR>}` reference string.
+ * Always rejects masked placeholders (`***`, `[REDACTED]`, etc.) before outbound transmission.
+ *
+ * @param configured - Configured secret value or `${secret:...}` / `${env:...}` reference.
  * @param source - Online music source identifier.
  * @param resolveSecret - Secret lookup callback backed by `ctx.config.getSecret`.
  * @returns Resolved Cookie string ready for outbound headers, or `undefined` if unconfigured.
- * @throws {ElysiaError} With `RUNTIME_JUKEBOX_PLAINTEXT_SECRET_FORBIDDEN` or `RUNTIME_JUKEBOX_SECRET_LEAK_BLOCKED`.
+ * @throws {ElysiaError} With `RUNTIME_JUKEBOX_SECRET_LEAK_BLOCKED` on masked placeholders.
  */
 export function resolveConfiguredSourceCookie(
   configured: string | undefined,
@@ -358,19 +478,14 @@ export function resolveConfiguredSourceCookie(
   const trimmed = configured.trim()
   if (trimmed.length === 0) return undefined
 
-  const validatedRef = assertSecretReferenceOnly(trimmed, `sourceSecrets.${source}`)
-  const parsedRef = parseExactSecretReference(validatedRef)
-  if (parsedRef === undefined) {
-    throw createJukeboxError({
-      code: JukeboxErrorCode.PLAINTEXT_SECRET_FORBIDDEN,
-      message: `Plaintext cookie forbidden in "sourceSecrets.${source}"; use "\${secret:<key>}" or "\${env:<VAR>}"`,
-      details: { source },
-    })
+  const parsedRef = parseExactSecretReference(trimmed)
+  if (parsedRef !== undefined) {
+    const resolved =
+      parsedRef.source === 'env' ? process.env[parsedRef.key] : resolveSecret(parsedRef.key)
+    return assertUsableOutboundCredential(resolved, source)
   }
 
-  const resolved =
-    parsedRef.source === 'env' ? process.env[parsedRef.key] : resolveSecret(parsedRef.key)
-  return assertUsableOutboundCredential(resolved, source)
+  return assertUsableOutboundCredential(trimmed, source)
 }
 
 function buildInitialSourceEndpoints(
@@ -384,7 +499,7 @@ function buildInitialSourceEndpoints(
     [MusicSourceKind.KUWO]: DEFAULT_SOURCE_ENDPOINTS[MusicSourceKind.KUWO],
   }
   for (const source of ONLINE_SOURCES) {
-    const override = config.endpoints[source] ?? config.sourceEndpoints[source]
+    const override = config.sourceEndpoints[source]
     if (override !== undefined && override.trim().length > 0) {
       const checked = assertSafeSecretUpdate({
         source,
@@ -417,10 +532,20 @@ function buildInitialSourceSecrets(
   for (const source of ONLINE_SOURCES) {
     const raw = rawSecrets[source]?.trim()
     if (raw !== undefined && raw.length > 0) {
-      validated[source] = assertSecretReferenceOnly(raw, `sourceSecrets.${source}`)
+      // Trust Core's .meta({ secret: true }) + strictSecrets on startup; block masked placeholders.
+      validated[source] = assertUsableOutboundCredential(raw, source)
     }
   }
   return validated
+}
+
+function isWebuiJukeboxSeam(value: unknown): value is WebuiJukeboxSeam {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    (typeof (value as WebuiJukeboxSeam).registerRpc === 'function' ||
+      typeof (value as WebuiJukeboxSeam).registerExplorerTable === 'function')
+  )
 }
 
 function isEnoentError(error: unknown): boolean {
@@ -463,6 +588,8 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
   private blacklistStore: JukeboxBlacklistStore | null = null
   private playlistStore: JukeboxPlaylistStore | null = null
   private queueEngine: JukeboxQueueEngine | null = null
+  private boundWebui: WebuiJukeboxSeam | null = null
+  private detachFromWebui: Disposable | null = null
 
   /**
    * Construct a new {@link JukeboxService} bound to the owning Cordis {@link Context}.
@@ -527,8 +654,9 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
           permissions: this.serviceCtx.get(PERMISSIONS_SERVICE_KEY) as PermissionService,
           identity: this.serviceCtx.get(IDENTITY_SERVICE_KEY) as IdentityService,
         }),
-        ...this.registerOptionalWebuiRpcs(),
+        this.attachWebuiLifecycleListener(),
       ]
+      this.syncWebuiBindings()
 
       await queueEngine.recoverOnStartup()
       this.serviceCtx
@@ -539,6 +667,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         )
 
       return () => {
+        this.unbindWebui()
         for (const dispose of disposers.reverse()) {
           dispose()
         }
@@ -695,12 +824,11 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
     trackOrQuery: JukeboxTrack | string,
     source?: MusicSourceKind,
   ): Promise<JukeboxPlaylistItemRecord> {
-    const isResolvedFromQuery = typeof trackOrQuery === 'string'
-    const track = isResolvedFromQuery
-      ? await this.requireQueueEngine().resolveTrack(trackOrQuery, source)
-      : trackOrQuery
-    const resolvedAt = isResolvedFromQuery ? (this.runtimeOptions.now ?? Date.now)() : undefined
-    const added = await this.requirePlaylistStore().addPlaylistItem(playlistId, track, resolvedAt)
+    const track =
+      typeof trackOrQuery === 'string'
+        ? await this.requireQueueEngine().resolveTrack(trackOrQuery, source)
+        : trackOrQuery
+    const added = await this.requirePlaylistStore().addPlaylistItem(playlistId, track)
     this.queueEngine?.invalidateIdleRotation()
     return added
   }
@@ -767,7 +895,16 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         [update.source]: validated.secretRef,
       }
 
-      await this.persistSourceConfigUpdate(update.source, validated, nextEndpoints, nextSecrets)
+      const isSecretModified =
+        update.cookieSecretRef !== undefined &&
+        !isMaskedSecretPlaceholder(update.cookieSecretRef.trim())
+      await this.persistSourceConfigUpdate(
+        update.source,
+        validated,
+        isSecretModified,
+        nextEndpoints,
+        nextSecrets,
+      )
       this.sourceEndpoints[update.source] = validated.endpoint
       this.sourceSecrets[update.source] = validated.secretRef
       return this.getMaskedSourceConfig()
@@ -798,6 +935,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
   private async persistSourceConfigUpdate(
     source: OnlineMusicSourceKind,
     validated: { readonly endpoint: string; readonly secretRef: string | undefined },
+    isSecretModified: boolean,
     nextEndpoints: Readonly<Record<OnlineMusicSourceKind, string>>,
     nextSecrets: Readonly<Record<OnlineMusicSourceKind, string | undefined>>,
   ): Promise<void> {
@@ -807,14 +945,13 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
 
     if (configService !== undefined && entryIndex >= 0) {
       const snapshot = configService.getSnapshot()
-      const entry = snapshot.data.entries[entryIndex]
       const edits: JsoncPatchOp[] = [
         {
           path: ['entries', entryIndex, 'config', 'sourceEndpoints', source],
           value: validated.endpoint,
         },
       ]
-      if (validated.secretRef !== undefined || this.sourceSecrets[source] !== undefined) {
+      if (isSecretModified) {
         edits.push({
           path: [
             'entries',
@@ -824,12 +961,6 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
             SECRET_CONFIG_KEY_BY_SOURCE[source],
           ],
           value: validated.secretRef,
-        })
-      }
-      if (isPlainRecord(entry?.config?.endpoints) && source in entry.config.endpoints) {
-        edits.push({
-          path: ['entries', entryIndex, 'config', 'endpoints', source],
-          value: validated.endpoint,
         })
       }
       await configService.patch({
@@ -844,10 +975,14 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
     const persistedSecrets: Partial<Record<OnlineMusicSourceKind, string | null>> = {}
     for (const kind of ONLINE_SOURCES) {
       const secretRef = nextSecrets[kind]
-      persistedSecrets[kind] =
-        secretRef !== undefined
-          ? assertSecretReferenceOnly(secretRef, `sourceSecrets.${kind}`)
-          : null
+      if (secretRef === undefined) {
+        persistedSecrets[kind] = null
+      } else if (parseExactSecretReference(secretRef) !== undefined) {
+        persistedSecrets[kind] = assertSecretReferenceOnly(secretRef, `sourceSecrets.${kind}`)
+      } else {
+        // Never write a Core-expanded runtime secret back to standalone JSON in plaintext.
+        persistedSecrets[kind] = null
+      }
     }
     const payload = `${JSON.stringify(
       {
@@ -1080,17 +1215,53 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
     return this.config.enabledSources
   }
 
-  private registerOptionalWebuiRpcs(): readonly Disposable[] {
-    const webui = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as WebuiJukeboxSeam | undefined
-    if (typeof webui?.registerRpc !== 'function') return []
-    const registerRpc = webui.registerRpc.bind(webui)
-    return [
-      ...this.registerWebuiReadRpcs(registerRpc),
-      ...this.registerWebuiPlaybackRpcs(registerRpc),
-      ...this.registerWebuiQueueMutationRpcs(registerRpc),
-      ...this.registerWebuiPlaylistWriteRpcs(registerRpc),
-      ...this.registerWebuiAdminWriteRpcs(registerRpc),
-    ]
+  private attachWebuiLifecycleListener(): Disposable {
+    const eventBus = this.serviceCtx as unknown as {
+      on(event: string, listener: (serviceName: unknown) => void): Disposable
+    }
+    return eventBus.on(INTERNAL_SERVICE_EVENT, (serviceName) => {
+      if (serviceName === WEBUI_SERVICE_KEY) {
+        this.syncWebuiBindings()
+      }
+    })
+  }
+
+  private unbindWebui(): void {
+    const detach = this.detachFromWebui
+    this.detachFromWebui = null
+    this.boundWebui = null
+    detach?.()
+  }
+
+  private syncWebuiBindings(): void {
+    const candidate = this.serviceCtx.get(WEBUI_SERVICE_KEY, true)
+    const webui = isWebuiJukeboxSeam(candidate) ? candidate : null
+    if (webui === this.boundWebui) return
+    this.unbindWebui()
+    if (webui === null) return
+
+    const disposables: Disposable[] = []
+    if (typeof webui.registerRpc === 'function') {
+      const registerRpc = webui.registerRpc.bind(webui)
+      disposables.push(
+        ...this.registerWebuiReadRpcs(registerRpc),
+        ...this.registerWebuiPlaybackRpcs(registerRpc),
+        ...this.registerWebuiQueueMutationRpcs(registerRpc),
+        ...this.registerWebuiPlaylistWriteRpcs(registerRpc),
+        ...this.registerWebuiAdminWriteRpcs(registerRpc),
+      )
+    }
+    if (typeof webui.registerExplorerTable === 'function') {
+      for (const spec of JUKEBOX_EXPLORER_TABLES) {
+        disposables.push(webui.registerExplorerTable(spec))
+      }
+    }
+    this.boundWebui = webui
+    this.detachFromWebui = () => {
+      for (const dispose of disposables.splice(0).reverse()) {
+        dispose()
+      }
+    }
   }
 
   private registerWebuiReadRpcs(
@@ -1104,18 +1275,27 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OBSERVER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: EmptyRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: () => this.getSnapshot(),
+        output: SnapshotOutputSchema,
+        handler: () => {
+          const snapshot = this.getSnapshot()
+          return {
+            current: snapshot.current,
+            queue: [...snapshot.queue],
+            paused: snapshot.paused,
+          }
+        },
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
         method: 'search',
         summary: 'Search songs across enabled jukebox sources',
-        access: WEBUI_ACCESS_OBSERVER,
+        access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: SearchRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: (input) => this.search(input.query, input.source, input.limit),
+        output: TrackListOutputSchema,
+        handler: async (input) => ({
+          items: [...(await this.search(input.query, input.source, input.limit))],
+        }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1124,8 +1304,8 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OBSERVER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: EmptyRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: () => this.listBlockRules(),
+        output: BlockRuleListOutputSchema,
+        handler: async () => ({ items: [...(await this.listBlockRules())] }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1134,8 +1314,8 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OBSERVER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: EmptyRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: () => this.listPlaylists(),
+        output: PlaylistListOutputSchema,
+        handler: async () => ({ items: [...(await this.listPlaylists())] }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1144,8 +1324,10 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OBSERVER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: PlaylistIdRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: (input) => this.listPlaylistItems(input.playlistId),
+        output: PlaylistItemListOutputSchema,
+        handler: async (input) => ({
+          items: [...(await this.listPlaylistItems(input.playlistId))],
+        }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1154,7 +1336,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OBSERVER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: EmptyRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: MaskedSourceConfigOutputSchema,
         handler: () => this.getMaskedSourceConfig(),
       }),
     ]
@@ -1171,7 +1353,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: EmptyRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: OkOutputSchema,
         handler: async () => {
           await this.skip('webui')
           return { ok: true }
@@ -1184,7 +1366,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: QueueIdRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: OkOutputSchema,
         handler: async (input) => {
           await this.playNow(input.id)
           return { ok: true }
@@ -1204,8 +1386,8 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: QueueIdRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: async (input) => ({ removed: await this.remove(input.id) }),
+        output: DeletedOutputSchema,
+        handler: async (input) => ({ isDeleted: await this.remove(input.id) }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1214,7 +1396,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: ReorderRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: OkOutputSchema,
         handler: async (input) => {
           await this.reorder(input.orderedIds)
           return { ok: true }
@@ -1234,7 +1416,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: CreatePlaylistRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: PlaylistRecordOutputSchema,
         handler: (input) => this.createPlaylist(input),
       }),
       registerRpc({
@@ -1244,8 +1426,8 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: UpdatePlaylistRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: ({ id, ...patch }) => this.updatePlaylist(id, patch),
+        output: PlaylistRecordOutputSchema,
+        handler: ({ playlistId, ...patch }) => this.updatePlaylist(playlistId, patch),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1253,9 +1435,9 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         summary: 'Delete a jukebox playlist and its track entries',
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
-        input: QueueIdRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: async (input) => ({ removed: await this.deletePlaylist(input.id) }),
+        input: PlaylistIdRpcInputSchema,
+        output: DeletedOutputSchema,
+        handler: async (input) => ({ isDeleted: await this.deletePlaylist(input.playlistId) }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1264,7 +1446,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: AddPlaylistItemRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: PlaylistItemRecordOutputSchema,
         handler: (input) => {
           const target = input.track ?? input.query
           if (target === undefined) {
@@ -1283,9 +1465,9 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: RemovePlaylistItemRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: DeletedOutputSchema,
         handler: async (input) => ({
-          removed: await this.removePlaylistItem(input.playlistId, input.itemId),
+          isDeleted: await this.removePlaylistItem(input.playlistId, input.itemId),
         }),
       }),
       registerRpc({
@@ -1295,8 +1477,10 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: ReorderPlaylistItemsRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: (input) => this.reorderPlaylistItems(input.playlistId, input.orderedItemIds),
+        output: PlaylistItemListOutputSchema,
+        handler: async (input) => ({
+          items: [...(await this.reorderPlaylistItems(input.playlistId, input.orderedItemIds))],
+        }),
       }),
     ]
   }
@@ -1312,7 +1496,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: AddBlockRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: BlockRuleOutputSchema,
         handler: (input) => this.addBlockRule(input),
       }),
       registerRpc({
@@ -1321,9 +1505,9 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         summary: 'Delete a jukebox blacklist rule',
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
-        input: QueueIdRpcInputSchema,
-        output: AnyRpcOutputSchema,
-        handler: async (input) => ({ removed: await this.removeBlockRule(input.id) }),
+        input: RuleIdRpcInputSchema,
+        output: DeletedOutputSchema,
+        handler: async (input) => ({ isDeleted: await this.removeBlockRule(input.ruleId) }),
       }),
       registerRpc({
         namespace: WEBUI_RPC_NAMESPACE,
@@ -1333,7 +1517,7 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
         access: WEBUI_ACCESS_OWNER,
         requiresServices: [JUKEBOX_SERVICE_KEY],
         input: UpdateSourceConfigRpcInputSchema,
-        output: AnyRpcOutputSchema,
+        output: MaskedSourceConfigOutputSchema,
         handler: (input) => this.updateSourceConfig(input),
       }),
     ]

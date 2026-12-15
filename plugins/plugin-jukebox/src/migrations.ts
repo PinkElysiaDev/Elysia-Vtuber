@@ -8,6 +8,8 @@ import {
   type DatabaseSchema,
   type DatabaseService,
   DbDialect,
+  type DialectColumnTypes,
+  getDialectColumnTypes,
   type PluginMigrationContext,
   type PluginMigrationDefinition,
 } from '@elysia-ai/database'
@@ -87,6 +89,7 @@ export interface JukeboxQueueTable {
   viewer_no: number | null
   user_name: string
   requested_at: number
+  updated_at: number
   is_idle: number
   state: JukeboxQueueItemState
 }
@@ -101,10 +104,6 @@ export interface JukeboxPlaylistsTable {
   enabled: number
   loop_mode: JukeboxPlaylistLoopMode
   sort_order: number
-  source: string
-  ref: string
-  item_count: number
-  last_resolved_at: number | null
   created_at: number
   updated_at: number
 }
@@ -166,7 +165,6 @@ export interface JukeboxBlocksTable {
   reason: string
   created_by: string
   created_at: number
-  updated_at: number
 }
 
 /**
@@ -180,33 +178,28 @@ export interface JukeboxDatabaseSchema {
   jukebox__blocks: JukeboxBlocksTable
 }
 
-interface DialectSqlTypes {
-  readonly bigInt: string
-}
+const VALID_MUSIC_SOURCE_SQL_LIST = "'netease', 'qqmusic', 'bilibili', 'kugou', 'kuwo', 'local'"
+const VALID_BLOCK_SOURCE_SQL_LIST = `'', ${VALID_MUSIC_SOURCE_SQL_LIST}`
 
-const DIALECT_SQL_TYPES: Readonly<Record<DbDialect, DialectSqlTypes>> = {
-  [DbDialect.SQLITE]: { bigInt: 'INTEGER' },
-  [DbDialect.POSTGRES]: { bigInt: 'BIGINT' },
-}
-
-function buildQueueTableDdl(types: DialectSqlTypes): readonly string[] {
+function buildQueueTableDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS jukebox__queue (
       id           TEXT PRIMARY KEY,
       position     INTEGER NOT NULL,
       priority     INTEGER NOT NULL DEFAULT 0,
-      source       TEXT NOT NULL,
+      source       TEXT NOT NULL CHECK (source IN (${VALID_MUSIC_SOURCE_SQL_LIST})),
       song_id      TEXT NOT NULL,
       title        TEXT NOT NULL DEFAULT '',
       artist       TEXT NOT NULL DEFAULT '',
       album        TEXT NOT NULL DEFAULT '',
-      duration_ms  ${types.bigInt} NOT NULL DEFAULT 0,
+      duration_ms  ${types.bigInt} NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
       cover_url    TEXT NOT NULL DEFAULT '',
       user_id      TEXT NOT NULL DEFAULT '',
       viewer_no    ${types.bigInt},
       user_name    TEXT NOT NULL DEFAULT '',
       requested_at ${types.bigInt} NOT NULL,
-      is_idle      INTEGER NOT NULL DEFAULT 0,
+      updated_at   ${types.bigInt} NOT NULL,
+      is_idle      ${types.intBool} NOT NULL DEFAULT 0 CHECK (is_idle IN (0, 1)),
       state        TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'playing'))
     )`,
     `CREATE INDEX IF NOT EXISTS idx_jukebox__queue_order
@@ -216,19 +209,15 @@ function buildQueueTableDdl(types: DialectSqlTypes): readonly string[] {
   ]
 }
 
-function buildPlaylistsTableDdl(types: DialectSqlTypes): readonly string[] {
+function buildPlaylistsTableDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS jukebox__playlists (
       id               TEXT PRIMARY KEY,
       name             TEXT NOT NULL,
       kind             TEXT NOT NULL CHECK (kind IN ('idle', 'normal')),
-      enabled          INTEGER NOT NULL DEFAULT 1,
+      enabled          ${types.intBool} NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
       loop_mode        TEXT NOT NULL DEFAULT 'cycle' CHECK (loop_mode IN ('cycle', 'shuffle')),
       sort_order       INTEGER NOT NULL DEFAULT 0,
-      source           TEXT NOT NULL DEFAULT '',
-      ref              TEXT NOT NULL DEFAULT '',
-      item_count       INTEGER NOT NULL DEFAULT 0,
-      last_resolved_at ${types.bigInt},
       created_at       ${types.bigInt} NOT NULL,
       updated_at       ${types.bigInt} NOT NULL
     )`,
@@ -237,49 +226,45 @@ function buildPlaylistsTableDdl(types: DialectSqlTypes): readonly string[] {
   ]
 }
 
-function buildPlaylistItemsTableDdl(types: DialectSqlTypes): readonly string[] {
+function buildPlaylistItemsTableDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS jukebox__playlist_items (
       id          TEXT PRIMARY KEY,
       playlist_id TEXT NOT NULL REFERENCES jukebox__playlists(id) ON DELETE CASCADE,
       position    INTEGER NOT NULL,
-      source      TEXT NOT NULL,
+      source      TEXT NOT NULL CHECK (source IN (${VALID_MUSIC_SOURCE_SQL_LIST})),
       song_id     TEXT NOT NULL,
       title       TEXT NOT NULL DEFAULT '',
       artist      TEXT NOT NULL DEFAULT '',
       album       TEXT NOT NULL DEFAULT '',
-      duration_ms ${types.bigInt} NOT NULL DEFAULT 0,
+      duration_ms ${types.bigInt} NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
       cover_url   TEXT NOT NULL DEFAULT '',
       added_at    ${types.bigInt} NOT NULL
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_jukebox__playlist_items_pos
-      ON jukebox__playlist_items(playlist_id, position)`,
-    `CREATE INDEX IF NOT EXISTS idx_jukebox__playlist_items_song
-      ON jukebox__playlist_items(playlist_id, source, song_id)`,
   ]
 }
 
-function buildPlayHistoryTableDdl(types: DialectSqlTypes): readonly string[] {
+function buildPlayHistoryTableDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS jukebox__play_history (
       id              TEXT PRIMARY KEY,
       queue_item_id   TEXT,
       live_session_id TEXT,
-      source          TEXT NOT NULL,
+      source          TEXT NOT NULL CHECK (source IN (${VALID_MUSIC_SOURCE_SQL_LIST})),
       song_id         TEXT NOT NULL,
       title           TEXT NOT NULL DEFAULT '',
       artist          TEXT NOT NULL DEFAULT '',
       album           TEXT NOT NULL DEFAULT '',
-      duration_ms     ${types.bigInt} NOT NULL DEFAULT 0,
+      duration_ms     ${types.bigInt} NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
       cover_url       TEXT NOT NULL DEFAULT '',
       user_id         TEXT NOT NULL DEFAULT '',
       viewer_no       ${types.bigInt},
       user_name       TEXT NOT NULL DEFAULT '',
-      is_idle         INTEGER NOT NULL DEFAULT 0,
+      is_idle         ${types.intBool} NOT NULL DEFAULT 0 CHECK (is_idle IN (0, 1)),
       requested_at    ${types.bigInt} NOT NULL,
       started_at      ${types.bigInt} NOT NULL,
       ended_at        ${types.bigInt},
-      played_ms       ${types.bigInt} NOT NULL DEFAULT 0,
+      played_ms       ${types.bigInt} NOT NULL DEFAULT 0 CHECK (played_ms >= 0),
       status          TEXT NOT NULL CHECK (status IN ('playing', 'completed', 'skipped', 'interrupted', 'failed')),
       reason          TEXT NOT NULL DEFAULT ''
     )`,
@@ -289,41 +274,40 @@ function buildPlayHistoryTableDdl(types: DialectSqlTypes): readonly string[] {
       ON jukebox__play_history(user_id, started_at DESC, id DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_jukebox__play_history_session
       ON jukebox__play_history(live_session_id, started_at DESC) WHERE live_session_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_jukebox__play_history_playing
+      ON jukebox__play_history(started_at) WHERE status = 'playing'`,
   ]
 }
 
-function buildBlocksTableDdl(types: DialectSqlTypes): readonly string[] {
+function buildBlocksTableDdl(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE IF NOT EXISTS jukebox__blocks (
       id         TEXT PRIMARY KEY,
-      source     TEXT NOT NULL DEFAULT '',
+      source     TEXT NOT NULL DEFAULT '' CHECK (source IN (${VALID_BLOCK_SOURCE_SQL_LIST})),
       song_id    TEXT NOT NULL DEFAULT '',
       pattern    TEXT NOT NULL DEFAULT '',
       target     TEXT NOT NULL DEFAULT 'any' CHECK (target IN ('any', 'title', 'artist', 'song')),
       match_mode TEXT NOT NULL DEFAULT 'contains' CHECK (match_mode IN ('contains', 'exact', 'regex')),
-      enabled    INTEGER NOT NULL DEFAULT 1,
+      enabled    ${types.intBool} NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
       reason     TEXT NOT NULL DEFAULT '',
       created_by TEXT NOT NULL DEFAULT '',
       created_at ${types.bigInt} NOT NULL,
-      updated_at ${types.bigInt} NOT NULL,
       CHECK (song_id <> '' OR pattern <> '')
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_jukebox__blocks_song
-      ON jukebox__blocks(source, song_id) WHERE song_id <> ''`,
     `CREATE INDEX IF NOT EXISTS idx_jukebox__blocks_enabled
       ON jukebox__blocks(enabled)`,
   ]
 }
 
 /**
- * Build ordered DDL statements creating all 5 `jukebox__*` tables and 10 indexes for
+ * Build ordered DDL statements creating all 5 `jukebox__*` tables and 8 initial indexes for
  * the target SQL dialect (`sqlite` or `postgres`) with zero cross-domain foreign keys.
  *
  * @param dialect - Target SQL storage dialect.
  * @returns Ordered DDL statements executed through {@link PluginMigrationContext}.
  */
 export function buildJukeboxDdlStatements(dialect: DbDialect): readonly string[] {
-  const types = DIALECT_SQL_TYPES[dialect]
+  const types = getDialectColumnTypes(dialect)
   return [
     ...buildQueueTableDdl(types),
     ...buildPlaylistsTableDdl(types),
@@ -334,6 +318,7 @@ export function buildJukeboxDdlStatements(dialect: DbDialect): readonly string[]
 }
 
 const CANONICAL_JUKEBOX_CHECKSUM_SOURCE = buildJukeboxDdlStatements(DbDialect.SQLITE).join(';\n')
+const CANONICAL_JUKEBOX_UNIQUE_POS_CHECKSUM_SOURCE = `${PLAYLIST_ITEMS_RENUMBER_DUPLICATE_POS_SQL};\n${PLAYLIST_ITEMS_UNIQUE_POS_DDL}`
 
 /**
  * Initial forward-only plugin migration (`0001_init_jukebox`) registered under `plugin:jukebox`.
@@ -357,7 +342,7 @@ export const JUKEBOX_INIT_MIGRATION: PluginMigrationDefinition = {
 export const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION: PluginMigrationDefinition = {
   version: JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION,
   name: JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_NAME,
-  checksumSource: PLAYLIST_ITEMS_UNIQUE_POS_DDL,
+  checksumSource: CANONICAL_JUKEBOX_UNIQUE_POS_CHECKSUM_SOURCE,
   async up(context: PluginMigrationContext): Promise<void> {
     await context.executeSql(PLAYLIST_ITEMS_RENUMBER_DUPLICATE_POS_SQL)
     await context.executeSql(PLAYLIST_ITEMS_UNIQUE_POS_DDL)
@@ -391,20 +376,20 @@ export function asJukeboxDb(db: Kysely<DatabaseSchema>): Kysely<JukeboxDatabaseS
 export function mapQueueRow(row: JukeboxQueueTable): JukeboxQueueItem {
   return Object.freeze({
     id: row.id,
-    position: row.position,
-    priority: row.priority,
+    position: Number(row.position),
+    priority: Number(row.priority),
     source: row.source,
     songId: row.song_id,
     title: row.title,
     artist: row.artist,
     album: row.album,
-    durationMs: row.duration_ms,
+    durationMs: Number(row.duration_ms),
     coverUrl: row.cover_url,
     userId: row.user_id,
-    viewerNo: row.viewer_no,
+    viewerNo: row.viewer_no === null ? null : Number(row.viewer_no),
     userName: row.user_name,
-    requestedAt: row.requested_at,
-    isIdle: row.is_idle === 1,
+    requestedAt: Number(row.requested_at),
+    isIdle: Number(row.is_idle) === 1,
     state: row.state,
   })
 }
@@ -423,11 +408,10 @@ export function mapBlockRow(row: JukeboxBlocksTable): JukeboxBlockRule {
     pattern: row.pattern,
     target: row.target,
     matchMode: row.match_mode,
-    enabled: row.enabled === 1,
+    enabled: Number(row.enabled) === 1,
     reason: row.reason,
     createdBy: row.created_by,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: Number(row.created_at),
   })
 }
 
@@ -435,22 +419,20 @@ export function mapBlockRow(row: JukeboxBlocksTable): JukeboxBlockRule {
  * Map a `jukebox__playlists` database row to an immutable {@link JukeboxPlaylistRecord}.
  *
  * @param row - Raw Kysely row from `jukebox__playlists`.
+ * @param itemCount - Live count of items in `jukebox__playlist_items` for this playlist.
  * @returns Frozen {@link JukeboxPlaylistRecord}.
  */
-export function mapPlaylistRow(row: JukeboxPlaylistsTable): JukeboxPlaylistRecord {
+export function mapPlaylistRow(row: JukeboxPlaylistsTable, itemCount = 0): JukeboxPlaylistRecord {
   return Object.freeze({
     id: row.id,
     name: row.name,
     kind: row.kind,
-    enabled: row.enabled === 1,
+    enabled: Number(row.enabled) === 1,
     loopMode: row.loop_mode,
-    sortOrder: row.sort_order,
-    source: row.source,
-    ref: row.ref,
-    itemCount: row.item_count,
-    lastResolvedAt: row.last_resolved_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    sortOrder: Number(row.sort_order),
+    itemCount,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   })
 }
 
@@ -464,15 +446,15 @@ export function mapPlaylistItemRow(row: JukeboxPlaylistItemsTable): JukeboxPlayl
   return Object.freeze({
     id: row.id,
     playlistId: row.playlist_id,
-    position: row.position,
+    position: Number(row.position),
     source: row.source,
     songId: row.song_id,
     title: row.title,
     artist: row.artist,
     album: row.album,
-    durationMs: row.duration_ms,
+    durationMs: Number(row.duration_ms),
     coverUrl: row.cover_url,
-    addedAt: row.added_at,
+    addedAt: Number(row.added_at),
   })
 }
 
@@ -492,16 +474,16 @@ export function mapPlayHistoryRow(row: JukeboxPlayHistoryTable): JukeboxPlayHist
     title: row.title,
     artist: row.artist,
     album: row.album,
-    durationMs: row.duration_ms,
+    durationMs: Number(row.duration_ms),
     coverUrl: row.cover_url,
     userId: row.user_id,
-    viewerNo: row.viewer_no,
+    viewerNo: row.viewer_no === null ? null : Number(row.viewer_no),
     userName: row.user_name,
-    isIdle: row.is_idle === 1,
-    requestedAt: row.requested_at,
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
-    playedMs: row.played_ms,
+    isIdle: Number(row.is_idle) === 1,
+    requestedAt: Number(row.requested_at),
+    startedAt: Number(row.started_at),
+    endedAt: row.ended_at === null ? null : Number(row.ended_at),
+    playedMs: Number(row.played_ms),
     status: row.status,
     reason: row.reason,
   })
@@ -534,7 +516,7 @@ async function closeOpenHistoryRowsOnRestart(
         status: JukeboxPlayStatus.INTERRUPTED,
         reason: RESTART_INTERRUPT_REASON,
         ended_at: nowMs,
-        played_ms: Math.max(0, nowMs - histRow.started_at),
+        played_ms: Math.max(0, nowMs - Number(histRow.started_at)),
       })
       .where('id', '=', histRow.id)
       .execute()

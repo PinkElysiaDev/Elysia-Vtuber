@@ -266,7 +266,6 @@ export class JukeboxBlacklistStore {
       reason: (input.reason ?? EMPTY_STRING).trim(),
       created_by: (input.createdBy ?? EMPTY_STRING).trim(),
       created_at: timestamp,
-      updated_at: timestamp,
     }
 
     await asJukeboxDb(this.db.kysely).insertInto('jukebox__blocks').values(row).execute()

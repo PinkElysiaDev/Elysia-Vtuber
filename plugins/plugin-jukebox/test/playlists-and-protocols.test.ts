@@ -65,6 +65,7 @@ import {
   JukeboxErrorCode,
   JukeboxPlaylistKind,
   JukeboxPlaylistLoopMode,
+  JukeboxPluginConfig,
   type JukeboxPluginConfigInput,
   type JukeboxQueueItem,
   JukeboxQueueItemState,
@@ -378,6 +379,7 @@ async function mountTestHarness(options: {
   await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
 
   const registeredRpcs: WebuiRpcMethodSpecLike[] = []
+  const registeredExplorerTables: string[] = []
   class MockWebuiService extends Service implements WebuiJukeboxSeam {
     static readonly provide = 'webui' as const
     constructor(ctx: Context) {
@@ -385,7 +387,17 @@ async function mountTestHarness(options: {
     }
     registerRpc<TInput, TOutput>(spec: WebuiRpcMethodSpecLike<TInput, TOutput>): Disposable {
       registeredRpcs.push(spec as WebuiRpcMethodSpecLike)
-      return () => {}
+      return () => {
+        const idx = registeredRpcs.indexOf(spec as WebuiRpcMethodSpecLike)
+        if (idx >= 0) registeredRpcs.splice(idx, 1)
+      }
+    }
+    registerExplorerTable(spec: { readonly table: string }): Disposable {
+      registeredExplorerTables.push(spec.table)
+      return () => {
+        const idx = registeredExplorerTables.indexOf(spec.table)
+        if (idx >= 0) registeredExplorerTables.splice(idx, 1)
+      }
     }
   }
   await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MockWebuiService)
@@ -423,6 +435,7 @@ async function mountTestHarness(options: {
     configService: kernel.root.get('config') as MockConfigService,
     jukeboxFiber,
     registeredRpcs,
+    registeredExplorerTables,
   }
 }
 
@@ -462,13 +475,22 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
       return value
     }
 
-    const { kernel, audio, registeredRpcs } = await mountTestHarness({
+    const { kernel, audio, registeredRpcs, registeredExplorerTables } = await mountTestHarness({
       rootDir: workspaceRoot,
       randomFn: deterministicRandom,
     })
     activeKernel = kernel
 
-    // 1. Verify WebUI RPC registrations and exact access tiers (observer for reads, owner for writes).
+    // 1. Verify all 19 WebUI RPCs + 5 Data Explorer tables and exact access tiers (search is owner!).
+    expect(registeredRpcs).toHaveLength(19)
+    expect([...registeredExplorerTables].sort()).toEqual([
+      'jukebox__blocks',
+      'jukebox__play_history',
+      'jukebox__playlist_items',
+      'jukebox__playlists',
+      'jukebox__queue',
+    ])
+    expect(findRpc(registeredRpcs, 'search').access).toBe('owner')
     expect(findRpc(registeredRpcs, 'listPlaylists').access).toBe('observer')
     expect(findRpc(registeredRpcs, 'listPlaylistItems').access).toBe('observer')
     expect(findRpc(registeredRpcs, 'createPlaylist').access).toBe('owner')
@@ -477,6 +499,17 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     expect(findRpc(registeredRpcs, 'addPlaylistItem').access).toBe('owner')
     expect(findRpc(registeredRpcs, 'removePlaylistItem').access).toBe('owner')
     expect(findRpc(registeredRpcs, 'reorderPlaylistItems').access).toBe('owner')
+
+    // Every single jukebox/* RPC must have a strict output schema (never z.unknown()).
+    for (const spec of registeredRpcs) {
+      expect(spec.output.safeParse('not-an-object').success).toBe(false)
+    }
+
+    const searchRpc = findRpc(registeredRpcs, 'search')
+    const searchOut = searchRpc.output.parse(await searchRpc.handler({ query: '稻香' })) as {
+      readonly items: readonly JukeboxTrack[]
+    }
+    expect(searchOut.items.length).toBeGreaterThan(0)
 
     // 2. Verify /歌单 command is exposed as an Agent tool and restricted to managers.
     const exposedTools = kernel.root.commands.listExposedTools()
@@ -536,13 +569,17 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     expect(createdCmd.ok).toBe(true)
     expect(createdCmd.text).toContain('深夜电台')
 
-    const playlistsAfterCreate = (await findRpc(registeredRpcs, 'listPlaylists').handler(
-      {},
-    )) as readonly {
-      readonly id: string
-      readonly name: string
-      readonly enabled: boolean
-    }[]
+    const listPlaylistsRpc = findRpc(registeredRpcs, 'listPlaylists')
+    const playlistsAfterCreatePayload = listPlaylistsRpc.output.parse(
+      await listPlaylistsRpc.handler({}),
+    ) as {
+      readonly items: readonly {
+        readonly id: string
+        readonly name: string
+        readonly enabled: boolean
+      }[]
+    }
+    const playlistsAfterCreate = playlistsAfterCreatePayload.items
     expect(playlistsAfterCreate).toHaveLength(1)
     const playlistId = playlistsAfterCreate[0]?.id as string
     expect(playlistsAfterCreate[0]?.enabled).toBe(false)
@@ -612,12 +649,15 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     expect(new Set(round2).size).toBe(4)
     expect(round2[0]).not.toBe(round1[3])
 
-    // 5. Remove one item via RPC and verify item_count decrements accurately.
-    const removeItemRes = (await findRpc(registeredRpcs, 'removePlaylistItem').handler({
-      playlistId,
-      itemId: reversedIds[0] as string,
-    })) as { readonly removed: boolean }
-    expect(removeItemRes.removed).toBe(true)
+    // 5. Remove one item via RPC and verify dynamic COUNT(*) itemCount decrements accurately.
+    const removeItemRpc = findRpc(registeredRpcs, 'removePlaylistItem')
+    const removeItemRes = removeItemRpc.output.parse(
+      await removeItemRpc.handler({
+        playlistId,
+        itemId: reversedIds[0] as string,
+      }),
+    ) as { readonly isDeleted: boolean }
+    expect(removeItemRes.isDeleted).toBe(true)
     expect((await kernel.root.jukebox.listPlaylistItems(playlistId)).length).toBe(3)
     expect((await kernel.root.jukebox.listPlaylists())[0]?.itemCount).toBe(3)
 
@@ -962,7 +1002,12 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     )
     expect(kuwoStream.url).toBe('https://kuwo-proxy.example.com/stream/qilixiang.mp3')
 
-    // 5. Verify JukeboxPluginConfig `endpoints.*` override works end-to-end and rejects non-HTTPS/internal endpoints.
+    // 5. Verify JukeboxPluginConfig `sourceEndpoints.*` override works, rejects deprecated `endpoints.*`, and rejects non-HTTPS/internal endpoints.
+    expect(
+      JukeboxPluginConfig.safeParse({
+        endpoints: { netease: 'https://legacy.example.com' },
+      }).success,
+    ).toBe(false)
     const endpointWorkspace = await mkdtemp(path.join(os.tmpdir(), TEMP_PREFIX))
     tempDirs.push(endpointWorkspace)
     const { kernel: proxyKernel } = await mountTestHarness({
@@ -971,7 +1016,7 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         enabledSources: [MusicSourceKind.NETEASE],
         defaultSource: MusicSourceKind.NETEASE,
         idleEnabled: false,
-        endpoints: {
+        sourceEndpoints: {
           netease: 'https://custom-netease-proxy.example.com',
         },
       },
@@ -1051,26 +1096,17 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
       (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.SSRF_BLOCKED,
     )
 
-    // 2. Plaintext Cookie strictly rejected (never downgraded to sending plaintext); ${secret:...} / ${env:...} work.
-    expect(() =>
+    // 2. Core-expanded startup sourceSecrets boot cleanly, masked '***' is blocked, and updateSourceConfig rejects plaintext!
+    expect(
       resolveConfiguredSourceCookie(
-        'MUSIC_U=raw_plaintext_leak',
+        'MUSIC_U=core_resolved_cookie',
         MusicSourceKind.NETEASE,
         () => undefined,
       ),
+    ).toBe('MUSIC_U=core_resolved_cookie')
+    expect(() =>
+      resolveConfiguredSourceCookie('***', MusicSourceKind.NETEASE, () => undefined),
     ).toThrowError(ElysiaError)
-    try {
-      resolveConfiguredSourceCookie(
-        'MUSIC_U=raw_plaintext_leak',
-        MusicSourceKind.NETEASE,
-        () => undefined,
-      )
-      expect.unreachable('Expected PLAINTEXT_SECRET_FORBIDDEN')
-    } catch (error: unknown) {
-      expect(
-        ElysiaError.is(error) && error.code === JukeboxErrorCode.PLAINTEXT_SECRET_FORBIDDEN,
-      ).toBe(true)
-    }
 
     let outboundCalls = 0
     await expect(
@@ -1079,11 +1115,7 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         url: 'https://music.163.com/api/song/detail',
         ctx: buildSourceContext({
           resolveCookie: () =>
-            resolveConfiguredSourceCookie(
-              'MUSIC_U=raw_plaintext_leak',
-              MusicSourceKind.NETEASE,
-              () => undefined,
-            ),
+            resolveConfiguredSourceCookie('***', MusicSourceKind.NETEASE, () => undefined),
           fetchFn: async () => {
             outboundCalls += 1
             return new Response('{}', { status: 200 })
@@ -1091,40 +1123,94 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         }),
       }),
     ).rejects.toSatisfy(
-      (err: unknown) =>
-        ElysiaError.is(err) && err.code === JukeboxErrorCode.PLAINTEXT_SECRET_FORBIDDEN,
+      (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.SECRET_LEAK_BLOCKED,
     )
     expect(outboundCalls).toBe(0)
 
-    // Startup config with raw plaintext cookie is also rejected fail-fast.
-    const plaintextKernel = createKernel({
+    // Startup config with Core-expanded secret boots cleanly AND late-mounted webui hot-binds all 19 RPCs + 5 tables!
+    const lateWebuiKernel = createKernel({
       rootDir: workspaceRoot,
       logDestination: SILENT_LOG_DESTINATION,
     })
-    activeKernel = plaintextKernel
-    await plaintextKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MockConfigService)
-    await plaintextKernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, CommandServiceImpl)
-    await plaintextKernel.mountRootChild(RootChildGroup.BUSINESS, MockAudioService)
+    activeKernel = lateWebuiKernel
+    await lateWebuiKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MockConfigService)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, CommandServiceImpl)
+    await lateWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, MockAudioService)
 
+    // Masked placeholder '***' on startup MUST still be rejected.
     await expect(
-      plaintextKernel.mountRootChild(
+      lateWebuiKernel.mountRootChild(
         RootChildGroup.BUSINESS,
         createJukeboxPlugin({ rootDir: workspaceRoot }),
         {
-          sourceSecrets: { neteaseCookie: 'MUSIC_U=bare_plaintext_cookie' },
+          sourceSecrets: { neteaseCookie: '***' },
         },
       ),
+    ).rejects.toSatisfy(
+      (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.SECRET_LEAK_BLOCKED,
+    )
+
+    // Core-expanded secret value on startup succeeds cleanly (no startup crash).
+    await lateWebuiKernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createJukeboxPlugin({ rootDir: workspaceRoot }),
+      {
+        sourceSecrets: { neteaseCookie: 'MUSIC_U=expanded_by_core_config' },
+      },
+    )
+    expect(lateWebuiKernel.root.jukebox.getMaskedSourceConfig().secrets.netease).toBe('***')
+
+    // updateSourceConfig RPC strictly rejects raw plaintext cookies before writeback.
+    await expect(
+      lateWebuiKernel.root.jukebox.updateSourceConfig({
+        source: MusicSourceKind.NETEASE,
+        cookieSecretRef: 'MUSIC_U=bare_plaintext_cookie',
+      }),
     ).rejects.toSatisfy(
       (err: unknown) =>
         ElysiaError.is(err) && err.code === JukeboxErrorCode.PLAINTEXT_SECRET_FORBIDDEN,
     )
+
+    // Mounting webui AFTER jukebox triggers internal/service hot-rebind for all 19 RPCs + 5 tables.
+    const lateRpcs: string[] = []
+    const lateTables: string[] = []
+    class LateWebuiService extends Service implements WebuiJukeboxSeam {
+      static readonly provide = 'webui' as const
+      constructor(ctx: Context) {
+        super(ctx, LateWebuiService.provide)
+      }
+      registerRpc<TInput, TOutput>(spec: WebuiRpcMethodSpecLike<TInput, TOutput>): Disposable {
+        const key = `${spec.namespace}/${spec.method}`
+        lateRpcs.push(key)
+        return () => {
+          const idx = lateRpcs.indexOf(key)
+          if (idx >= 0) lateRpcs.splice(idx, 1)
+        }
+      }
+      registerExplorerTable(spec: { readonly table: string }): Disposable {
+        lateTables.push(spec.table)
+        return () => {
+          const idx = lateTables.indexOf(spec.table)
+          if (idx >= 0) lateTables.splice(idx, 1)
+        }
+      }
+    }
+    const lateWebuiFiber = await lateWebuiKernel.mountRootChild(
+      RootChildGroup.CONTROL_PLANE,
+      LateWebuiService,
+    )
+    expect(lateRpcs).toHaveLength(19)
+    expect(lateTables).toHaveLength(5)
+    await lateWebuiFiber.dispose()
+    expect(lateRpcs).toHaveLength(0)
+    expect(lateTables).toHaveLength(0)
 
     process.env.ELYSIA_JUKEBOX_TEST_COOKIE = 'SESSDATA=from_env_ref'
     expect(
@@ -1190,7 +1276,6 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         reason: 'ban zh keyword',
         createdBy: 'owner',
         createdAt: BASE_NOW_MS,
-        updatedAt: BASE_NOW_MS,
       },
       {
         id: 'r-2',
@@ -1203,7 +1288,6 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         reason: 'ban ascii exact',
         createdBy: 'owner',
         createdAt: BASE_NOW_MS,
-        updatedAt: BASE_NOW_MS,
       },
       {
         id: 'r-3',
@@ -1216,7 +1300,6 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         reason: 'ban song id',
         createdBy: 'owner',
         createdAt: BASE_NOW_MS,
-        updatedAt: BASE_NOW_MS,
       },
       {
         id: 'r-4',
@@ -1229,7 +1312,6 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         reason: 'ban regex normalized',
         createdBy: 'owner',
         createdAt: BASE_NOW_MS,
-        updatedAt: BASE_NOW_MS,
       },
     ] as const
 
@@ -1431,8 +1513,8 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
       // Seed dirty duplicate (playlist_id, position=0) rows simulating prior concurrent PG inserts.
       conn.raw
         .prepare(
-          `INSERT INTO jukebox__playlists (id, name, kind, enabled, loop_mode, sort_order, source, created_at, updated_at)
-           VALUES ('pl-dirty', 'Dirty', 'idle', 1, 'cycle', 0, 'local', 100, 100)`,
+          `INSERT INTO jukebox__playlists (id, name, kind, enabled, loop_mode, sort_order, created_at, updated_at)
+           VALUES ('pl-dirty', 'Dirty', 'idle', 1, 'cycle', 0, 100, 100)`,
         )
         .run()
       const insertItem = conn.raw.prepare(

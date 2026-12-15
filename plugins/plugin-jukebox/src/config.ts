@@ -276,13 +276,15 @@ export const MusicSourceKindSchema = z.enum([
  * Every cookie field carries `.meta({ secret: true })` so config snapshots always mask them
  * and only `${secret:...}` / `${env:...}` references are persisted.
  */
-export const JukeboxSourceSecretsSchema = z.object({
-  neteaseCookie: z.string().optional().meta({ secret: true }),
-  qqmusicCookie: z.string().optional().meta({ secret: true }),
-  bilibiliCookie: z.string().optional().meta({ secret: true }),
-  kugouCookie: z.string().optional().meta({ secret: true }),
-  kuwoCookie: z.string().optional().meta({ secret: true }),
-})
+export const JukeboxSourceSecretsSchema = z
+  .object({
+    neteaseCookie: z.string().optional().meta({ secret: true }),
+    qqmusicCookie: z.string().optional().meta({ secret: true }),
+    bilibiliCookie: z.string().optional().meta({ secret: true }),
+    kugouCookie: z.string().optional().meta({ secret: true }),
+    kuwoCookie: z.string().optional().meta({ secret: true }),
+  })
+  .strict()
 
 /** Validated per-source secret configuration shape. */
 export type JukeboxSourceSecrets = z.infer<typeof JukeboxSourceSecretsSchema>
@@ -293,13 +295,15 @@ export type JukeboxSourceSecrets = z.infer<typeof JukeboxSourceSecretsSchema>
  *
  * Every override must still satisfy HTTPS, non-internal hostname, and DNS-pinned SSRF checks.
  */
-export const JukeboxSourceEndpointsSchema = z.object({
-  netease: z.string().optional(),
-  qqmusic: z.string().optional(),
-  bilibili: z.string().optional(),
-  kugou: z.string().optional(),
-  kuwo: z.string().optional(),
-})
+export const JukeboxSourceEndpointsSchema = z
+  .object({
+    netease: z.string().optional(),
+    qqmusic: z.string().optional(),
+    bilibili: z.string().optional(),
+    kugou: z.string().optional(),
+    kuwo: z.string().optional(),
+  })
+  .strict()
 
 /** Validated per-source upstream endpoint overrides. */
 export type JukeboxSourceEndpoints = z.infer<typeof JukeboxSourceEndpointsSchema>
@@ -309,56 +313,57 @@ export type JukeboxSourceEndpoints = z.infer<typeof JukeboxSourceEndpointsSchema
  *
  * Uses `.prefault({})` on all nested object fields per Zod v4 rules.
  */
-export const JukeboxPluginConfig = z.object({
-  enabledSources: z.array(MusicSourceKindSchema).default([...DEFAULT_ENABLED_SOURCES]),
-  defaultSource: MusicSourceKindSchema.default(MusicSourceKind.NETEASE),
-  persistQueue: z.boolean().default(true),
-  maxQueueLength: z
-    .number()
-    .int()
-    .min(MIN_QUEUE_LENGTH)
-    .max(MAX_QUEUE_LENGTH_LIMIT)
-    .default(DEFAULT_MAX_QUEUE_LENGTH),
-  maxPerUser: z
-    .number()
-    .int()
-    .min(MIN_PER_USER_LIMIT)
-    .max(MAX_PER_USER_LIMIT)
-    .default(DEFAULT_MAX_PER_USER),
-  userCooldownSec: z.number().int().min(0).default(DEFAULT_USER_COOLDOWN_SEC),
-  maxDurationSec: z
-    .number()
-    .int()
-    .min(MIN_TRACK_DURATION_SEC)
-    .max(MAX_TRACK_DURATION_SEC)
-    .default(DEFAULT_MAX_DURATION_SEC),
-  voteSkipThreshold: z
-    .number()
-    .int()
-    .min(MIN_VOTE_SKIP_THRESHOLD)
-    .max(MAX_VOTE_SKIP_THRESHOLD)
-    .default(DEFAULT_VOTE_SKIP_THRESHOLD),
-  maxPlaylists: z
-    .number()
-    .int()
-    .min(MIN_MAX_PLAYLISTS)
-    .max(MAX_PLAYLISTS_LIMIT)
-    .default(DEFAULT_MAX_PLAYLISTS),
-  maxPlaylistItems: z
-    .number()
-    .int()
-    .min(MIN_MAX_PLAYLIST_ITEMS)
-    .max(MAX_PLAYLIST_ITEMS_LIMIT)
-    .default(DEFAULT_MAX_PLAYLIST_ITEMS),
-  idleEnabled: z.boolean().default(true),
-  nowPlayingFile: z.string().min(1).default(DEFAULT_NOW_PLAYING_FILE),
-  localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR),
-  guardPriorityEnabled: z.boolean().default(true),
-  paidCutInMinFen: z.number().int().min(0).default(DEFAULT_PAID_CUT_IN_MIN_FEN),
-  endpoints: JukeboxSourceEndpointsSchema.prefault({}),
-  sourceEndpoints: JukeboxSourceEndpointsSchema.prefault({}),
-  sourceSecrets: JukeboxSourceSecretsSchema.prefault({}),
-})
+export const JukeboxPluginConfig = z
+  .object({
+    enabledSources: z.array(MusicSourceKindSchema).default([...DEFAULT_ENABLED_SOURCES]),
+    defaultSource: MusicSourceKindSchema.default(MusicSourceKind.NETEASE),
+    persistQueue: z.boolean().default(true),
+    maxQueueLength: z
+      .number()
+      .int()
+      .min(MIN_QUEUE_LENGTH)
+      .max(MAX_QUEUE_LENGTH_LIMIT)
+      .default(DEFAULT_MAX_QUEUE_LENGTH),
+    maxPerUser: z
+      .number()
+      .int()
+      .min(MIN_PER_USER_LIMIT)
+      .max(MAX_PER_USER_LIMIT)
+      .default(DEFAULT_MAX_PER_USER),
+    userCooldownSec: z.number().int().min(0).default(DEFAULT_USER_COOLDOWN_SEC),
+    maxDurationSec: z
+      .number()
+      .int()
+      .min(MIN_TRACK_DURATION_SEC)
+      .max(MAX_TRACK_DURATION_SEC)
+      .default(DEFAULT_MAX_DURATION_SEC),
+    voteSkipThreshold: z
+      .number()
+      .int()
+      .min(MIN_VOTE_SKIP_THRESHOLD)
+      .max(MAX_VOTE_SKIP_THRESHOLD)
+      .default(DEFAULT_VOTE_SKIP_THRESHOLD),
+    maxPlaylists: z
+      .number()
+      .int()
+      .min(MIN_MAX_PLAYLISTS)
+      .max(MAX_PLAYLISTS_LIMIT)
+      .default(DEFAULT_MAX_PLAYLISTS),
+    maxPlaylistItems: z
+      .number()
+      .int()
+      .min(MIN_MAX_PLAYLIST_ITEMS)
+      .max(MAX_PLAYLIST_ITEMS_LIMIT)
+      .default(DEFAULT_MAX_PLAYLIST_ITEMS),
+    idleEnabled: z.boolean().default(true),
+    nowPlayingFile: z.string().min(1).default(DEFAULT_NOW_PLAYING_FILE),
+    localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR),
+    guardPriorityEnabled: z.boolean().default(true),
+    paidCutInMinFen: z.number().int().min(0).default(DEFAULT_PAID_CUT_IN_MIN_FEN),
+    sourceEndpoints: JukeboxSourceEndpointsSchema.prefault({}),
+    sourceSecrets: JukeboxSourceSecretsSchema.prefault({}),
+  })
+  .strict()
 
 /** Validated configuration type for `@elysia-ai/plugin-jukebox`. */
 export type JukeboxPluginConfig = z.infer<typeof JukeboxPluginConfig>
@@ -442,7 +447,6 @@ export interface JukeboxBlockRule {
   readonly reason: string
   readonly createdBy: string
   readonly createdAt: number
-  readonly updatedAt: number
 }
 
 /**
@@ -468,10 +472,7 @@ export interface JukeboxPlaylistRecord {
   readonly enabled: boolean
   readonly loopMode: JukeboxPlaylistLoopMode
   readonly sortOrder: number
-  readonly source: string
-  readonly ref: string
   readonly itemCount: number
-  readonly lastResolvedAt: number | null
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -495,8 +496,6 @@ export interface JukeboxCreatePlaylistInput {
   readonly enabled?: boolean
   readonly loopMode?: JukeboxPlaylistLoopMode
   readonly sortOrder?: number
-  readonly source?: string
-  readonly ref?: string
 }
 
 /**
@@ -508,8 +507,6 @@ export interface JukeboxUpdatePlaylistInput {
   readonly enabled?: boolean
   readonly loopMode?: JukeboxPlaylistLoopMode
   readonly sortOrder?: number
-  readonly source?: string
-  readonly ref?: string
 }
 
 /**
@@ -601,7 +598,7 @@ export interface JukeboxServiceApi {
     trackOrQuery: JukeboxTrack | string,
     source?: MusicSourceKind,
   ): Promise<JukeboxPlaylistItemRecord>
-  /** Remove a single item from `jukebox__playlist_items` and update `item_count`. */
+  /** Remove a single item from `jukebox__playlist_items` and compact remaining positions. */
   removePlaylistItem(playlistId: string, itemId: string): Promise<boolean>
   /** Reorder items within a playlist according to `orderedItemIds`. */
   reorderPlaylistItems(
@@ -621,7 +618,7 @@ export interface JukeboxServiceApi {
  * importing `@elysia-ai/plugin-audio` across the L6 plugin dependency boundary.
  */
 export interface AudioPlayRequestLike {
-  readonly channel: 'music' | 'voice' | 'tts'
+  readonly channel: 'music' | 'voice'
   readonly url?: string
   readonly audioBase64?: string
   readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm' | 'm4a' | 'm4s' | 'mp4' | 'aac' | 'opus'
@@ -650,9 +647,9 @@ export interface AudioChannelStateLike {
 export interface AudioServiceSeam {
   readonly connected: boolean
   play(req: AudioPlayRequestLike): Promise<void>
-  stop(channel: 'music' | 'voice' | 'tts'): Promise<void>
-  pause(channel: 'music' | 'voice' | 'tts'): Promise<void>
-  resume(channel: 'music' | 'voice' | 'tts'): Promise<void>
+  stop(channel: 'music' | 'voice'): Promise<void>
+  pause(channel: 'music' | 'voice'): Promise<void>
+  resume(channel: 'music' | 'voice'): Promise<void>
   getState(): Readonly<Record<'music' | 'voice', AudioChannelStateLike>>
 }
 
@@ -733,6 +730,11 @@ export interface WebuiJukeboxSeam {
   registerRpc?<TInput = unknown, TOutput = unknown>(
     spec: WebuiRpcMethodSpecLike<TInput, TOutput>,
   ): Disposable
+  registerExplorerTable?(spec: {
+    readonly table: string
+    readonly defaultSortColumn: string
+    readonly defaultSortDirection?: 'asc' | 'desc'
+  }): Disposable
   broadcastVolatile?(topic: string, payload: unknown): void
 }
 

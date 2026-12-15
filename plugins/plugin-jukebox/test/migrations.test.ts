@@ -41,12 +41,10 @@ const PLAYED_ELAPSED_MS = 25_000
 
 const EXPECTED_JUKEBOX_INDEXES = [
   'idx_jukebox__blocks_enabled',
-  'idx_jukebox__blocks_song',
+  'idx_jukebox__play_history_playing',
   'idx_jukebox__play_history_session',
   'idx_jukebox__play_history_started',
   'idx_jukebox__play_history_user',
-  'idx_jukebox__playlist_items_pos',
-  'idx_jukebox__playlist_items_song',
   'idx_jukebox__playlist_items_unique_pos',
   'idx_jukebox__playlists_kind_order',
   'idx_jukebox__queue_order',
@@ -165,6 +163,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
 
     const pgStatements = buildJukeboxDdlStatements(DbDialect.POSTGRES)
     expect(pgStatements.some((stmt) => stmt.includes('BIGINT'))).toBe(true)
+    expect(pgStatements.some((stmt) => stmt.includes('SMALLINT'))).toBe(true)
     for (const stmt of [...buildJukeboxDdlStatements(DbDialect.SQLITE), ...pgStatements]) {
       expect(() => assertPluginSqlAllowed(stmt, JUKEBOX_PLUGIN_SHORT_NAME)).not.toThrow()
     }
@@ -191,6 +190,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
         viewer_no: null,
         user_name: 'Viewer 1',
         requested_at: BASE_NOW_MS,
+        updated_at: BASE_NOW_MS,
         is_idle: 0,
         state: JukeboxQueueItemState.PLAYING,
       })
@@ -214,6 +214,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
           viewer_no: null,
           user_name: 'Viewer 2',
           requested_at: BASE_NOW_MS,
+          updated_at: BASE_NOW_MS,
           is_idle: 0,
           state: JukeboxQueueItemState.PLAYING,
         })
@@ -234,7 +235,6 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
           reason: 'empty rule must fail',
           created_by: 'admin',
           created_at: BASE_NOW_MS,
-          updated_at: BASE_NOW_MS,
         })
         .execute(),
     ).rejects.toThrow()
@@ -248,10 +248,6 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
         enabled: 1,
         loop_mode: JukeboxPlaylistLoopMode.CYCLE,
         sort_order: 1,
-        source: MusicSourceKind.NETEASE,
-        ref: 'pl-1',
-        item_count: 1,
-        last_resolved_at: BASE_NOW_MS,
         created_at: BASE_NOW_MS,
         updated_at: BASE_NOW_MS,
       })
@@ -320,6 +316,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
           viewer_no: 7,
           user_name: 'Alice',
           requested_at: BASE_NOW_MS,
+          updated_at: BASE_NOW_MS,
           is_idle: 0,
           state: JukeboxQueueItemState.PLAYING,
         },
@@ -338,6 +335,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
           viewer_no: null,
           user_name: 'Bob',
           requested_at: BASE_NOW_MS + 100,
+          updated_at: BASE_NOW_MS + 100,
           is_idle: 0,
           state: JukeboxQueueItemState.PENDING,
         },
@@ -356,6 +354,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
           viewer_no: 42,
           user_name: 'Carol',
           requested_at: BASE_NOW_MS + 200,
+          updated_at: BASE_NOW_MS + 200,
           is_idle: 0,
           state: JukeboxQueueItemState.PENDING,
         },
