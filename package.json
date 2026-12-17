@@ -37,12 +37,12 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@elysia-ai/adapter-bililive": "workspace:*",
     "@elysia-ai/agent": "link:../Elysia-AI/packages/agent",
     "@elysia-ai/bot-agent": "link:../Elysia-AI/packages/bot-agent",
     "@elysia-ai/cli": "link:../Elysia-AI/apps/cli",
     "@elysia-ai/database": "link:../Elysia-AI/packages/database",
     "@elysia-ai/kernel": "link:../Elysia-AI/packages/kernel",
+    "@elysia-ai/plugin-adapter-bililive": "workspace:*",
     "@elysia-ai/plugin-audio": "workspace:*",
     "@elysia-ai/plugin-jukebox": "workspace:*",
     "@elysia-ai/plugin-live-studio": "workspace:*",

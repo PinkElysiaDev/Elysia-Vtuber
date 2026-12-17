@@ -1,5 +1,5 @@
 /**
- * Public entrypoint for `@elysia-ai/adapter-bililive` (L6 official Bilibili Live tri-mode
+ * Public entrypoint for `@elysia-ai/plugin-adapter-bililive` (L6 official Bilibili Live tri-mode
  * adapter plugin supporting `open`, `hybrid`, and `web` modes on `ctx.bililive`).
  */
 

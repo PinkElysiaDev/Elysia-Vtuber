@@ -11,9 +11,6 @@ importers:
       '@biomejs/biome':
         specifier: ^2.6.10
         version: 2.6.10
-      '@elysia-ai/adapter-bililive':
-        specifier: workspace:*
-        version: link:plugins/adapter-bililive
       '@elysia-ai/agent':
         specifier: link:../Elysia-AI/packages/agent
         version: link:../Elysia-AI/packages/agent
@@ -29,6 +26,9 @@ importers:
       '@elysia-ai/kernel':
         specifier: link:../Elysia-AI/packages/kernel
         version: link:../Elysia-AI/packages/kernel
+      '@elysia-ai/plugin-adapter-bililive':
+        specifier: workspace:*
+        version: link:plugins/adapter-bililive
       '@elysia-ai/plugin-audio':
         specifier: workspace:*
         version: link:plugins/plugin-audio

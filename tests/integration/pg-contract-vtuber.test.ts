@@ -6,14 +6,6 @@
 
 import { randomBytes } from 'node:crypto'
 import {
-  asBililiveDb,
-  BILILIVE_MIGRATIONS,
-  BILILIVE_PLUGIN_SHORT_NAME,
-  BILILIVE_TABLE_NAMES,
-  BililiveCloseReason,
-  buildBililiveDdlStatements,
-} from '@elysia-ai/adapter-bililive'
-import {
   assertPostgresCompatibleSql,
   createPostgresConnection,
   createSqliteConnection,
@@ -27,6 +19,14 @@ import {
   type SqliteConnectionHandle,
   stripSqlCommentsAndLiterals,
 } from '@elysia-ai/database'
+import {
+  asBililiveDb,
+  BILILIVE_MIGRATIONS,
+  BILILIVE_PLUGIN_SHORT_NAME,
+  BILILIVE_TABLE_NAMES,
+  BililiveCloseReason,
+  buildBililiveDdlStatements,
+} from '@elysia-ai/plugin-adapter-bililive'
 import {
   asJukeboxDb,
   buildJukeboxDdlStatements,

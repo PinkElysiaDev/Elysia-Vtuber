@@ -1,5 +1,5 @@
 {
-  "name": "@elysia-ai/adapter-bililive",
+  "name": "@elysia-ai/plugin-adapter-bililive",
   "version": "0.1.0",
   "description": "Elysia-AI official Bilibili Live tri-mode protocol adapter plugin (open/hybrid/web)",
   "type": "module",
@@ -47,7 +47,8 @@
       "optional": [
         "webui"
       ]
-    }
+    },
+    "reusable": true
   },
   "dependencies": {
     "@elysia-ai/database": "link:../../../Elysia-AI/packages/database",

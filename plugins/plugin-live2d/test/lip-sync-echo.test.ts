@@ -172,7 +172,7 @@ async function createLive2dTestWorkspace(options?: {
             },
             {
               id: UNRELATED_ENTRY_ID,
-              plugin: '@elysia-ai/tools-core',
+              plugin: '@elysia-ai/plugin-tools-core',
               enabled: true,
               config: { sampleFlag: 'initial' },
             },

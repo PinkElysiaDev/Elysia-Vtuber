@@ -25,7 +25,7 @@ const PACKET_OP_OFFSET = 8
 const POPULARITY_BYTE_LENGTH = 4
 
 /**
- * Minimal in-memory SQLite {@link ConfigService} stub shared by `@elysia-ai/adapter-bililive` tests.
+ * Minimal in-memory SQLite {@link ConfigService} stub shared by `@elysia-ai/plugin-adapter-bililive` tests.
  */
 export class StubBililiveConfigService extends Service implements ConfigService {
   static readonly provide = 'config' as const

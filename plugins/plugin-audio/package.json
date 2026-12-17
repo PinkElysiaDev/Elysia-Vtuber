@@ -40,7 +40,8 @@
       "optional": [
         "webui"
       ]
-    }
+    },
+    "reusable": false
   },
   "dependencies": {
     "@elysia-ai/kernel": "link:../../../Elysia-AI/packages/kernel",

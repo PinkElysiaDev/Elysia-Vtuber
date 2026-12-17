@@ -1,7 +1,7 @@
 /**
  * Isolated Kysely schema, dual-dialect forward-only migrations (`scope = 'plugin:bililive'`),
  * orphaned session recovery, idempotent event archival, and 2-second batched viewer statistics
- * persistence for `@elysia-ai/adapter-bililive`.
+ * persistence for `@elysia-ai/plugin-adapter-bililive`.
  */
 
 import {
@@ -28,7 +28,7 @@ export const BILILIVE_INIT_MIGRATION_VERSION = '0001_init_bililive' as const
 /** Canonical plugin migration scope recorded in `schema_migrations.scope`. */
 export const BILILIVE_MIGRATION_SCOPE = `plugin:${BILILIVE_PLUGIN_SHORT_NAME}` as const
 
-/** Canonical plugin table names owned exclusively by `@elysia-ai/adapter-bililive`. */
+/** Canonical plugin table names owned exclusively by `@elysia-ai/plugin-adapter-bililive`. */
 export const BILILIVE_TABLE_NAMES = Object.freeze([
   'bililive__sessions',
   'bililive__viewer_stats',
@@ -126,7 +126,7 @@ export interface BililiveEventLogTable {
 }
 
 /**
- * Strongly typed Kysely schema covering the 3 tables owned by `@elysia-ai/adapter-bililive`.
+ * Strongly typed Kysely schema covering the 3 tables owned by `@elysia-ai/plugin-adapter-bililive`.
  */
 export interface BililiveDatabaseSchema {
   bililive__sessions: BililiveSessionsTable

@@ -13,15 +13,6 @@ import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import path from 'node:path'
 import {
-  type BililiveFetchFn,
-  BililivePacketOp,
-  BililiveProtover,
-  BililiveRoomStatus,
-  type BililiveService,
-  createBililiveServiceClass,
-  encodePacket,
-} from '@elysia-ai/adapter-bililive'
-import {
   AgentService,
   FinishReason,
   LlmService,
@@ -39,6 +30,15 @@ import {
   LogLevel,
   RootChildGroup,
 } from '@elysia-ai/kernel'
+import {
+  type BililiveFetchFn,
+  BililivePacketOp,
+  BililiveProtover,
+  BililiveRoomStatus,
+  type BililiveService,
+  createBililiveServiceClass,
+  encodePacket,
+} from '@elysia-ai/plugin-adapter-bililive'
 import {
   EXPECTED_EXECUTOR_ROLE as AUDIO_EXECUTOR_ROLE,
   EXPECTED_PROTOCOL_VERSION as AUDIO_PROTOCOL_VERSION,

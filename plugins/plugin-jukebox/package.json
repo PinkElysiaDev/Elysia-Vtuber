@@ -28,7 +28,7 @@
     "kind": "service",
     "displayName": "多音源点歌台",
     "description": "六音源点歌台，支持观众限额冷却、舰长/SC 插队、双重黑名单、空闲歌单轮播与 Now-Playing 原子导出",
-    "category": "media",
+    "category": "streaming",
     "minEngineVersion": ">=0.1.0",
     "ownedTables": [
       "jukebox__queue",
@@ -52,7 +52,8 @@
         "bililive",
         "webui"
       ]
-    }
+    },
+    "reusable": false
   },
   "dependencies": {
     "@elysia-ai/database": "link:../../../Elysia-AI/packages/database",

@@ -28,7 +28,7 @@
     "kind": "service",
     "displayName": "Live2D 模型渲染与互动",
     "description": "跨平台 WebGL2 Live2D 渲染中心，提供模型安全校验、表情/动作/换装控制、舞台物理与音频驱动口型同步（支持用户自备 Cubism Core JS SDK 或内置 WebGL 纹理预览）",
-    "category": "avatar",
+    "category": "media",
     "minEngineVersion": ">=0.1.0",
     "services": {
       "provide": [
@@ -43,7 +43,8 @@
         "agent",
         "webui"
       ]
-    }
+    },
+    "reusable": false
   },
   "dependencies": {
     "@elysia-ai/agent": "link:../../../Elysia-AI/packages/agent",
