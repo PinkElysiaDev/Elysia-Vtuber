@@ -1,6 +1,6 @@
-# 61 · B 站直播三模适配器插件（`@elysia-ai/adapter-bililive`）
+# 61 · B 站直播三模适配器插件（`@elysia-ai/plugin-adapter-bililive`）
 
-> **所属层**：L6 官方插件（适配器）｜**npm 包**：`@elysia-ai/adapter-bililive`（`plugins/adapter-bililive/`）｜**暴露服务键**：`ctx.bililive`
+> **所属层**：L6 官方插件（适配器）｜**npm 包**：`@elysia-ai/plugin-adapter-bililive`（`plugins/adapter-bililive/`）｜**暴露服务键**：`ctx.bililive`
 
 ---
 
@@ -18,7 +18,7 @@
 
 | 维度 | 规范定义 |
 |---|---|
-| **npm 包与路径** | `@elysia-ai/adapter-bililive`（`plugins/adapter-bililive/`，L6） |
+| **npm 包与路径** | `@elysia-ai/plugin-adapter-bililive`（`plugins/adapter-bililive/`，L6） |
 | **对外服务键** | `ctx.bililive`（`BililiveService`） |
 | **强依赖（`inject`）** | `['protocol', 'identity', 'db'] as const` |
 | **可选软探测** | `ctx.get('webui', true)` + 监听 `internal/service`（`webui` 热重绑：注册 `bililive/getRooms`、`bililive/sendDanmaku` RPC 与全部 3 张表的 Data Explorer 浏览） |

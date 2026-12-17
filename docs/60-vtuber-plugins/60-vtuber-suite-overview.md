@@ -28,7 +28,7 @@ flowchart TB
   end
 
   subgraph L6_VTUBER["plugins/ · L6 B 站直播官方插件套件（全部零侵入核心）"]
-    P_BILI["@elysia-ai/adapter-bililive\n服务键: ctx.bililive\nopen/hybrid/web 三模 + 直播事件"]
+    P_BILI["@elysia-ai/plugin-adapter-bililive\n服务键: ctx.bililive\nopen/hybrid/web 三模 + 直播事件"]
     P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平 + SSRF HTTP 音频桥 + 可选 ffmpegPath"]
     P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n跨平台 WebGL2 渲染中心 (fstat 限域校验 / 表情动作 / 30Hz 口型)"]
     P_TTS["@elysia-ai/plugin-tts\n服务键: ctx.tts\n多通道 HTTP/流式合成 + 在途去重 + 语音队列"]
@@ -67,7 +67,7 @@ flowchart TB
 
 | # | npm 包名 | 目录 | 暴露服务键 | 强依赖（`inject`） | 可选探测（`ctx.get(..., true)`） | 专属设计文档 |
 |---|---|---|---|---|---|---|
-| 1 | `@elysia-ai/adapter-bililive` | `plugins/adapter-bililive/` | `ctx.bililive` | `['protocol', 'identity', 'db']` | `webui` | [61-adapter-bililive.md](./61-adapter-bililive.md) |
+| 1 | `@elysia-ai/plugin-adapter-bililive` | `plugins/adapter-bililive/` | `ctx.bililive` | `['protocol', 'identity', 'db']` | `webui` | [61-adapter-bililive.md](./61-adapter-bililive.md) |
 | 2 | `@elysia-ai/plugin-audio` | `plugins/plugin-audio/` | `ctx.audio` | `['config']` | `webui` | [62-plugin-audio.md](./62-plugin-audio.md) |
 | 3 | `@elysia-ai/plugin-live2d` | `plugins/plugin-live2d/` | `ctx.live2d` | `['config']` | `audio`、`permissions`、`commands`、`agent`、`webui`（独立子插件热重绑） | [63-plugin-live2d.md](./63-plugin-live2d.md) |
 | 4 | `@elysia-ai/plugin-jukebox` | `plugins/plugin-jukebox/` | `ctx.jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | `bililive`、`runtime`、`config`、`webui`（另经 `commands.exposeAsTool` 联动 `agent`/`fusion`） | [64-plugin-jukebox.md](./64-plugin-jukebox.md) |
@@ -105,7 +105,7 @@ flowchart TB
 
 | 迁移 Scope | 唯一写入属主插件 | 表清单（全部注册至 Data Explorer） | 表数 |
 |---|---|---|---|
-| `plugin:bililive` | `@elysia-ai/adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 |
+| `plugin:bililive` | `@elysia-ai/plugin-adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 |
 | `plugin:jukebox` | `@elysia-ai/plugin-jukebox` | `jukebox__queue`、`jukebox__playlists`、`jukebox__playlist_items`、`jukebox__play_history`、`jukebox__blocks` | 5 |
 | `plugin:live_studio` | `@elysia-ai/plugin-live-studio` | `live_studio__instant_rules`、`live_studio__overlay_tokens` | 2 |
 | — | `@elysia-ai/plugin-audio` / `@elysia-ai/plugin-live2d` | **0 张表**（纯静态配置 + 运行态内存/执行器同步） | 0 |
