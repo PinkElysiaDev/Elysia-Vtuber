@@ -265,11 +265,25 @@ export function buildStudioMcpAppRegistrations(
  * @returns Combined {@link Disposable} unregistering all 5 slots.
  */
 export function registerStudioWorkspaceSlots(webui: WebuiServiceSeam): Disposable {
-  const registerSlot = webui.registerSlot
-  if (typeof registerSlot !== 'function') {
-    return () => {}
+  const disposers: Disposable[] = []
+  if (typeof webui.registerSlot === 'function') {
+    for (const slot of buildStudioSlotRegistrations()) {
+      disposers.push(webui.registerSlot(slot))
+    }
   }
-  const disposers = buildStudioSlotRegistrations().map((slot) => registerSlot.call(webui, slot))
+  if (typeof webui.registerNavPage === 'function') {
+    disposers.push(
+      webui.registerNavPage({
+        id: 'live-studio',
+        pluginId: LIVE_STUDIO_PLUGIN_ID,
+        title: '直播导播台',
+        icon: 'radio',
+        order: 50,
+        section: 'workspace',
+        builtinRoute: 'extensions',
+      }),
+    )
+  }
   return () => {
     for (const dispose of disposers.splice(0).reverse()) {
       dispose()

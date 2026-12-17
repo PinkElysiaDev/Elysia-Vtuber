@@ -168,16 +168,52 @@ export type Live2dErrorCode = (typeof Live2dErrorCode)[keyof typeof Live2dErrorC
  */
 export const Live2dStageConfig = z
   .object({
-    windX: z.number().finite().default(0),
+    windX: z.number().finite().default(0).meta({
+      title: '舞台水平风力 (windX)',
+      description: '控制头发与饰品随风摆动的横向力度',
+    }),
     bgMode: z
       .enum([Live2dBgMode.TRANSPARENT, Live2dBgMode.COLOR, Live2dBgMode.IMAGE])
-      .default(Live2dBgMode.TRANSPARENT),
-    bgColor: z.string().regex(HEX_COLOR_PATTERN).default(DEFAULT_BG_COLOR),
-    bgAlpha: z.number().finite().min(MIN_BG_ALPHA).max(MAX_BG_ALPHA).default(DEFAULT_BG_ALPHA),
-    bgImage: z.string().default(''),
-    fpsOverlay: z.boolean().default(false),
+      .default(Live2dBgMode.TRANSPARENT)
+      .meta({
+        title: '舞台背景模式',
+        description: 'OBS 推流推荐透明背景 (transparent)；也可选择纯色或背景图',
+        widget: 'segmented',
+      }),
+    bgColor: z
+      .string()
+      .regex(HEX_COLOR_PATTERN)
+      .default(DEFAULT_BG_COLOR)
+      .meta({
+        title: '纯色背景色值',
+        widget: 'color',
+        visibleWhen: { field: 'stage.bgMode', op: 'eq', value: Live2dBgMode.COLOR },
+      }),
+    bgAlpha: z
+      .number()
+      .finite()
+      .min(MIN_BG_ALPHA)
+      .max(MAX_BG_ALPHA)
+      .default(DEFAULT_BG_ALPHA)
+      .meta({
+        title: '背景不透明度',
+        widget: 'slider',
+        visibleWhen: { field: 'stage.bgMode', op: 'neq', value: Live2dBgMode.TRANSPARENT },
+      }),
+    bgImage: z
+      .string()
+      .default('')
+      .meta({
+        title: '背景图片相对路径',
+        description: '位于 stageBackgroundDir 白名单目录内的背景图片文件',
+        visibleWhen: { field: 'stage.bgMode', op: 'eq', value: Live2dBgMode.IMAGE },
+      }),
+    fpsOverlay: z.boolean().default(false).meta({
+      title: '显示 FPS 调试浮层',
+    }),
   })
   .strict()
+  .meta({ title: '舞台物理与背景设置' })
 
 /** Resolved validated stage configuration shape. */
 export type Live2dStageConfig = z.infer<typeof Live2dStageConfig>
@@ -192,11 +228,16 @@ export const Live2dTransformConfig = z
       .finite()
       .min(MIN_SCALE_FACTOR)
       .max(MAX_SCALE_FACTOR)
-      .default(DEFAULT_SCALE_FACTOR),
-    offsetX: z.number().finite().default(0),
-    offsetY: z.number().finite().default(0),
+      .default(DEFAULT_SCALE_FACTOR)
+      .meta({
+        title: '模型缩放比例',
+        widget: 'slider',
+      }),
+    offsetX: z.number().finite().default(0).meta({ title: '水平偏移 (offsetX)' }),
+    offsetY: z.number().finite().default(0).meta({ title: '垂直偏移 (offsetY)' }),
   })
   .strict()
+  .meta({ title: '模型视口位置变换' })
 
 /** Resolved validated model transform configuration shape. */
 export type Live2dTransformConfig = z.infer<typeof Live2dTransformConfig>
@@ -238,47 +279,135 @@ export type Live2dExtraAssetConfig = z.infer<typeof Live2dExtraAssetConfigSchema
 export const Live2dPluginConfig = z
   .object({
     /** Loopback host bound by the standalone WebGL fallback server when `ctx.webui` is absent. */
-    host: z.string().default(DEFAULT_LIVE2D_HOST),
+    host: z
+      .string()
+      .default(DEFAULT_LIVE2D_HOST)
+      .meta({
+        title: '独立 WebGL 监听主机',
+        group: 'server',
+        visibleWhen: { field: 'standaloneEnabled', op: 'eq', value: true },
+      }),
     /** Loopback TCP port for the standalone WebGL fallback server (`0` for ephemeral, default `19276`). */
     port: z
       .union([
         z.literal(DYNAMIC_LIVE2D_PORT),
         z.number().int().min(MIN_LIVE2D_PORT).max(MAX_LIVE2D_PORT),
       ])
-      .default(DEFAULT_LIVE2D_PORT),
+      .default(DEFAULT_LIVE2D_PORT)
+      .meta({
+        title: '独立 WebGL 监听端口',
+        description: '仅当未挂载 WebUI 时作为独立 OBS Browser Source 端口使用',
+        group: 'server',
+        visibleWhen: { field: 'standaloneEnabled', op: 'eq', value: true },
+      }),
     /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
-    standaloneEnabled: z.boolean().default(true),
+    standaloneEnabled: z.boolean().default(true).meta({
+      title: '启用独立 WebGL 兜底服务',
+      description: '无 WebUI 环境下自动启动本机 WebGL 渲染服务器',
+      group: 'server',
+    }),
     /** Optional access token for `/public/plugin-live2d` and standalone WebGL views. */
-    token: z.string().optional().meta({ secret: true }),
+    token: z.string().optional().meta({
+      title: 'WebGL 视图访问令牌',
+      secret: true,
+      secretKeyHint: 'live2d_viewer_token',
+      group: 'server',
+      advanced: true,
+    }),
     /** Whitelisted root directory containing untrusted `.model3.json` model packages. */
-    modelsDir: z.string().default(DEFAULT_MODELS_DIR),
+    modelsDir: z.string().default(DEFAULT_MODELS_DIR).meta({
+      title: 'Live2D 模型根目录',
+      description: '存放 .model3.json 模型包的白名单目录',
+      group: 'model',
+    }),
     /** Whitelisted root directory containing stage background image files. */
-    stageBackgroundDir: z.string().default(DEFAULT_STAGE_BG_DIR),
+    stageBackgroundDir: z.string().default(DEFAULT_STAGE_BG_DIR).meta({
+      title: '舞台背景图根目录',
+      group: 'model',
+      advanced: true,
+    }),
     /** Optional user-provided directory containing `live2dcubismcore.min.js` (never committed to repo). */
-    sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR),
+    sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR).meta({
+      title: 'Cubism Core SDK 目录',
+      description: '放入用户自备的 live2dcubismcore.min.js 后自动启用完整 WebGL2 Cubism 渲染',
+      group: 'model',
+    }),
     /** Relative path to the active `.model3.json` under `modelsDir`. */
-    activeModelPath: z.string().default(''),
+    activeModelPath: z.string().default('').meta({
+      title: '当前激活模型路径',
+      description: '相对于 modelsDir 的 .model3.json 文件路径',
+      placeholder: 'elysia/elysia.model3.json',
+      group: 'model',
+    }),
     /** Optional extra expressions/motions re-injected after model load or reconnect. */
-    extraAssets: z.array(Live2dExtraAssetConfigSchema).default([]),
+    extraAssets: z.array(Live2dExtraAssetConfigSchema).default([]).meta({
+      title: '附加表情/动作资源',
+      group: 'model',
+      advanced: true,
+    }),
     /** Whether 30Hz `ctx.audio` voice levels drive `live2d.lipSync`. */
-    lipSyncEnabled: z.boolean().default(true),
+    lipSyncEnabled: z.boolean().default(true).meta({
+      title: '启用语音口型同步 (Lip-Sync)',
+      description: '实时订阅 30Hz 音频电平驱动模型嘴部开合',
+      group: 'stage',
+    }),
     /** Linear gain multiplier applied to incoming `voice` audio amplitude (`0.2..4`). */
     lipSyncGain: z
       .number()
       .finite()
       .min(MIN_LIP_SYNC_GAIN)
       .max(MAX_LIP_SYNC_GAIN)
-      .default(DEFAULT_LIP_SYNC_GAIN),
+      .default(DEFAULT_LIP_SYNC_GAIN)
+      .meta({
+        title: '口型同步灵敏度增益',
+        widget: 'slider',
+        group: 'stage',
+        visibleWhen: { field: 'lipSyncEnabled', op: 'eq', value: true },
+      }),
     /** Semantic emotion key to model expression/motion mapping shared by Agent and Studio rules. */
-    emotionMap: z.record(z.string(), Live2dEmotionMappingSchema).prefault({}),
+    emotionMap: z.record(z.string(), Live2dEmotionMappingSchema).prefault({}).meta({
+      title: '语义情绪 -> 表情/动作映射',
+      group: 'stage',
+      advanced: true,
+    }),
     /** 2D affine model placement inside the stage viewport. */
-    transform: Live2dTransformConfig.prefault({}),
+    transform: Live2dTransformConfig.prefault({}).meta({
+      group: 'stage',
+    }),
     /** Stage sway and background rendering configuration. */
-    stage: Live2dStageConfig.prefault({}),
+    stage: Live2dStageConfig.prefault({}).meta({
+      group: 'stage',
+    }),
     /** Locks interactive pointer drag and wheel zoom in the WebGL2 viewport when `true`. */
-    interactionLocked: z.boolean().default(false),
+    interactionLocked: z.boolean().default(false).meta({
+      title: '锁定视口拖拽与缩放',
+      description: '在 OBS 直播推流时建议锁定以防误触移动模型位置',
+      group: 'stage',
+    }),
   })
   .strict()
+  .meta({
+    title: 'WebGL Live2D 形象渲染配置',
+    description: '配置跨平台 WebGL2 Live2D 模型路径、Cubism SDK、30Hz 口型同步与舞台背景',
+    uiGroups: [
+      {
+        id: 'model',
+        title: '模型与 SDK 目录',
+        description: '指定模型根目录、激活模型与自备 Cubism Core SDK',
+      },
+      {
+        id: 'stage',
+        title: '舞台、变换与口型同步',
+        description: '口型灵敏度、位置缩放与舞台背景设置',
+      },
+      {
+        id: 'server',
+        title: 'WebGL 服务与安全令牌',
+        description: '独立监听端口与视图访问令牌',
+        collapsed: true,
+      },
+    ],
+  })
 
 /** Resolved validated configuration shape for `@elysia-ai/plugin-live2d`. */
 export type Live2dPluginConfig = z.infer<typeof Live2dPluginConfig>

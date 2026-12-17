@@ -278,13 +278,37 @@ export const MusicSourceKindSchema = z.enum([
  */
 export const JukeboxSourceSecretsSchema = z
   .object({
-    neteaseCookie: z.string().optional().meta({ secret: true }),
-    qqmusicCookie: z.string().optional().meta({ secret: true }),
-    bilibiliCookie: z.string().optional().meta({ secret: true }),
-    kugouCookie: z.string().optional().meta({ secret: true }),
-    kuwoCookie: z.string().optional().meta({ secret: true }),
+    neteaseCookie: z.string().optional().meta({
+      title: '网易云音乐 Cookie',
+      secret: true,
+      secretKeyHint: 'jukebox_netease_cookie',
+    }),
+    qqmusicCookie: z.string().optional().meta({
+      title: 'QQ 音乐 Cookie',
+      secret: true,
+      secretKeyHint: 'jukebox_qqmusic_cookie',
+    }),
+    bilibiliCookie: z.string().optional().meta({
+      title: 'B 站音频 Cookie',
+      secret: true,
+      secretKeyHint: 'jukebox_bilibili_cookie',
+    }),
+    kugouCookie: z.string().optional().meta({
+      title: '酷狗音乐 Cookie',
+      secret: true,
+      secretKeyHint: 'jukebox_kugou_cookie',
+    }),
+    kuwoCookie: z.string().optional().meta({
+      title: '酷我音乐 Cookie',
+      secret: true,
+      secretKeyHint: 'jukebox_kuwo_cookie',
+    }),
   })
   .strict()
+  .meta({
+    title: '各音源鉴权 Cookie（密钥库引用）',
+    description: '仅用于访问会员/无损音质，所有字段均经密钥库托管脱敏',
+  })
 
 /** Validated per-source secret configuration shape. */
 export type JukeboxSourceSecrets = z.infer<typeof JukeboxSourceSecretsSchema>
@@ -315,55 +339,145 @@ export type JukeboxSourceEndpoints = z.infer<typeof JukeboxSourceEndpointsSchema
  */
 export const JukeboxPluginConfig = z
   .object({
-    enabledSources: z.array(MusicSourceKindSchema).default([...DEFAULT_ENABLED_SOURCES]),
-    defaultSource: MusicSourceKindSchema.default(MusicSourceKind.NETEASE),
-    persistQueue: z.boolean().default(true),
+    enabledSources: z
+      .array(MusicSourceKindSchema)
+      .default([...DEFAULT_ENABLED_SOURCES])
+      .meta({
+        title: '启用的音乐音源',
+        description: '勾选允许搜索与点歌的在线/本地音源',
+        group: 'sources',
+      }),
+    defaultSource: MusicSourceKindSchema.default(MusicSourceKind.NETEASE).meta({
+      title: '默认点歌音源',
+      description: '观众未指定音源时默认使用的搜索来源',
+      group: 'sources',
+    }),
+    persistQueue: z.boolean().default(true).meta({
+      title: '持久化点歌队列',
+      description: '重启后自动恢复尚未播完的待播歌单队列',
+      group: 'queue',
+    }),
     maxQueueLength: z
       .number()
       .int()
       .min(MIN_QUEUE_LENGTH)
       .max(MAX_QUEUE_LENGTH_LIMIT)
-      .default(DEFAULT_MAX_QUEUE_LENGTH),
+      .default(DEFAULT_MAX_QUEUE_LENGTH)
+      .meta({
+        title: '最大排队歌曲数',
+        group: 'queue',
+      }),
     maxPerUser: z
       .number()
       .int()
       .min(MIN_PER_USER_LIMIT)
       .max(MAX_PER_USER_LIMIT)
-      .default(DEFAULT_MAX_PER_USER),
-    userCooldownSec: z.number().int().min(0).default(DEFAULT_USER_COOLDOWN_SEC),
+      .default(DEFAULT_MAX_PER_USER)
+      .meta({
+        title: '单人排队限额',
+        description: '同一观众同时在队列中的最大歌曲数量',
+        group: 'queue',
+      }),
+    userCooldownSec: z.number().int().min(0).default(DEFAULT_USER_COOLDOWN_SEC).meta({
+      title: '单人点歌冷却时间',
+      unit: '秒',
+      group: 'queue',
+    }),
     maxDurationSec: z
       .number()
       .int()
       .min(MIN_TRACK_DURATION_SEC)
       .max(MAX_TRACK_DURATION_SEC)
-      .default(DEFAULT_MAX_DURATION_SEC),
+      .default(DEFAULT_MAX_DURATION_SEC)
+      .meta({
+        title: '单曲最长时长限制',
+        unit: '秒',
+        group: 'queue',
+      }),
     voteSkipThreshold: z
       .number()
       .int()
       .min(MIN_VOTE_SKIP_THRESHOLD)
       .max(MAX_VOTE_SKIP_THRESHOLD)
-      .default(DEFAULT_VOTE_SKIP_THRESHOLD),
+      .default(DEFAULT_VOTE_SKIP_THRESHOLD)
+      .meta({
+        title: '投票切歌所需票数',
+        group: 'queue',
+      }),
     maxPlaylists: z
       .number()
       .int()
       .min(MIN_MAX_PLAYLISTS)
       .max(MAX_PLAYLISTS_LIMIT)
-      .default(DEFAULT_MAX_PLAYLISTS),
+      .default(DEFAULT_MAX_PLAYLISTS)
+      .meta({
+        title: '最大持久化歌单数',
+        group: 'advanced',
+        advanced: true,
+      }),
     maxPlaylistItems: z
       .number()
       .int()
       .min(MIN_MAX_PLAYLIST_ITEMS)
       .max(MAX_PLAYLIST_ITEMS_LIMIT)
-      .default(DEFAULT_MAX_PLAYLIST_ITEMS),
-    idleEnabled: z.boolean().default(true),
-    nowPlayingFile: z.string().min(1).default(DEFAULT_NOW_PLAYING_FILE),
-    localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR),
-    guardPriorityEnabled: z.boolean().default(true),
-    paidCutInMinFen: z.number().int().min(0).default(DEFAULT_PAID_CUT_IN_MIN_FEN),
-    sourceEndpoints: JukeboxSourceEndpointsSchema.prefault({}),
-    sourceSecrets: JukeboxSourceSecretsSchema.prefault({}),
+      .default(DEFAULT_MAX_PLAYLIST_ITEMS)
+      .meta({
+        title: '单歌单最大曲目数',
+        group: 'advanced',
+        advanced: true,
+      }),
+    idleEnabled: z.boolean().default(true).meta({
+      title: '启用空闲歌单自动轮播',
+      description: '点歌队列为空时自动播放空闲 BGM 歌单',
+      group: 'queue',
+    }),
+    nowPlayingFile: z.string().min(1).default(DEFAULT_NOW_PLAYING_FILE).meta({
+      title: 'Now-Playing 导出文件路径',
+      description: '原子写入当前播放曲目供 OBS 文本源读取',
+      group: 'advanced',
+      advanced: true,
+    }),
+    localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR).meta({
+      title: '本地音乐根目录',
+      group: 'sources',
+    }),
+    guardPriorityEnabled: z.boolean().default(true).meta({
+      title: '启用舰长优先插队',
+      description: '舰长/提督/总督点歌自动排至普通队列前方',
+      group: 'priority',
+    }),
+    paidCutInMinFen: z.number().int().min(0).default(DEFAULT_PAID_CUT_IN_MIN_FEN).meta({
+      title: 'SC 付费插队最低金额（分）',
+      description: '单位为人民币分（如 3000 表示 30 元 SC 触发插队）',
+      unit: '分',
+      group: 'priority',
+    }),
+    sourceEndpoints: JukeboxSourceEndpointsSchema.prefault({}).meta({
+      title: '自定义音源代理地址',
+      group: 'advanced',
+      advanced: true,
+    }),
+    sourceSecrets: JukeboxSourceSecretsSchema.prefault({}).meta({
+      group: 'sources',
+      advanced: true,
+    }),
   })
   .strict()
+  .meta({
+    title: '多音源点歌台配置',
+    description: '配置六音源开关、排队限额冷却、舰长/SC 优先插队、空闲歌单与音源 Cookie',
+    uiGroups: [
+      { id: 'sources', title: '音源与 Cookie', description: '启用在线/本地音源与可选会员凭据' },
+      { id: 'queue', title: '队列限额与空闲轮播', description: '观众点歌冷却、时长限制与空闲 BGM' },
+      { id: 'priority', title: '舰长与 SC 插队策略', description: '高优先级观众点歌排序规则' },
+      {
+        id: 'advanced',
+        title: '导出路径与高级代理',
+        description: 'Now-Playing 文件、歌单上限与自定义代理',
+        collapsed: true,
+      },
+    ],
+  })
 
 /** Validated configuration type for `@elysia-ai/plugin-jukebox`. */
 export type JukeboxPluginConfig = z.infer<typeof JukeboxPluginConfig>

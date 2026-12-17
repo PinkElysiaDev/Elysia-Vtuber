@@ -196,18 +196,40 @@ export type AudioErrorCode = (typeof AudioErrorCode)[keyof typeof AudioErrorCode
 export const AudioDuckingConfigSchema = z
   .object({
     /** Whether Auto-Ducking attenuates `music` while `voice` plays (defaults to `true`). */
-    enabled: z.boolean().default(true),
+    enabled: z.boolean().default(true).meta({
+      title: '启用自动语音闪避 (Auto-Ducking)',
+      description: '当 voice 语音播报时自动压低 music 音乐音量，播报结束后平滑恢复',
+    }),
     /** Target `music` multiplier while ducked, within `[0.05, 1]` (defaults to `0.3`). */
-    ratio: z.number().min(MIN_DUCKING_RATIO).max(MAX_DUCKING_RATIO).default(DEFAULT_DUCKING_RATIO),
+    ratio: z
+      .number()
+      .min(MIN_DUCKING_RATIO)
+      .max(MAX_DUCKING_RATIO)
+      .default(DEFAULT_DUCKING_RATIO)
+      .meta({
+        title: '闪避衰减比例',
+        description: '说话时背景音乐保留的音量倍率（默认 0.3 即压低至 30%）',
+        widget: 'slider',
+        visibleWhen: { field: 'ducking.enabled', op: 'eq', value: true },
+      }),
     /** Silence duration in milliseconds before restoring `music` volume (defaults to `350`). */
     releaseDelayMs: z
       .number()
       .int()
       .min(MIN_DUCKING_RELEASE_DELAY_MS)
       .max(MAX_DUCKING_RELEASE_DELAY_MS)
-      .default(DEFAULT_DUCKING_RELEASE_DELAY_MS),
+      .default(DEFAULT_DUCKING_RELEASE_DELAY_MS)
+      .meta({
+        title: '恢复延迟时长',
+        description: '语音停止后延迟恢复背景音量的平滑等待时长',
+        unit: 'ms',
+        visibleWhen: { field: 'ducking.enabled', op: 'eq', value: true },
+      }),
   })
   .strict()
+  .meta({
+    title: '自动闪避策略',
+  })
 
 /**
  * Synchronous Zod v4 configuration schema for `@elysia-ai/plugin-audio`.
@@ -220,45 +242,119 @@ export const AudioPluginConfig = z
     /** Executor lifecycle mode: `managed` (default) or `attach`. */
     mode: z
       .enum([AudioExecutorMode.MANAGED, AudioExecutorMode.ATTACH])
-      .default(AudioExecutorMode.MANAGED),
+      .default(AudioExecutorMode.MANAGED)
+      .meta({
+        title: '音频执行器托管模式',
+        description: 'managed 由插件自动拉起并守护原生执行器；attach 连接外部已启动实例',
+        widget: 'segmented',
+        group: 'executor',
+      }),
     /** Path to the native `elysia-audio-executor` binary used in `managed` mode. */
-    executablePath: z.string().default(''),
+    executablePath: z
+      .string()
+      .default('')
+      .meta({
+        title: '原生执行器二进制路径',
+        description: '留空时自动定位内置编译产物',
+        group: 'executor',
+        visibleWhen: { field: 'mode', op: 'eq', value: AudioExecutorMode.MANAGED },
+      }),
     /** Loopback TCP port where the native audio executor listens (`0` for dynamic managed port, default `19277`). */
     port: z
       .union([
         z.literal(DYNAMIC_EXECUTOR_PORT),
         z.number().int().min(MIN_EXECUTOR_PORT).max(MAX_EXECUTOR_PORT),
       ])
-      .default(DEFAULT_EXECUTOR_PORT),
+      .default(DEFAULT_EXECUTOR_PORT)
+      .meta({
+        title: '本机控制端口',
+        description: '音频执行器本机回环通信端口（0 表示动态分配）',
+        group: 'executor',
+      }),
     /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
-    token: z.string().optional().meta({ secret: true }),
+    token: z.string().optional().meta({
+      title: '执行器鉴权令牌',
+      secret: true,
+      secretKeyHint: 'audio_executor_token',
+      group: 'executor',
+      advanced: true,
+    }),
     /** Preferred audio output device identifier (`""` uses the OS default device). */
-    deviceId: z.string().default(''),
+    deviceId: z.string().default('').meta({
+      title: '音频输出设备 ID',
+      description: '留空使用操作系统默认音频输出设备（如虚拟声卡名称）',
+      group: 'mixer',
+    }),
     /** Initial `music` bus volume in `[0, 100]` (defaults to `70`). */
     musicVolume: z
       .number()
       .int()
       .min(MIN_AUDIO_VOLUME)
       .max(MAX_AUDIO_VOLUME)
-      .default(DEFAULT_MUSIC_VOLUME),
+      .default(DEFAULT_MUSIC_VOLUME)
+      .meta({
+        title: '音乐总线初始音量 (music)',
+        widget: 'slider',
+        unit: '%',
+        group: 'mixer',
+      }),
     /** Initial `voice` bus volume in `[0, 100]` (defaults to `100`). */
     voiceVolume: z
       .number()
       .int()
       .min(MIN_AUDIO_VOLUME)
       .max(MAX_AUDIO_VOLUME)
-      .default(DEFAULT_VOICE_VOLUME),
+      .default(DEFAULT_VOICE_VOLUME)
+      .meta({
+        title: '语音总线初始音量 (voice)',
+        widget: 'slider',
+        unit: '%',
+        group: 'mixer',
+      }),
     /** Auto-Ducking attenuation and release timing parameters. */
-    ducking: AudioDuckingConfigSchema.prefault({}),
+    ducking: AudioDuckingConfigSchema.prefault({}).meta({
+      group: 'mixer',
+    }),
     /** Whitelisted directories permitted for local `file://` audio playback. */
-    allowedFileRoots: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_FILE_ROOTS]),
+    allowedFileRoots: z
+      .array(z.string().min(1))
+      .default([...DEFAULT_ALLOWED_FILE_ROOTS])
+      .meta({
+        title: '允许播放的本地目录白名单',
+        description: '限制 file:// 本地音频只允许从白名单目录内读取',
+        group: 'advanced',
+        advanced: true,
+      }),
     /**
      * Optional local `ffmpeg` binary path used as a CLI WAV-transcoding fallback on platforms
      * without an OS AAC/MP4 decoder (e.g. Linux) or for `.opus` streams (`""` disables CLI fallback).
      */
-    ffmpegPath: z.string().default(''),
+    ffmpegPath: z.string().default('').meta({
+      title: '可选 FFmpeg 兜底路径',
+      description: '用于 Linux 或 .opus 流的 WAV 转码兜底（留空禁用 CLI 兜底）',
+      group: 'advanced',
+      advanced: true,
+    }),
   })
   .strict()
+  .meta({
+    title: '双总线音频播放器配置',
+    description: '配置原生音频执行器、music/voice 双通道初始音量、自动语音闪避与解码安全路径',
+    uiGroups: [
+      {
+        id: 'mixer',
+        title: '音量与语音闪避',
+        description: '输出设备、双总线初始音量与 Auto-Ducking',
+      },
+      { id: 'executor', title: '原生执行器连接', description: '托管模式、端口与鉴权令牌' },
+      {
+        id: 'advanced',
+        title: '本地目录白名单与解码',
+        description: '本地文件安全边界与 FFmpeg 兜底',
+        collapsed: true,
+      },
+    ],
+  })
   .superRefine((value, ctx) => {
     if (value.mode === AudioExecutorMode.MANAGED && value.executablePath.trim().length === 0) {
       ctx.addIssue({

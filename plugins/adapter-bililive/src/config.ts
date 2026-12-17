@@ -1,14 +1,14 @@
 /**
  * Configuration schemas, static capability profile, canonical event contracts,
- * and `@elysia-ai/kernel` module augmentations for `@elysia-ai/adapter-bililive`.
+ * and `@elysia-ai/kernel` module augmentations for `@elysia-ai/plugin-adapter-bililive`.
  */
 
 import type { Disposable } from '@elysia-ai/kernel'
 import type { BotCapabilities } from '@elysia-ai/protocol'
 import { z } from 'zod'
 
-/** Canonical workspace package identifier for `@elysia-ai/adapter-bililive`. */
-export const BILILIVE_PACKAGE_NAME = '@elysia-ai/adapter-bililive' as const
+/** Canonical workspace package identifier for `@elysia-ai/plugin-adapter-bililive`. */
+export const BILILIVE_PACKAGE_NAME = '@elysia-ai/plugin-adapter-bililive' as const
 
 /** Canonical platform identifier emitted on all normalized protocol events and targets. */
 export const BILILIVE_PLATFORM = 'bililive' as const
@@ -170,12 +170,28 @@ export type BililiveEventType = (typeof BililiveEventType)[keyof typeof Bililive
  */
 export const OpenCredentialsSchema = z
   .object({
-    accessKeyId: z.string().min(1).meta({ secret: true }),
-    accessKeySecret: z.string().min(1).meta({ secret: true }),
-    appId: z.number().int().positive(),
-    identityCode: z.string().min(1).meta({ secret: true }),
+    accessKeyId: z.string().min(1).meta({
+      title: '开放平台 Access Key ID',
+      secret: true,
+      secretKeyHint: 'bililive_open_access_key_id',
+    }),
+    accessKeySecret: z.string().min(1).meta({
+      title: '开放平台 Access Key Secret',
+      secret: true,
+      secretKeyHint: 'bililive_open_access_key_secret',
+    }),
+    appId: z.number().int().positive().meta({
+      title: '开放平台项目 App ID',
+      description: 'B 站直播开放平台创建的互动玩法项目 ID',
+    }),
+    identityCode: z.string().min(1).meta({
+      title: '主播身份码 (Identity Code)',
+      secret: true,
+      secretKeyHint: 'bililive_identity_code',
+    }),
   })
   .strict()
+  .meta({ title: 'B 站开放平台凭证' })
 
 /** Validated Open Platform credentials shape. */
 export type OpenCredentials = z.infer<typeof OpenCredentialsSchema>
@@ -185,9 +201,15 @@ export type OpenCredentials = z.infer<typeof OpenCredentialsSchema>
  */
 export const WebCredentialsSchema = z
   .object({
-    webCookie: z.string().min(1).meta({ secret: true }),
+    webCookie: z.string().min(1).meta({
+      title: 'Web 登录 Cookie',
+      description: '用于发送弹幕或 Web 模式鉴权的 B 站 Cookie',
+      secret: true,
+      secretKeyHint: 'bililive_web_cookie',
+    }),
   })
   .strict()
+  .meta({ title: 'Web Cookie 凭证' })
 
 /** Validated Web credentials shape. */
 export type WebCredentials = z.infer<typeof WebCredentialsSchema>
@@ -272,23 +294,67 @@ export const BililiveRoomConfig = z.discriminatedUnion('mode', [
 export type BililiveRoomConfig = z.infer<typeof BililiveRoomConfig>
 
 /**
- * Complete synchronous Zod v4 configuration schema for `@elysia-ai/adapter-bililive`.
+ * Complete synchronous Zod v4 configuration schema for `@elysia-ai/plugin-adapter-bililive`.
  * Nested object defaults strictly use `.prefault({})` per Zod v4 conventions.
  */
 export const BililivePluginConfig = z
   .object({
-    rooms: z.array(BililiveRoomConfig).default([]),
+    rooms: z.array(BililiveRoomConfig).default([]).meta({
+      title: '监听直播间列表',
+      description: '可配置多个 B 站直播间，分别选择 open / hybrid / web 接入模式',
+      group: 'rooms',
+    }),
     eventRetentionDays: z
       .number()
       .int()
       .min(MIN_EVENT_RETENTION_DAYS)
       .max(MAX_EVENT_RETENTION_DAYS)
-      .default(DEFAULT_EVENT_RETENTION_DAYS),
-    sendIntervalMs: z.number().int().min(MIN_SEND_INTERVAL_MS).default(DEFAULT_SEND_INTERVAL_MS),
-    autoMigrateLegacyOpenIdentities: z.boolean().default(true),
-    reconnect: BililiveReconnectConfigSchema.prefault({}),
+      .default(DEFAULT_EVENT_RETENTION_DAYS)
+      .meta({
+        title: '事件日志保留天数',
+        description: 'bililive__event_log 历史事件自动清理保留天数',
+        unit: '天',
+        group: 'storage',
+      }),
+    sendIntervalMs: z
+      .number()
+      .int()
+      .min(MIN_SEND_INTERVAL_MS)
+      .default(DEFAULT_SEND_INTERVAL_MS)
+      .meta({
+        title: '弹幕发送最小节流间隔',
+        description: '防止高频发弹幕触发 B 站风控的最小发送间隔',
+        unit: 'ms',
+        group: 'storage',
+      }),
+    autoMigrateLegacyOpenIdentities: z.boolean().default(true).meta({
+      title: '自动迁移历史 open_id 身份绑定',
+      description: '检测到旧版 OpenID 身份记录时自动向统一用户体系平滑迁移',
+      group: 'advanced',
+      advanced: true,
+    }),
+    reconnect: BililiveReconnectConfigSchema.prefault({}).meta({
+      title: '断线重连退避策略',
+      group: 'advanced',
+      advanced: true,
+    }),
   })
   .strict()
+  .meta({
+    title: 'B 站直播三模适配器配置',
+    description:
+      '支持 B 站开放平台 (open)、混合 (hybrid) 与 Web 三模接入直播间弹幕/礼物/舰长/SC 事件',
+    uiGroups: [
+      { id: 'rooms', title: '直播间配置', description: '管理要接入的 B 站直播间与凭证' },
+      { id: 'storage', title: '节流与数据留存', description: '发弹幕节流间隔与事件日志保留周期' },
+      {
+        id: 'advanced',
+        title: '重连与身份迁移',
+        description: '断线指数退避与历史身份兼容',
+        collapsed: true,
+      },
+    ],
+  })
 
 /** Validated plugin configuration type inferred from {@link BililivePluginConfig}. */
 export type BililivePluginConfig = z.infer<typeof BililivePluginConfig>
