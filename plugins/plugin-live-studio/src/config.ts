@@ -700,6 +700,19 @@ export interface WebuiExplorerTableRegistrationSeam {
   readonly defaultSortDirection?: 'asc' | 'desc'
 }
 
+/** Structural nav-page descriptor matching `WebuiService.registerNavPage(spec)`. */
+export interface WebuiNavPageRegistrationSeam {
+  readonly id: string
+  readonly pluginId: string
+  readonly targetPlugin?: string
+  readonly targetTab?: string
+  readonly title: string
+  readonly icon?: string
+  readonly order?: number
+  readonly section?: 'workspace' | 'plugins' | 'system' | 'extensions'
+  readonly builtinRoute?: string
+}
+
 /** Structural seam matching `ctx.webui` (`WebuiService`). */
 export interface WebuiServiceSeam {
   registerPublicApp?(
@@ -708,15 +721,7 @@ export interface WebuiServiceSeam {
     options?: WebuiPublicAppOptionsSeam,
   ): Disposable
   registerSlot?(slot: WebuiSlotRegistrationSeam): Disposable
-  registerNavPage?(spec: {
-    readonly id: string
-    readonly pluginId: string
-    readonly title: string
-    readonly icon?: string
-    readonly order?: number
-    readonly section?: 'workspace' | 'plugins' | 'system'
-    readonly builtinRoute?: string
-  }): Disposable
+  registerNavPage?(spec: WebuiNavPageRegistrationSeam): Disposable
   registerMcpApp?(app: WebuiMcpAppRegistrationSeam): Disposable
   registerRpc?<TInput, TOutput>(spec: WebuiRpcMethodSpecSeam<TInput, TOutput>): Disposable
   registerExplorerTable?(registration: WebuiExplorerTableRegistrationSeam): Disposable

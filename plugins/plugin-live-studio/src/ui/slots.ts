@@ -9,8 +9,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable } from '@elysia-ai/kernel'
 import {
+  LIVE_STUDIO_PACKAGE_NAME,
   LIVE_STUDIO_PLUGIN_ID,
   type WebuiMcpAppRegistrationSeam,
+  type WebuiNavPageRegistrationSeam,
   type WebuiServiceSeam,
   type WebuiSlotRegistrationSeam,
 } from '../config.ts'
@@ -18,9 +20,29 @@ import {
 /** Target SlotCore anchor hosting the 5 borderless live-streaming workspaces. */
 export const STUDIO_WORKSPACES_TARGET_SLOT = 'studio.workspaces' as const
 
+const HASH_ALGORITHM = 'sha256'
+const HASH_PREFIX = 'sha256-'
 const HASH_PREFIX_LENGTH = 16
 const ASSETS_DIRNAME = 'assets'
+const DECK_ENTRY_RELATIVE_PATH = path.join('deck', 'index.html')
 const MCP_APP_BUNDLE_MODE_ESM = 'esm' as const
+const STUDIO_NAV_PAGE_REGISTRATION: WebuiNavPageRegistrationSeam = Object.freeze({
+  id: 'live-studio',
+  pluginId: LIVE_STUDIO_PACKAGE_NAME,
+  targetPlugin: LIVE_STUDIO_PACKAGE_NAME,
+  title: '直播导播台',
+  icon: 'radio',
+  order: 50,
+  section: 'workspace',
+})
+
+function createCombinedDisposable(disposers: Disposable[]): Disposable {
+  return () => {
+    for (const dispose of disposers.splice(0).reverse()) {
+      dispose()
+    }
+  }
+}
 
 /**
  * Extended metadata describing one borderless Studio workspace panel.
@@ -182,16 +204,14 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
  */
 export function resolveStudioAssetsDir(): string {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
-  const candidates = [
-    path.resolve(moduleDir, '..', ASSETS_DIRNAME),
-    path.resolve(moduleDir, '..', '..', ASSETS_DIRNAME),
-  ]
+  const primaryCandidate = path.resolve(moduleDir, '..', ASSETS_DIRNAME)
+  const candidates = [primaryCandidate, path.resolve(moduleDir, '..', '..', ASSETS_DIRNAME)]
   for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'deck', 'index.html'))) {
+    if (fs.existsSync(path.join(candidate, DECK_ENTRY_RELATIVE_PATH))) {
       return candidate
     }
   }
-  return candidates[0] ?? path.resolve(moduleDir, ASSETS_DIRNAME)
+  return primaryCandidate
 }
 
 /**
@@ -202,11 +222,11 @@ export function resolveStudioAssetsDir(): string {
  * @returns Stable 16-char hex digest prefixed with `sha256-`.
  */
 export function computeStudioSlotAssetHash(descriptor: StudioWorkspaceDescriptor): string {
-  const digest = createHash('sha256')
+  const digest = createHash(HASH_ALGORITHM)
     .update(JSON.stringify(descriptor), 'utf8')
     .digest('hex')
     .slice(0, HASH_PREFIX_LENGTH)
-  return `sha256-${digest}`
+  return `${HASH_PREFIX}${digest}`
 }
 
 /**
@@ -272,23 +292,9 @@ export function registerStudioWorkspaceSlots(webui: WebuiServiceSeam): Disposabl
     }
   }
   if (typeof webui.registerNavPage === 'function') {
-    disposers.push(
-      webui.registerNavPage({
-        id: 'live-studio',
-        pluginId: LIVE_STUDIO_PLUGIN_ID,
-        title: '直播导播台',
-        icon: 'radio',
-        order: 50,
-        section: 'workspace',
-        builtinRoute: 'extensions',
-      }),
-    )
+    disposers.push(webui.registerNavPage(STUDIO_NAV_PAGE_REGISTRATION))
   }
-  return () => {
-    for (const dispose of disposers.splice(0).reverse()) {
-      dispose()
-    }
-  }
+  return createCombinedDisposable(disposers)
 }
 
 /**
@@ -306,9 +312,5 @@ export function registerStudioMcpApps(webui: WebuiServiceSeam, assetDir?: string
   const disposers = buildStudioMcpAppRegistrations(assetDir).map((app) =>
     registerMcpApp.call(webui, app),
   )
-  return () => {
-    for (const dispose of disposers.splice(0).reverse()) {
-      dispose()
-    }
-  }
+  return createCombinedDisposable(disposers)
 }
