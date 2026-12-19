@@ -90,9 +90,9 @@ flowchart LR
 3. 主播在导播台可随时一键吊销/轮换任意 Overlay 令牌；服务端同时运行周期性过期清扫（`sweepExpiredConnections()`），对已吊销或到期的活跃连接立刻以 **WS `4001`** 或 **SSE `event: revoked`** 主动踢线，客户端检测到 `401`/`403` 时立即停止重连循环；
 4. Mode B MCP Apps 沙箱桥接脚本（`bridge.js`）严格校验初始化移交的唯一 `MessagePort` 与白名单 RPC，拒绝任何未受权跨帧消息。
 
-### 3.4 React 19 无卡片 Studio 导播台扩展（5 大 Mode B MCP Apps 与 `allowedRpcs` 矩阵）
+### 3.4 React 19 无卡片 Studio 导播台扩展（内聚于专属插件工作台的 5 大 Mode B MCP Apps）
 
-遵循全仓统一的 **React 19 + Tailwind CSS v4 + Base UI/Radix + `motion/react`** 现代无卡片 Studio 设计语言（详见 442-frontend-and-extensions.md (`Elysia-AI/docs/40-modules/webui/442-frontend-and-extensions.md`)），本插件通过 `ctx.webui.registerSlot` 与 `ctx.webui.registerMcpApp`（`targetSlot: 'studio.workspaces'`，`bundleMode: 'esm'`，`src/ui/slots.ts`）为控制台注入 5 个沉浸式沙箱工作区，并按最小权限声明每个工作区的 `allowedRpcs` 白名单：
+遵循全仓统一的 **React 19 + Tailwind CSS v4 + Base UI/Radix + `motion/react`** 现代无卡片 Studio 设计语言（详见 442-frontend-and-extensions.md (`Elysia-AI/docs/40-modules/webui/442-frontend-and-extensions.md`)），本插件通过 `ctx.webui.registerNavPage`（声明 `targetPlugin: '@elysia-ai/plugin-live-studio'`，彻底告别跳转到通用 MCP 扩展工作区 `/extensions` 的割裂体验）、`ctx.webui.registerSlot` 与 `ctx.webui.registerMcpApp`（`targetSlot: 'studio.workspaces'`，`bundleMode: 'esm'`，`src/ui/slots.ts`），将 5 个沉浸式沙箱工作区直接作为内嵌标签页挂载在本插件专属工作台路由 **`/plugin/%40elysia-ai%2Fplugin-live-studio`** 内（与顶栏默认的 `插件配置` 及 `生效范围与过滤` 同页并列），并按最小权限声明每个工作区的 `allowedRpcs` 白名单：
 
 | Slot ID / MCP App ID | 顺序 | 工作区定位 | 白名单 `allowedRpcs`（对齐 `src/ui/slots.ts`） |
 |---|---|---|---|
