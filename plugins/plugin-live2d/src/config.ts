@@ -170,14 +170,14 @@ export const Live2dStageConfig = z
   .object({
     windX: z.number().finite().default(0).meta({
       title: '舞台水平风力 (windX)',
-      description: '控制头发与饰品随风摆动的横向力度',
+      description: '控制头发与饰品随风摆动的幅度',
     }),
     bgMode: z
       .enum([Live2dBgMode.TRANSPARENT, Live2dBgMode.COLOR, Live2dBgMode.IMAGE])
       .default(Live2dBgMode.TRANSPARENT)
       .meta({
         title: '舞台背景模式',
-        description: 'OBS 推流推荐透明背景 (transparent)；也可选择纯色或背景图',
+        description: 'OBS 推流建议选透明背景 (transparent)',
         widget: 'segmented',
       }),
     bgColor: z
@@ -205,7 +205,7 @@ export const Live2dStageConfig = z
       .default('')
       .meta({
         title: '背景图片相对路径',
-        description: '位于 stageBackgroundDir 白名单目录内的背景图片文件',
+        description: '填写舞台背景图目录内的图片相对路径',
         visibleWhen: { field: 'stage.bgMode', op: 'eq', value: Live2dBgMode.IMAGE },
       }),
     fpsOverlay: z.boolean().default(false).meta({
@@ -296,14 +296,14 @@ export const Live2dPluginConfig = z
       .default(DEFAULT_LIVE2D_PORT)
       .meta({
         title: '独立 WebGL 监听端口',
-        description: '仅当未挂载 WebUI 时作为独立 OBS Browser Source 端口使用',
+        description: '未开启 WebUI 时作为独立 OBS 浏览器源端口使用',
         group: 'server',
         visibleWhen: { field: 'standaloneEnabled', op: 'eq', value: true },
       }),
     /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
     standaloneEnabled: z.boolean().default(true).meta({
-      title: '启用独立 WebGL 兜底服务',
-      description: '无 WebUI 环境下自动启动本机 WebGL 渲染服务器',
+      title: '启用独立 WebGL 服务',
+      description: '未挂载 WebUI 时自动启动本地渲染服务',
       group: 'server',
     }),
     /** Optional access token for `/public/plugin-live2d` and standalone WebGL views. */
@@ -317,7 +317,7 @@ export const Live2dPluginConfig = z
     /** Whitelisted root directory containing untrusted `.model3.json` model packages. */
     modelsDir: z.string().default(DEFAULT_MODELS_DIR).meta({
       title: 'Live2D 模型根目录',
-      description: '存放 .model3.json 模型包的白名单目录',
+      description: '存放 .model3.json 模型包的目录',
       group: 'model',
     }),
     /** Whitelisted root directory containing stage background image files. */
@@ -329,13 +329,13 @@ export const Live2dPluginConfig = z
     /** Optional user-provided directory containing `live2dcubismcore.min.js` (never committed to repo). */
     sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR).meta({
       title: 'Cubism Core SDK 目录',
-      description: '放入用户自备的 live2dcubismcore.min.js 后自动启用完整 WebGL2 Cubism 渲染',
+      description: '放入自备的 live2dcubismcore.min.js 后启用完整 Live2D 渲染',
       group: 'model',
     }),
     /** Relative path to the active `.model3.json` under `modelsDir`. */
     activeModelPath: z.string().default('').meta({
       title: '当前激活模型路径',
-      description: '相对于 modelsDir 的 .model3.json 文件路径',
+      description: '相对于模型根目录的 .model3.json 文件路径',
       placeholder: 'elysia/elysia.model3.json',
       group: 'model',
     }),
@@ -348,7 +348,7 @@ export const Live2dPluginConfig = z
     /** Whether 30Hz `ctx.audio` voice levels drive `live2d.lipSync`. */
     lipSyncEnabled: z.boolean().default(true).meta({
       title: '启用语音口型同步 (Lip-Sync)',
-      description: '实时订阅 30Hz 音频电平驱动模型嘴部开合',
+      description: '根据语音音量实时驱动模型嘴部开合',
       group: 'stage',
     }),
     /** Linear gain multiplier applied to incoming `voice` audio amplitude (`0.2..4`). */
@@ -381,29 +381,25 @@ export const Live2dPluginConfig = z
     /** Locks interactive pointer drag and wheel zoom in the WebGL2 viewport when `true`. */
     interactionLocked: z.boolean().default(false).meta({
       title: '锁定视口拖拽与缩放',
-      description: '在 OBS 直播推流时建议锁定以防误触移动模型位置',
+      description: 'OBS 推流时建议开启，防止误触移动模型位置',
       group: 'stage',
     }),
   })
   .strict()
   .meta({
     title: 'WebGL Live2D 形象渲染配置',
-    description: '配置跨平台 WebGL2 Live2D 模型路径、Cubism SDK、30Hz 口型同步与舞台背景',
     uiGroups: [
       {
         id: 'model',
         title: '模型与 SDK 目录',
-        description: '指定模型根目录、激活模型与自备 Cubism Core SDK',
       },
       {
         id: 'stage',
         title: '舞台、变换与口型同步',
-        description: '口型灵敏度、位置缩放与舞台背景设置',
       },
       {
         id: 'server',
         title: 'WebGL 服务与安全令牌',
-        description: '独立监听端口与视图访问令牌',
         collapsed: true,
       },
     ],

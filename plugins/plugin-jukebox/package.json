@@ -27,7 +27,7 @@
     "manifestVersion": 1,
     "kind": "service",
     "displayName": "多音源点歌台",
-    "description": "六音源点歌台，支持观众限额冷却、舰长/SC 插队、双重黑名单、空闲歌单轮播与 Now-Playing 原子导出",
+    "description": "支持 6 个音乐来源的点歌台，包含观众限额冷却、舰长与 SC 插队、黑名单、空闲歌单和当前曲目导出",
     "category": "streaming",
     "minEngineVersion": ">=0.1.0",
     "ownedTables": [

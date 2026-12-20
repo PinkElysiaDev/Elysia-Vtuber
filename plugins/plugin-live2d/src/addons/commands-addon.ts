@@ -104,7 +104,7 @@ function registerModelCommand(commands: CommandService, live2d: Live2dServiceApi
   return commands.register({
     name: 'live2d model',
     aliases: ['切换模型'],
-    description: '列出或切换白名单目录下的 Live2D 模型',
+    description: '列出或切换模型目录下的 Live2D 模型',
     args: ModelArgsSchema,
     requiredCapabilities: [LIVE2D_MANAGE_CAPABILITY],
     defaultTier: ADMIN_DEFAULT_TIER,

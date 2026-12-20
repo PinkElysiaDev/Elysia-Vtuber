@@ -198,7 +198,7 @@ export const AudioDuckingConfigSchema = z
     /** Whether Auto-Ducking attenuates `music` while `voice` plays (defaults to `true`). */
     enabled: z.boolean().default(true).meta({
       title: '启用自动语音闪避 (Auto-Ducking)',
-      description: '当 voice 语音播报时自动压低 music 音乐音量，播报结束后平滑恢复',
+      description: '人声播报时自动压低背景音乐音量，结束后平滑恢复',
     }),
     /** Target `music` multiplier while ducked, within `[0.05, 1]` (defaults to `0.3`). */
     ratio: z
@@ -208,7 +208,7 @@ export const AudioDuckingConfigSchema = z
       .default(DEFAULT_DUCKING_RATIO)
       .meta({
         title: '闪避衰减比例',
-        description: '说话时背景音乐保留的音量倍率（默认 0.3 即压低至 30%）',
+        description: '说话时背景音乐保留的音量比例（例如 0.3 表示压低到 30%）',
         widget: 'slider',
         visibleWhen: { field: 'ducking.enabled', op: 'eq', value: true },
       }),
@@ -221,7 +221,7 @@ export const AudioDuckingConfigSchema = z
       .default(DEFAULT_DUCKING_RELEASE_DELAY_MS)
       .meta({
         title: '恢复延迟时长',
-        description: '语音停止后延迟恢复背景音量的平滑等待时长',
+        description: '语音停下后等待多久再恢复背景音乐音量',
         unit: 'ms',
         visibleWhen: { field: 'ducking.enabled', op: 'eq', value: true },
       }),
@@ -244,8 +244,8 @@ export const AudioPluginConfig = z
       .enum([AudioExecutorMode.MANAGED, AudioExecutorMode.ATTACH])
       .default(AudioExecutorMode.MANAGED)
       .meta({
-        title: '音频执行器托管模式',
-        description: 'managed 由插件自动拉起并守护原生执行器；attach 连接外部已启动实例',
+        title: '音频执行器运行方式',
+        description: 'managed 会自动启动并重启音频程序；attach 用于连接已运行的程序',
         widget: 'segmented',
         group: 'executor',
       }),
@@ -255,7 +255,7 @@ export const AudioPluginConfig = z
       .default('')
       .meta({
         title: '原生执行器二进制路径',
-        description: '留空时自动定位内置编译产物',
+        description: '留空时自动查找内置程序',
         group: 'executor',
         visibleWhen: { field: 'mode', op: 'eq', value: AudioExecutorMode.MANAGED },
       }),
@@ -268,7 +268,7 @@ export const AudioPluginConfig = z
       .default(DEFAULT_EXECUTOR_PORT)
       .meta({
         title: '本机控制端口',
-        description: '音频执行器本机回环通信端口（0 表示动态分配）',
+        description: '音频程序本地通信端口，填 0 表示自动分配',
         group: 'executor',
       }),
     /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
@@ -282,7 +282,7 @@ export const AudioPluginConfig = z
     /** Preferred audio output device identifier (`""` uses the OS default device). */
     deviceId: z.string().default('').meta({
       title: '音频输出设备 ID',
-      description: '留空使用操作系统默认音频输出设备（如虚拟声卡名称）',
+      description: '留空使用系统默认输出设备',
       group: 'mixer',
     }),
     /** Initial `music` bus volume in `[0, 100]` (defaults to `70`). */
@@ -320,8 +320,7 @@ export const AudioPluginConfig = z
       .array(z.string().min(1))
       .default([...DEFAULT_ALLOWED_FILE_ROOTS])
       .meta({
-        title: '允许播放的本地目录白名单',
-        description: '限制 file:// 本地音频只允许从白名单目录内读取',
+        title: '允许读取的本地音频目录',
         group: 'advanced',
         advanced: true,
       }),
@@ -330,8 +329,8 @@ export const AudioPluginConfig = z
      * without an OS AAC/MP4 decoder (e.g. Linux) or for `.opus` streams (`""` disables CLI fallback).
      */
     ffmpegPath: z.string().default('').meta({
-      title: '可选 FFmpeg 兜底路径',
-      description: '用于 Linux 或 .opus 流的 WAV 转码兜底（留空禁用 CLI 兜底）',
+      title: '可选 FFmpeg 转码路径',
+      description: '用于转码系统不支持的音频格式（如 .opus），留空则不使用',
       group: 'advanced',
       advanced: true,
     }),
@@ -339,18 +338,15 @@ export const AudioPluginConfig = z
   .strict()
   .meta({
     title: '双总线音频播放器配置',
-    description: '配置原生音频执行器、music/voice 双通道初始音量、自动语音闪避与解码安全路径',
     uiGroups: [
       {
         id: 'mixer',
         title: '音量与语音闪避',
-        description: '输出设备、双总线初始音量与 Auto-Ducking',
       },
-      { id: 'executor', title: '原生执行器连接', description: '托管模式、端口与鉴权令牌' },
+      { id: 'executor', title: '音频程序连接' },
       {
         id: 'advanced',
-        title: '本地目录白名单与解码',
-        description: '本地文件安全边界与 FFmpeg 兜底',
+        title: '允许读取的目录与转码',
         collapsed: true,
       },
     ],

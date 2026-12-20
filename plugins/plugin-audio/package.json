@@ -27,7 +27,7 @@
     "manifestVersion": 1,
     "kind": "service",
     "displayName": "双总线音频播放器",
-    "description": "托管原生双通道音频执行器，提供 music/voice 隔离总线、自动语音闪避与 30Hz 实时电平流",
+    "description": "分离背景音乐 (music) 与人声 (voice) 双通道播放，支持说话时自动压低背景音乐",
     "category": "media",
     "minEngineVersion": ">=0.1.0",
     "services": {

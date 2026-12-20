@@ -28,7 +28,7 @@
     "manifestVersion": 1,
     "kind": "service",
     "displayName": "直播间认知编排与导播台",
-    "description": "零 Token 即时规则引擎、高密度弹幕自适应攒批、三通道同步表达、OBS 只读叠加层与 Studio 导播工作区",
+    "description": "无需 AI 即可触发的即时规则、弹幕合并批处理、多通道同步输出、OBS 只读叠加层与导播工作区",
     "category": "streaming",
     "minEngineVersion": ">=0.1.0",
     "ownedTables": [

@@ -182,7 +182,7 @@ export const OpenCredentialsSchema = z
     }),
     appId: z.number().int().positive().meta({
       title: '开放平台项目 App ID',
-      description: 'B 站直播开放平台创建的互动玩法项目 ID',
+      description: '在 B 站直播开放平台创建的互动玩法项目 ID',
     }),
     identityCode: z.string().min(1).meta({
       title: '主播身份码 (Identity Code)',
@@ -203,7 +203,7 @@ export const WebCredentialsSchema = z
   .object({
     webCookie: z.string().min(1).meta({
       title: 'Web 登录 Cookie',
-      description: '用于发送弹幕或 Web 模式鉴权的 B 站 Cookie',
+      description: '用于发送弹幕或网页模式鉴权',
       secret: true,
       secretKeyHint: 'bililive_web_cookie',
     }),
@@ -301,7 +301,7 @@ export const BililivePluginConfig = z
   .object({
     rooms: z.array(BililiveRoomConfig).default([]).meta({
       title: '监听直播间列表',
-      description: '可配置多个 B 站直播间，分别选择 open / hybrid / web 接入模式',
+      description: '可添加多个 B 站直播间，分别选择接入模式',
       group: 'rooms',
     }),
     eventRetentionDays: z
@@ -312,7 +312,7 @@ export const BililivePluginConfig = z
       .default(DEFAULT_EVENT_RETENTION_DAYS)
       .meta({
         title: '事件日志保留天数',
-        description: 'bililive__event_log 历史事件自动清理保留天数',
+        description: '直播事件记录的自动清理保留天数',
         unit: '天',
         group: 'storage',
       }),
@@ -323,13 +323,13 @@ export const BililivePluginConfig = z
       .default(DEFAULT_SEND_INTERVAL_MS)
       .meta({
         title: '弹幕发送最小节流间隔',
-        description: '防止高频发弹幕触发 B 站风控的最小发送间隔',
+        description: '避免高频发弹幕触发 B 站风控',
         unit: 'ms',
         group: 'storage',
       }),
     autoMigrateLegacyOpenIdentities: z.boolean().default(true).meta({
       title: '自动迁移历史 open_id 身份绑定',
-      description: '检测到旧版 OpenID 身份记录时自动向统一用户体系平滑迁移',
+      description: '检测到旧版 OpenID 身份记录时自动迁移到当前用户体系',
       group: 'advanced',
       advanced: true,
     }),
@@ -342,15 +342,12 @@ export const BililivePluginConfig = z
   .strict()
   .meta({
     title: 'B 站直播三模适配器配置',
-    description:
-      '支持 B 站开放平台 (open)、混合 (hybrid) 与 Web 三模接入直播间弹幕/礼物/舰长/SC 事件',
     uiGroups: [
-      { id: 'rooms', title: '直播间配置', description: '管理要接入的 B 站直播间与凭证' },
-      { id: 'storage', title: '节流与数据留存', description: '发弹幕节流间隔与事件日志保留周期' },
+      { id: 'rooms', title: '直播间配置' },
+      { id: 'storage', title: '节流与数据留存' },
       {
         id: 'advanced',
         title: '重连与身份迁移',
-        description: '断线指数退避与历史身份兼容',
         collapsed: true,
       },
     ],

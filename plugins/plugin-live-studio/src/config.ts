@@ -200,7 +200,7 @@ export const LiveStudioBatcherConfigSchema = z
   .object({
     enabled: z.boolean().default(true).meta({
       title: '启用高密度弹幕自适应攒批',
-      description: '将短时间内的多条弹幕合并为一次 AI 思考请求以节省 Token 并保持流畅节奏',
+      description: '把短时间内的多条弹幕合并为一次 AI 思考，减少刷屏重复回复并节省开销',
     }),
     quietMs: z
       .number()
@@ -210,7 +210,7 @@ export const LiveStudioBatcherConfigSchema = z
       .default(DEFAULT_BATCH_QUIET_MS)
       .meta({
         title: '静默触发窗口',
-        description: '无新弹幕到达该时长后立即提交当前批次',
+        description: '超过这段时间没有新弹幕时，立即提交当前批次',
         unit: 'ms',
         visibleWhen: { field: 'batcher.enabled', op: 'eq', value: true },
       }),
@@ -299,7 +299,7 @@ export const LiveStudioOutputConfigSchema = z
       }),
   })
   .strict()
-  .meta({ title: '三通道同步表达' })
+  .meta({ title: '四通道同步输出' })
 
 /**
  * Synchronous Zod v4 schema for live persona and model override settings.
@@ -311,17 +311,17 @@ export const LiveStudioPersonaConfigSchema = z
       .default('')
       .meta({
         title: '直播专用模型覆盖',
-        description: '留空使用 Agent 默认模型；可从已配置的模型提供方下拉选择',
+        description: '留空则使用默认模型',
         optionsSource: { rpc: 'llm/listModels', labelField: 'displayName', valueField: 'id' },
       }),
     systemPromptOverride: z.string().default('').meta({
       title: '直播间专属人设 Prompt 覆盖',
-      description: '填写后将追加/覆盖直播互动时的角色口吻指令',
+      description: '填写后将追加或覆盖直播互动时的角色口吻要求',
       widget: 'textarea',
     }),
     ttsChannelOverride: z.string().nullable().default(null).meta({
       title: '直播专用 TTS 通道覆盖',
-      description: '留空（null）跟随 TTS 插件默认激活通道',
+      description: '留空则使用 TTS 插件的默认通道',
     }),
   })
   .strict()
@@ -340,22 +340,18 @@ export const LiveStudioPluginConfig = z
   .strict()
   .meta({
     title: '直播间认知编排与导播台配置',
-    description: '配置高密度弹幕攒批策略、弹幕/语音/Live2D/字幕三通道同步输出及直播专属模型人设',
     uiGroups: [
       {
         id: 'persona',
         title: '直播人设与模型',
-        description: '指定直播专用大模型、人设提示词与语音通道',
       },
       {
         id: 'output',
-        title: '三通道同步输出',
-        description: '控制弹幕、TTS 语音、Live2D 与 OBS 字幕联动开关',
+        title: '四通道同步输出',
       },
       {
         id: 'batcher',
         title: '弹幕攒批调度',
-        description: '控制高频弹幕合并窗口与限流间隔',
         collapsed: true,
       },
     ],

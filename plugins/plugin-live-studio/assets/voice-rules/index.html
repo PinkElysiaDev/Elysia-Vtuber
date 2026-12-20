@@ -10,8 +10,8 @@
   <main class="studio-page">
     <header class="studio-header">
       <div>
-        <h1 class="studio-title">TTS 通道与零 Token 即时规则（Voice &amp; Rules）</h1>
-        <p class="studio-subtitle">TTS 多通道试听、播放控制与零 LLM 延迟即时规则配置</p>
+        <h1 class="studio-title">TTS 通道与即时规则（Voice &amp; Rules）</h1>
+        <p class="studio-subtitle">试听语音通道，并配置无需 AI、即时触发的自动回复规则</p>
       </div>
       <div class="studio-row">
         <button id="btn-refresh" type="button">刷新规则与通道</button>
@@ -42,7 +42,7 @@
       </section>
 
       <section class="studio-section">
-        <h2>新建零 Token 即时规则</h2>
+        <h2>新建即时规则</h2>
         <div class="studio-row">
           <div class="studio-field">
             <label for="rule-name">规则名称</label>
@@ -86,7 +86,7 @@
         <div class="studio-row">
           <label class="studio-checkbox">
             <input id="rule-stop" type="checkbox" checked>
-            命中后阻断 LLM (stopPropagation)
+            命中后不再交给 AI 回复
           </label>
           <button id="btn-save-rule" type="button" class="primary">保存规则</button>
         </div>

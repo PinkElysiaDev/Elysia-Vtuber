@@ -27,7 +27,7 @@
     "manifestVersion": 1,
     "kind": "adapter",
     "displayName": "B 站直播三模适配器",
-    "description": "B 站直播开放平台（open）、混合（hybrid）与 Web 三模协议适配器",
+    "description": "接入 B 站直播间，支持开放平台 (open)、混合 (hybrid) 与网页 (web) 三种连接方式",
     "category": "adapter",
     "minEngineVersion": ">=0.1.0",
     "ownedTables": [

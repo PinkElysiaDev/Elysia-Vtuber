@@ -31,7 +31,7 @@ function renderRules(rules) {
   if (!rulesList) return
   if (!Array.isArray(rules) || rules.length === 0) {
     rulesList.replaceChildren(
-      createElement('li', { className: 'studio-list-item', text: '暂无零 Token 即时规则' }),
+      createElement('li', { className: 'studio-list-item', text: '暂无即时规则' }),
     )
     return
   }
@@ -42,7 +42,7 @@ function renderRules(rules) {
       }),
       createElement('div', {
         className: 'studio-mono',
-        text: `priority=${String(rule.priority ?? 100)} · stop=${String(rule.actions?.stopPropagation === true)} · 弹幕=${String(rule.actions?.danmakuTemplate || '-')}`,
+        text: `优先级=${String(rule.priority ?? 100)} · 阻断 AI=${rule.actions?.stopPropagation === true ? '是' : '否'} · 弹幕=${String(rule.actions?.danmakuTemplate || '-')}`,
       }),
     ])
     const delBtn = createElement('button', { type: 'button', className: 'danger', text: '删除' })
