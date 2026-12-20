@@ -78,8 +78,14 @@ const ALL_DEPENDENCY_FIELDS = [
 
 const WORKSPACE_SCOPE = '@elysia-ai/'
 const KERNEL_PACKAGE = '@elysia-ai/kernel'
+const MAHESHVARA_PACKAGE = '@elysia-ai/maheshvara'
 const DATABASE_PACKAGE = '@elysia-ai/database'
 const PROTOCOL_PACKAGE = '@elysia-ai/protocol'
+const PROTOCOL_OPENAI_PACKAGE = '@elysia-ai/protocol-openai'
+const PROTOCOL_RESPONSES_PACKAGE = '@elysia-ai/protocol-responses'
+const PROTOCOL_ANTHROPIC_PACKAGE = '@elysia-ai/protocol-anthropic'
+const PROTOCOL_GEMINI_PACKAGE = '@elysia-ai/protocol-gemini'
+const PROTOCOL_CUSTOM_PACKAGE = '@elysia-ai/protocol-custom'
 const RUNTIME_PACKAGE = '@elysia-ai/runtime'
 const AGENT_PACKAGE = '@elysia-ai/agent'
 const BOT_AGENT_PACKAGE = '@elysia-ai/bot-agent'
@@ -90,6 +96,7 @@ const PLUGIN_RUNTIME_PACKAGE = '@elysia-ai/plugin-runtime'
 const PLUGIN_AGENT_PACKAGE = '@elysia-ai/plugin-agent'
 const PLUGIN_BOT_AGENT_PACKAGE = '@elysia-ai/plugin-bot-agent'
 const PLUGIN_WEBUI_PACKAGE = '@elysia-ai/plugin-webui'
+const CLI_PACKAGE = '@elysia-ai/cli'
 const STARTER_PACKAGE = '@elysia-ai/starter'
 const ADAPTER_BILILIVE_PACKAGE = '@elysia-ai/plugin-adapter-bililive'
 const PLUGIN_JUKEBOX_PACKAGE = '@elysia-ai/plugin-jukebox'
@@ -102,6 +109,14 @@ const CORDIS_EXACT_VERSION = '4.0.0-rc.12'
 
 const AGENT_FORBIDDEN_TARGETS = new Set([PROTOCOL_PACKAGE, RUNTIME_PACKAGE])
 const PLUGIN_FORBIDDEN_TARGETS = new Set([WEBUI_PACKAGE, WEBUI_CLIENT_PACKAGE])
+const STANDALONE_PROTOCOL_PACKAGES = new Set([
+  MAHESHVARA_PACKAGE,
+  PROTOCOL_OPENAI_PACKAGE,
+  PROTOCOL_RESPONSES_PACKAGE,
+  PROTOCOL_ANTHROPIC_PACKAGE,
+  PROTOCOL_GEMINI_PACKAGE,
+  PROTOCOL_CUSTOM_PACKAGE,
+])
 const PRIVATE_SUBPATH_PREFIXES = [RAW_SRC_PREFIX, './dist/', './test/']
 const PRIVATE_WORKSPACE_RELATIVE_PATTERN =
   /^(?:packages|plugins|apps)\/[^/]+\/(?:src|dist|test)(?:\/|$)/
@@ -109,9 +124,15 @@ const TEST_PATH_PATTERN = /(?:^|\/)(?:test|__tests__)\//
 
 const CORE_PACKAGE_LAYERS = new Map([
   [KERNEL_PACKAGE, 0],
+  [MAHESHVARA_PACKAGE, 0],
   [DATABASE_PACKAGE, 1],
   [PLUGIN_DATABASE_PACKAGE, 1],
   [PROTOCOL_PACKAGE, 1],
+  [PROTOCOL_OPENAI_PACKAGE, 1],
+  [PROTOCOL_RESPONSES_PACKAGE, 1],
+  [PROTOCOL_ANTHROPIC_PACKAGE, 1],
+  [PROTOCOL_GEMINI_PACKAGE, 1],
+  [PROTOCOL_CUSTOM_PACKAGE, 2],
   [RUNTIME_PACKAGE, 2],
   [PLUGIN_RUNTIME_PACKAGE, 2],
   [AGENT_PACKAGE, 3],
@@ -968,6 +989,19 @@ function checkManifestBoundaryRules(pkg, relManifest, violations) {
     return
   }
 
+  if (STANDALONE_PROTOCOL_PACKAGES.has(pkg.name)) {
+    forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
+      if (!depName.startsWith(WORKSPACE_SCOPE) || STANDALONE_PROTOCOL_PACKAGES.has(depName)) return
+      addViolation(
+        violations,
+        RULE_CODES.LAYER_CYCLE,
+        relManifest,
+        `${pkg.name} is a standalone npm package and must not depend on ${depName} in ${field}`,
+      )
+    })
+    return
+  }
+
   if (pkg.name === WEBUI_PACKAGE) {
     forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
       if (depName !== DATABASE_PACKAGE) return
@@ -1032,7 +1066,8 @@ function isLayerDirectionAllowed(sourcePkg, targetPkg) {
   return (
     CORE_SYSTEM_PLUGIN_WRAPPERS.get(sourcePkg.name) === targetPkg.name ||
     (sourcePkg.name === WEBUI_PACKAGE && targetPkg.name === WEBUI_CLIENT_PACKAGE) ||
-    sourcePkg.name === STARTER_PACKAGE
+    sourcePkg.name === STARTER_PACKAGE ||
+    (sourcePkg.name === CLI_PACKAGE && targetPkg.containerDir === PLUGINS_DIR)
   )
 }
 
@@ -1096,6 +1131,14 @@ function checkPackageImportTargetRules(
       RULE_CODES.AGENT_NO_PLATFORM,
       `${relFile}:${line}`,
       `${AGENT_PACKAGE} must not import "${specifier}"`,
+    )
+  }
+  if (STANDALONE_PROTOCOL_PACKAGES.has(pkg.name) && !STANDALONE_PROTOCOL_PACKAGES.has(targetName)) {
+    addViolation(
+      violations,
+      RULE_CODES.LAYER_CYCLE,
+      `${relFile}:${line}`,
+      `${pkg.name} is a standalone npm package and must not import "${specifier}"`,
     )
   }
   if (pkg.name === WEBUI_PACKAGE && targetName === DATABASE_PACKAGE) {
