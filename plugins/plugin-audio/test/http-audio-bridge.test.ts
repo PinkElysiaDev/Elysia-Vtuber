@@ -12,7 +12,7 @@ import {
   RootChildGroup,
   SsrfErrorCode,
 } from '@elysia-ai/kernel'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type RawData, type WebSocket, WebSocketServer } from 'ws'
 import {
   AUDIO_EVENT_ENDED,
@@ -517,7 +517,7 @@ describe('HttpAudioBridge DNS-pinning SSRF guard and AudioService HTTP(S) -> fil
     expect(existsSync(bridgedWavPath)).toBe(true)
 
     await audio.stop(AudioChannel.VOICE)
-    expect(existsSync(bridgedWavPath)).toBe(false)
+    await vi.waitFor(() => expect(existsSync(bridgedWavPath)).toBe(false))
 
     // 4. Play another WAV and dispose the service -> temp file is cleaned up on dispose.
     await audio.play({
@@ -529,7 +529,7 @@ describe('HttpAudioBridge DNS-pinning SSRF guard and AudioService HTTP(S) -> fil
     expect(existsSync(disposeWavPath)).toBe(true)
 
     await audioFiber.dispose()
-    expect(existsSync(disposeWavPath)).toBe(false)
+    await vi.waitFor(() => expect(existsSync(disposeWavPath)).toBe(false))
     expect(await readdir(path.join(dir, DEFAULT_HTTP_AUDIO_CACHE_DIR))).toEqual([])
   })
 
