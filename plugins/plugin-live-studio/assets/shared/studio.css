@@ -163,11 +163,6 @@ body {
   color: var(--studio-accent-ink);
 }
 
-:focus-visible {
-  outline: none;
-  box-shadow: var(--studio-focus-ring);
-}
-
 .studio-page {
   display: flex;
   flex-direction: column;
@@ -287,21 +282,24 @@ textarea::placeholder {
   color: var(--studio-ink-faint);
 }
 
+input[type="text"]:focus,
+input[type="number"]:focus,
+select:focus,
+textarea:focus,
 input[type="text"]:focus-visible,
 input[type="number"]:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   outline: none;
-  border-color: var(--studio-accent-border);
+  border-color: var(--studio-ink-muted);
   background: var(--studio-surface);
-  box-shadow: var(--studio-focus-ring);
+  box-shadow: none;
 }
 
-input[type="text"]:hover:not(:disabled),
-input[type="number"]:hover:not(:disabled),
-select:hover:not(:disabled),
-textarea:hover:not(:disabled) {
-  border-color: var(--studio-accent-border);
+input[type="text"]:hover:not(:disabled):not(:focus),
+input[type="number"]:hover:not(:disabled):not(:focus),
+select:hover:not(:disabled):not(:focus),
+textarea:hover:not(:disabled):not(:focus) {
   background: var(--studio-surface);
 }
 
@@ -378,16 +376,19 @@ input[type="range"]:hover:not(:disabled)::-moz-range-thumb {
   transform: scale(1.1);
 }
 
+input[type="range"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 input[type="range"]:active:not(:disabled)::-webkit-slider-thumb {
   border-color: var(--studio-accent);
   transform: scale(0.98);
-  box-shadow: var(--studio-focus-ring);
 }
 
 input[type="range"]:active:not(:disabled)::-moz-range-thumb {
   border-color: var(--studio-accent);
   transform: scale(0.98);
-  box-shadow: var(--studio-focus-ring);
 }
 
 input[type="range"]:disabled {
@@ -422,6 +423,16 @@ button.danger {
   background: var(--studio-danger-soft);
   border-color: var(--studio-danger-border);
   color: var(--studio-danger);
+}
+
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 1.5px solid var(--studio-hairline-strong);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
 button:disabled {
