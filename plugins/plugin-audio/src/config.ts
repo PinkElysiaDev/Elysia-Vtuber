@@ -90,6 +90,8 @@ const FILE_PROTOCOL = 'file:'
 const LOCALHOST_HOSTNAME = 'localhost'
 const NULL_BYTE_CHAR = '\0'
 const ENCODED_NULL_BYTE_PATTERN = /%00/i
+const MANAGED_EXECUTABLE_REQUIRED_ERROR = '托管启动模式需要填写原生音频程序路径（executablePath）'
+const ATTACH_PORT_REQUIRED_ERROR = '外部连接模式需要填写大于 0 的端口号'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
@@ -356,14 +358,14 @@ export const AudioPluginConfig = z
       ctx.addIssue({
         code: 'custom',
         path: ['executablePath'],
-        message: 'Managed audio mode requires a non-empty executablePath',
+        message: MANAGED_EXECUTABLE_REQUIRED_ERROR,
       })
     }
     if (value.mode === AudioExecutorMode.ATTACH && value.port === DYNAMIC_EXECUTOR_PORT) {
       ctx.addIssue({
         code: 'custom',
         path: ['port'],
-        message: 'Attach audio mode requires a concrete port greater than 0',
+        message: ATTACH_PORT_REQUIRED_ERROR,
       })
     }
   })

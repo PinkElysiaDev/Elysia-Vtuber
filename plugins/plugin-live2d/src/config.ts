@@ -85,6 +85,7 @@ export const LIVE2D_EVENT_MODEL_LOADED = 'live2d/model-loaded' as const
 /** Exact Cordis event name emitted when an unlocked viewer reports a user-driven stage/transform change. */
 export const LIVE2D_EVENT_STAGE_CHANGED = 'live2d/stage-changed' as const
 
+const BG_COLOR_ERROR_MESSAGE = '背景颜色必须为 #RRGGBB 六位十六进制格式'
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
@@ -182,7 +183,7 @@ export const Live2dStageConfig = z
       }),
     bgColor: z
       .string()
-      .regex(HEX_COLOR_PATTERN)
+      .regex(HEX_COLOR_PATTERN, BG_COLOR_ERROR_MESSAGE)
       .default(DEFAULT_BG_COLOR)
       .meta({
         title: '纯色背景色值',
@@ -247,8 +248,8 @@ export type Live2dTransformConfig = z.infer<typeof Live2dTransformConfig>
  */
 export const Live2dEmotionMappingSchema = z
   .object({
-    expression: z.string().min(1).optional(),
-    motion: z.string().min(1).optional(),
+    expression: z.string().min(1).optional().meta({ title: '表情名称' }),
+    motion: z.string().min(1).optional().meta({ title: '动作组名称' }),
   })
   .strict()
 
@@ -260,10 +261,12 @@ export type Live2dEmotionMapping = z.infer<typeof Live2dEmotionMappingSchema>
  */
 export const Live2dExtraAssetConfigSchema = z
   .object({
-    type: z.enum([Live2dExtraAssetType.EXPRESSION, Live2dExtraAssetType.MOTION]),
-    file: z.string().min(1),
-    name: z.string().min(1).optional(),
-    group: z.string().min(1).optional(),
+    type: z
+      .enum([Live2dExtraAssetType.EXPRESSION, Live2dExtraAssetType.MOTION])
+      .meta({ title: '资源类型' }),
+    file: z.string().min(1).meta({ title: '文件路径' }),
+    name: z.string().min(1).optional().meta({ title: '名称' }),
+    group: z.string().min(1).optional().meta({ title: '动作分组' }),
   })
   .strict()
 

@@ -118,6 +118,7 @@ const WEBUI_RPC_NAMESPACE = 'jukebox'
 const WEBUI_ACCESS_OBSERVER = 'observer' as const
 const WEBUI_ACCESS_OWNER = 'owner' as const
 const SUPERCHAT_REQUEST_PATTERN = /^\/?点歌[\s:：]+(.+)$/
+const PLAYLIST_ITEM_INPUT_REQUIRED_ERROR = '请提供搜索关键词或曲目信息'
 
 const JUKEBOX_EXPLORER_TABLES = Object.freeze([
   { table: 'jukebox__queue', defaultSortColumn: 'position', defaultSortDirection: 'asc' },
@@ -242,7 +243,7 @@ const AddPlaylistItemRpcInputSchema = z
   })
   .strict()
   .refine((value) => value.query !== undefined || value.track !== undefined, {
-    message: 'Either query or track must be provided',
+    message: PLAYLIST_ITEM_INPUT_REQUIRED_ERROR,
   })
 const RemovePlaylistItemRpcInputSchema = z
   .object({

@@ -70,6 +70,7 @@ const BILILIVE_MAX_TEXT_LENGTH = 30
 const BILILIVE_SAFE_CHUNK_LENGTH = 20
 const BILILIVE_RECOMMENDED_RATE_PER_SEC = 0.8
 const ROOM_ID_PATTERN = /^\d+$/
+const ROOM_ID_ERROR_MESSAGE = '直播间房号必须为正整数'
 
 /**
  * Authoritative static {@link BotCapabilities} declared by every `BililiveBot` instance.
@@ -217,9 +218,9 @@ export type WebCredentials = z.infer<typeof WebCredentialsSchema>
 /**
  * Combined Open Platform + Web cookie credentials required by `hybrid` mode.
  */
-export const HybridCredentialsSchema = OpenCredentialsSchema.extend(
-  WebCredentialsSchema.shape,
-).strict()
+export const HybridCredentialsSchema = OpenCredentialsSchema.extend(WebCredentialsSchema.shape)
+  .strict()
+  .meta({ title: '混合模式凭证（开放平台 + Web Cookie）' })
 
 /** Validated Hybrid mode credentials shape. */
 export type HybridCredentials = z.infer<typeof HybridCredentialsSchema>
@@ -234,27 +235,36 @@ export const BililiveReconnectConfigSchema = z
       .int()
       .min(MIN_RECONNECT_BASE_MS)
       .max(MAX_RECONNECT_MAX_MS)
-      .default(DEFAULT_RECONNECT_BASE_MS),
+      .default(DEFAULT_RECONNECT_BASE_MS)
+      .meta({ title: '初始重连延迟', unit: 'ms' }),
     maxDelayMs: z
       .number()
       .int()
       .min(MIN_RECONNECT_BASE_MS)
       .max(MAX_RECONNECT_MAX_MS)
-      .default(DEFAULT_RECONNECT_MAX_MS),
+      .default(DEFAULT_RECONNECT_MAX_MS)
+      .meta({ title: '最大重连延迟', unit: 'ms' }),
   })
   .strict()
 
 /** Validated reconnect backoff configuration type. */
 export type BililiveReconnectConfig = z.infer<typeof BililiveReconnectConfigSchema>
 
+const bililiveRoomIdSchema = z
+  .string()
+  .regex(ROOM_ID_PATTERN, ROOM_ID_ERROR_MESSAGE)
+  .meta({ title: '直播间房号' })
+
 const commonRoomOptionsShape = {
+  id: z.string().min(1).meta({ title: '房间配置标识' }),
   comboWindowMs: z
     .number()
     .int()
     .min(MIN_COMBO_WINDOW_MS)
     .max(MAX_COMBO_WINDOW_MS)
-    .default(DEFAULT_COMBO_WINDOW_MS),
-  keepRawPayload: z.boolean().default(false),
+    .default(DEFAULT_COMBO_WINDOW_MS)
+    .meta({ title: '礼物连击合并窗口', unit: 'ms' }),
+  keepRawPayload: z.boolean().default(false).meta({ title: '保留原始事件载荷' }),
 } as const
 
 /**
@@ -264,27 +274,28 @@ const commonRoomOptionsShape = {
 export const BililiveRoomConfig = z.discriminatedUnion('mode', [
   z
     .object({
-      id: z.string().min(1),
-      mode: z.literal(BililiveMode.OPEN),
+      mode: z.literal(BililiveMode.OPEN).meta({ title: '接入模式' }),
       credentials: OpenCredentialsSchema,
       ...commonRoomOptionsShape,
     })
     .strict(),
   z
     .object({
-      id: z.string().min(1),
-      mode: z.literal(BililiveMode.HYBRID),
-      roomId: z.string().regex(ROOM_ID_PATTERN),
+      mode: z.literal(BililiveMode.HYBRID).meta({ title: '接入模式' }),
+      roomId: bililiveRoomIdSchema,
       credentials: HybridCredentialsSchema,
       ...commonRoomOptionsShape,
     })
     .strict(),
   z
     .object({
-      id: z.string().min(1),
-      mode: z.literal(BililiveMode.WEB),
-      roomId: z.string().regex(ROOM_ID_PATTERN),
-      webCookie: z.string().optional().meta({ secret: true }),
+      mode: z.literal(BililiveMode.WEB).meta({ title: '接入模式' }),
+      roomId: bililiveRoomIdSchema,
+      webCookie: z.string().optional().meta({
+        title: 'Web 登录 Cookie',
+        secret: true,
+        secretKeyHint: 'bililive_web_cookie',
+      }),
       ...commonRoomOptionsShape,
     })
     .strict(),
@@ -312,7 +323,7 @@ export const BililivePluginConfig = z
       .default(DEFAULT_EVENT_RETENTION_DAYS)
       .meta({
         title: '事件日志保留天数',
-        description: '直播事件记录的自动清理保留天数',
+        description: '超过该天数的直播事件记录将自动清理',
         unit: '天',
         group: 'storage',
       }),

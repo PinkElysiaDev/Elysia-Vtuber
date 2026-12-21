@@ -321,11 +321,11 @@ export type JukeboxSourceSecrets = z.infer<typeof JukeboxSourceSecretsSchema>
  */
 export const JukeboxSourceEndpointsSchema = z
   .object({
-    netease: z.string().optional(),
-    qqmusic: z.string().optional(),
-    bilibili: z.string().optional(),
-    kugou: z.string().optional(),
-    kuwo: z.string().optional(),
+    netease: z.string().optional().meta({ title: '网易云音乐接口' }),
+    qqmusic: z.string().optional().meta({ title: 'QQ 音乐接口' }),
+    bilibili: z.string().optional().meta({ title: '哔哩哔哩音频接口' }),
+    kugou: z.string().optional().meta({ title: '酷狗音乐接口' }),
+    kuwo: z.string().optional().meta({ title: '酷我音乐接口' }),
   })
   .strict()
 
