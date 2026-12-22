@@ -1170,6 +1170,7 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
         }),
         {
           standaloneEnabled: false,
+          autoDownloadSdk: false,
           token: LIVE2D_EXECUTOR_TOKEN,
           lipSyncEnabled: true,
           emotionMap: {

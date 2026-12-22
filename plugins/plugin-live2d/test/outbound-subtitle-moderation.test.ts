@@ -21,6 +21,12 @@ import { createTempWorkspace } from '@elysia-ai/test-utils'
 import { describe, expect, it } from 'vitest'
 import { createLive2dPlugin, type Live2dService } from '../src/index.ts'
 
+const BLOCKED_KEYWORD = 'FORBIDDEN_SUBTITLE'
+const REPLACEMENT_TEXT = '[MASKED]'
+const MODERATION_TOKEN = 'live2d-mod-token'
+const SAMPLE_SECRET_KEY = 'sk-live1234567890abcdef'
+const SUBTITLE_DURATION_MS = 5_000
+
 describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => {
   it('redacts secrets and clears blocked subtitles via ctx.runtime.moderateOutboundText on showDisplay()', async () => {
     const workspace = await createTempWorkspace({ prefix: 'elysia-live2d-mod-' })
@@ -41,8 +47,8 @@ describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => 
               outbound: {
                 redactSecrets: true,
                 moderationAction,
-                blockedKeywords: ['FORBIDDEN_SUBTITLE'],
-                replacementText: '[MASKED]',
+                blockedKeywords: [BLOCKED_KEYWORD],
+                replacementText: REPLACEMENT_TEXT,
               },
             },
           }),
@@ -67,23 +73,25 @@ describe('plugin-live2d outbound subtitle moderation path tests (R4-N9)', () => 
       await kernel.mountRootChild(
         RootChildGroup.BUSINESS,
         createLive2dPlugin({ rootDir: workspace.rootDir }),
-        { standaloneEnabled: false, token: 'live2d-mod-token' },
+        { standaloneEnabled: false, autoDownloadSdk: false, token: MODERATION_TOKEN },
       )
 
       const live2d = kernel.root.get('live2d', true) as Live2dService
 
       await live2d.showDisplay({
-        text: 'Subtitle with sk-live1234567890abcdef and FORBIDDEN_SUBTITLE',
-        durationMs: 5_000,
+        text: `Subtitle with ${SAMPLE_SECRET_KEY} and ${BLOCKED_KEYWORD}`,
+        durationMs: SUBTITLE_DURATION_MS,
       })
       const redactedSubtitle = live2d.getWebglState().subtitle
-      expect(redactedSubtitle?.text).toBe(`Subtitle with ${VALUE_REDACTED_MARKER} and [MASKED]`)
+      expect(redactedSubtitle?.text).toBe(
+        `Subtitle with ${VALUE_REDACTED_MARKER} and ${REPLACEMENT_TEXT}`,
+      )
 
       // Switching to block mode must suppress the subtitle and clear previous subtitle state.
       moderationAction = 'block'
       await live2d.showDisplay({
-        text: 'Blocked FORBIDDEN_SUBTITLE line',
-        durationMs: 5_000,
+        text: `Blocked ${BLOCKED_KEYWORD} line`,
+        durationMs: SUBTITLE_DURATION_MS,
       })
       expect(live2d.getWebglState().subtitle).toBeNull()
     } finally {

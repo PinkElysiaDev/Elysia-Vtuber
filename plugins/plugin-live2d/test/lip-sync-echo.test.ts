@@ -71,6 +71,13 @@ const EXTERNAL_WINDOW_Y = 96
 const STAGE_WIND_X = 0.75
 const MODEL3_VERSION = 3
 const JSON_INDENT_SPACES = 2
+const WS_CLOSE_SETTLE_MS = 20
+const TEST_LIP_SYNC_GAIN = 1.8
+const TEST_DELTA_THRESHOLD = 0.02
+const SILENCE_DECAY_STEPS = 20
+const INITIAL_FRAME_TS_MS = 1_000
+const WATCHDOG_FRAME_TS_MS = 2_000
+const AUDIO_FRAME_TS_MS = 5_000
 
 const cleanupCallbacks: Array<() => Promise<void>> = []
 
@@ -210,8 +217,8 @@ async function connectWebglViewerWs(
   const wsUrl = `ws://${parsed.host}/ws`
   const frames: Live2dWebglPushFrame[] = []
   const socket = new WebSocket(wsUrl, ['elysia-live2d', `elysia-live2d.${token}`])
-  socket.on('message', (raw) => {
-    frames.push(JSON.parse(decodeRawWsFrame(raw)) as Live2dWebglPushFrame)
+  socket.on('message', (rawFrame) => {
+    frames.push(JSON.parse(decodeRawWsFrame(rawFrame)) as Live2dWebglPushFrame)
   })
   await new Promise<void>((resolve, reject) => {
     socket.once('open', () => resolve())
@@ -223,15 +230,137 @@ async function connectWebglViewerWs(
     frames,
     async close() {
       if (socket.readyState === WebSocket.OPEN) socket.close()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      await new Promise((resolve) => setTimeout(resolve, WS_CLOSE_SETTLE_MS))
     },
+  }
+}
+
+function sendStageChangedFrame(
+  socket: WebSocket,
+  patch: {
+    readonly transform?: Record<string, number>
+    readonly stage?: Record<string, number>
+  },
+): void {
+  socket.send(JSON.stringify({ type: 'stage.changed', ...patch }))
+}
+
+function readPersistedLive2dConfig(kernel: KernelHandle): {
+  readonly transform?: Record<string, unknown>
+  readonly stage?: Record<string, unknown>
+} {
+  const entry = kernel.root.config
+    .getSnapshot()
+    .data.entries.find((candidate) => candidate.id === LIVE2D_ENTRY_ID)
+  return (
+    (entry?.config as {
+      readonly transform?: Record<string, unknown>
+      readonly stage?: Record<string, unknown>
+    }) ?? {}
+  )
+}
+
+function createMockOptionalServices() {
+  const audioListeners = new Set<(frame: AudioLevelsFrameLike) => void>()
+  const registeredCommands = new Map<string, (args: Record<string, unknown>) => Promise<unknown>>()
+  const registeredTools = new Map<
+    string,
+    {
+      execute: (args: Record<string, unknown>, ctx: unknown) => Promise<{ readonly ok: boolean }>
+    }
+  >()
+  const registeredRpcs = new Map<string, WebuiLive2dRpcSpecLike>()
+  const registeredSlots: WebuiLive2dSlotLike[] = []
+  const registeredPublicApps: string[] = []
+
+  class MockAudioService extends Service implements AudioLevelsSeam {
+    static readonly provide = 'audio' as const
+    constructor(ctx: Context) {
+      super(ctx, 'audio')
+    }
+    subscribeLevels(listener: (frame: AudioLevelsFrameLike) => void): Disposable {
+      audioListeners.add(listener)
+      return () => {
+        audioListeners.delete(listener)
+      }
+    }
+  }
+
+  class MockCommandsService extends Service {
+    static readonly provide = 'commands' as const
+    constructor(ctx: Context) {
+      super(ctx, 'commands')
+    }
+    register(spec: {
+      readonly name: string
+      readonly handler: (inv: { readonly args: Record<string, unknown> }) => Promise<unknown>
+    }): Disposable {
+      registeredCommands.set(spec.name, (args) => spec.handler({ args }))
+      return () => registeredCommands.delete(spec.name)
+    }
+  }
+
+  class MockAgentService extends Service {
+    static readonly provide = 'agent' as const
+    constructor(ctx: Context) {
+      super(ctx, 'agent')
+    }
+    registerTool(entry: {
+      readonly name: string
+      readonly execute: (
+        args: Record<string, unknown>,
+        ctx: unknown,
+      ) => Promise<{ readonly ok: boolean }>
+    }): Disposable {
+      registeredTools.set(entry.name, entry)
+      return () => registeredTools.delete(entry.name)
+    }
+  }
+
+  class MockWebuiService extends Service implements WebuiLive2dSeam {
+    static readonly provide = 'webui' as const
+    constructor(ctx: Context) {
+      super(ctx, 'webui')
+    }
+    registerRpc<TInput, TOutput>(spec: WebuiLive2dRpcSpecLike<TInput, TOutput>): Disposable {
+      const key = `${spec.namespace}/${spec.method}`
+      registeredRpcs.set(key, spec as WebuiLive2dRpcSpecLike)
+      return () => registeredRpcs.delete(key)
+    }
+    registerSlot(slot: WebuiLive2dSlotLike): Disposable {
+      registeredSlots.push(slot)
+      return () => {
+        const slotIndex = registeredSlots.indexOf(slot)
+        if (slotIndex >= 0) registeredSlots.splice(slotIndex, 1)
+      }
+    }
+    registerPublicApp(basePath: string): Disposable {
+      registeredPublicApps.push(basePath)
+      return () => {
+        const appIndex = registeredPublicApps.indexOf(basePath)
+        if (appIndex >= 0) registeredPublicApps.splice(appIndex, 1)
+      }
+    }
+  }
+
+  return {
+    audioListeners,
+    registeredCommands,
+    registeredTools,
+    registeredRpcs,
+    registeredSlots,
+    registeredPublicApps,
+    MockAudioService,
+    MockCommandsService,
+    MockAgentService,
+    MockWebuiService,
   }
 }
 
 afterEach(async () => {
   while (cleanupCallbacks.length > 0) {
-    const fn = cleanupCallbacks.pop()
-    if (fn !== undefined) await fn()
+    const cleanup = cleanupCallbacks.pop()
+    if (cleanup !== undefined) await cleanup()
   }
 })
 
@@ -239,9 +368,9 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
   it('prioritizes voice bus over loud music, smooths attack/release, filters jitter, and zeroes on silence', () => {
     const emitted: number[] = []
     const processor = new LipSyncProcessor({
-      gain: 1.8,
+      gain: TEST_LIP_SYNC_GAIN,
       minIntervalMs: FRAME_INTERVAL_MS,
-      deltaThreshold: 0.02,
+      deltaThreshold: TEST_DELTA_THRESHOLD,
       silenceHoldMs: 0,
       onMouthOpenY: (value) => emitted.push(value),
     })
@@ -249,7 +378,7 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
     const musicOnlyVal = processor.processFrame({
       music: { rms: 0.95, peak: 1 },
       voice: { rms: 0, peak: 0 },
-      ts: 1_000,
+      ts: INITIAL_FRAME_TS_MS,
     })
     expect(musicOnlyVal).toBe(0)
     expect(emitted).toEqual([])
@@ -257,7 +386,7 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
     const openFirst = processor.processFrame({
       music: { rms: 0.2, peak: 0.3 },
       voice: { rms: 0.4, peak: 0.5 },
-      ts: 1_000,
+      ts: INITIAL_FRAME_TS_MS,
     })
     expect(openFirst).toBeGreaterThan(0.3)
     expect(emitted).toHaveLength(1)
@@ -265,25 +394,25 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
     processor.processFrame({
       music: { rms: 0.2, peak: 0.3 },
       voice: { rms: 0.6, peak: 0.7 },
-      ts: 1_000 + SUB_DEBOUNCE_DELTA_MS,
+      ts: INITIAL_FRAME_TS_MS + SUB_DEBOUNCE_DELTA_MS,
     })
     expect(emitted).toHaveLength(1)
 
     processor.processFrame({
       music: { rms: 0.2, peak: 0.3 },
       voice: { rms: 0.6, peak: 0.7 },
-      ts: 1_000 + FRAME_INTERVAL_MS,
+      ts: INITIAL_FRAME_TS_MS + FRAME_INTERVAL_MS,
     })
     expect(emitted).toHaveLength(2)
 
-    let ts = 1_000 + FRAME_INTERVAL_MS * 2
-    for (let step = 0; step < 20; step += 1) {
+    let ts = INITIAL_FRAME_TS_MS + FRAME_INTERVAL_MS * 2
+    for (let step = 0; step < SILENCE_DECAY_STEPS; step += 1) {
       processor.processFrame({ music: { rms: 0.9, peak: 1 }, voice: { rms: 0, peak: 0 }, ts })
       ts += FRAME_INTERVAL_MS
     }
     expect(processor.currentMouthOpenY).toBe(0)
     expect(emitted.at(-1)).toBe(0)
-    expect(emitted.filter((val) => val === 0)).toHaveLength(1)
+    expect(emitted.filter((mouthValue) => mouthValue === 0)).toHaveLength(1)
   })
 
   it('auto-zeroes an open mouth after silenceHoldMs when frames pause', async () => {
@@ -296,7 +425,7 @@ describe('LipSyncProcessor: 30Hz smoothing, voice-bus priority & silence zeroing
     processor.processFrame({
       music: { rms: 0, peak: 0 },
       voice: { rms: 0.5, peak: 0.6 },
-      ts: 2_000,
+      ts: WATCHDOG_FRAME_TS_MS,
     })
     expect(emitted).toHaveLength(1)
     expect(emitted[0]).toBeGreaterThan(0)
@@ -320,6 +449,7 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
       {
         port: 0,
         standaloneEnabled: true,
+        autoDownloadSdk: false,
         token: AUTH_TOKEN,
       },
     )
@@ -339,38 +469,24 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     })
 
     viewer.frames.length = 0
-    viewer.socket.send(
-      JSON.stringify({
-        type: 'stage.changed',
-        transform: { offsetX: FIRST_DRAG_X, offsetY: FIRST_DRAG_Y },
-      }),
-    )
-    viewer.socket.send(
-      JSON.stringify({
-        type: 'stage.changed',
-        transform: { offsetX: SECOND_DRAG_X, offsetY: SECOND_DRAG_Y },
-      }),
-    )
-    viewer.socket.send(
-      JSON.stringify({
-        type: 'stage.changed',
-        transform: { offsetX: FINAL_DRAG_X, offsetY: FINAL_DRAG_Y },
-      }),
-    )
-    viewer.socket.send(JSON.stringify({ type: 'stage.changed', stage: { windX: STAGE_WIND_X } }))
+    sendStageChangedFrame(viewer.socket, {
+      transform: { offsetX: FIRST_DRAG_X, offsetY: FIRST_DRAG_Y },
+    })
+    sendStageChangedFrame(viewer.socket, {
+      transform: { offsetX: SECOND_DRAG_X, offsetY: SECOND_DRAG_Y },
+    })
+    sendStageChangedFrame(viewer.socket, {
+      transform: { offsetX: FINAL_DRAG_X, offsetY: FINAL_DRAG_Y },
+    })
+    sendStageChangedFrame(viewer.socket, { stage: { windX: STAGE_WIND_X } })
 
     await waitForCondition(() => reconciledCount === 1)
     expect(stageEvents).toHaveLength(4)
 
-    const entry = workspace.kernel.root.config
-      .getSnapshot()
-      .data.entries.find((item) => item.id === LIVE2D_ENTRY_ID)
-    const entryTransform = (entry?.config as { readonly transform?: Record<string, unknown> })
-      ?.transform
-    const entryStage = (entry?.config as { readonly stage?: Record<string, unknown> })?.stage
-    expect(entryTransform?.offsetX).toBe(FINAL_DRAG_X)
-    expect(entryTransform?.offsetY).toBe(FINAL_DRAG_Y)
-    expect(entryStage?.windX).toBe(STAGE_WIND_X)
+    const persistedConfig = readPersistedLive2dConfig(workspace.kernel)
+    expect(persistedConfig.transform?.offsetX).toBe(FINAL_DRAG_X)
+    expect(persistedConfig.transform?.offsetY).toBe(FINAL_DRAG_Y)
+    expect(persistedConfig.stage?.windX).toBe(STAGE_WIND_X)
 
     const persistedText = await readFile(workspace.configPath, 'utf8')
     expect(persistedText).toContain('// Preserve this live2d test comment')
@@ -414,6 +530,7 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
       {
         port: 0,
         standaloneEnabled: true,
+        autoDownloadSdk: false,
         token: AUTH_TOKEN,
       },
     )
@@ -423,12 +540,9 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     cleanupCallbacks.push(() => viewer.close())
     viewer.frames.length = 0
 
-    viewer.socket.send(
-      JSON.stringify({
-        type: 'stage.changed',
-        transform: { offsetX: RACE_DRAG_X, offsetY: RACE_DRAG_Y },
-      }),
-    )
+    sendStageChangedFrame(viewer.socket, {
+      transform: { offsetX: RACE_DRAG_X, offsetY: RACE_DRAG_Y },
+    })
     await waitForCondition(() => live2d.getParametersSnapshot().transform.offsetX === RACE_DRAG_X)
 
     const revBeforeUnrelated = workspace.kernel.root.config.getSnapshot().rev
@@ -452,11 +566,7 @@ describe('Live2dService: interactive drag L0 silent writeback & zero echo suppre
     expect(live2d.getParametersSnapshot().transform.offsetY).toBe(RACE_DRAG_Y)
 
     await waitForCondition(() => {
-      const entry = workspace.kernel.root.config
-        .getSnapshot()
-        .data.entries.find((item) => item.id === LIVE2D_ENTRY_ID)
-      const persistedTransform = (entry?.config as { readonly transform?: Record<string, unknown> })
-        ?.transform
+      const persistedTransform = readPersistedLive2dConfig(workspace.kernel).transform
       return (
         persistedTransform?.offsetX === RACE_DRAG_X && persistedTransform?.offsetY === RACE_DRAG_Y
       )
@@ -483,6 +593,7 @@ describe('Live2dService: WebGL streaming, isolated optional addons & security ch
       {
         port: 0,
         standaloneEnabled: true,
+        autoDownloadSdk: false,
         token: AUTH_TOKEN,
         emotionMap: { joy: { expression: 'happy', motion: 'wave' } },
       },
@@ -509,132 +620,64 @@ describe('Live2dService: WebGL streaming, isolated optional addons & security ch
     expect(live2d.getStatus().motions).toEqual(['wave'])
 
     // Dynamically mount mock audio service -> 30Hz lip-sync pushes to WebGL WS viewer.
-    const listeners = new Set<(frame: AudioLevelsFrameLike) => void>()
-    class MockAudioService extends Service implements AudioLevelsSeam {
-      static readonly provide = 'audio' as const
-      constructor(ctx: Context) {
-        super(ctx, 'audio')
-      }
-      subscribeLevels(listener: (frame: AudioLevelsFrameLike) => void): Disposable {
-        listeners.add(listener)
-        return () => {
-          listeners.delete(listener)
-        }
-      }
-    }
-
+    const mocks = createMockOptionalServices()
     const audioFiber = await workspace.kernel.mountRootChild(
       RootChildGroup.BUSINESS,
-      MockAudioService,
+      mocks.MockAudioService,
       undefined,
     )
-    await waitForCondition(() => listeners.size === 1)
+    await waitForCondition(() => mocks.audioListeners.size === 1)
 
     viewer.frames.length = 0
-    for (const listener of listeners) {
-      listener({ music: { rms: 0.1, peak: 0.2 }, voice: { rms: 0.6, peak: 0.7 }, ts: 5_000 })
+    for (const listener of mocks.audioListeners) {
+      listener({
+        music: { rms: 0.1, peak: 0.2 },
+        voice: { rms: 0.6, peak: 0.7 },
+        ts: AUDIO_FRAME_TS_MS,
+      })
     }
     await waitForCondition(() =>
       viewer.frames.some((frame) => frame.type === 'lipSync' && frame.mouthOpenY > 0),
     )
 
     await audioFiber.dispose()
-    expect(listeners.size).toBe(0)
+    expect(mocks.audioListeners.size).toBe(0)
     await waitForCondition(() =>
       viewer.frames.some((frame) => frame.type === 'lipSync' && frame.mouthOpenY === 0),
     )
 
     // Dynamically mount mock commands, agent, and webui services to verify all remaining addons.
-    const registeredCommands = new Map<
-      string,
-      (args: Record<string, unknown>) => Promise<unknown>
-    >()
-    const registeredTools = new Map<
-      string,
-      {
-        execute: (args: Record<string, unknown>, ctx: unknown) => Promise<{ readonly ok: boolean }>
-      }
-    >()
-    const registeredRpcs = new Map<string, WebuiLive2dRpcSpecLike>()
-    const registeredSlots: WebuiLive2dSlotLike[] = []
-    const registeredPublicApps: string[] = []
-
-    class MockCommandsService extends Service {
-      static readonly provide = 'commands' as const
-      constructor(ctx: Context) {
-        super(ctx, 'commands')
-      }
-      register(spec: {
-        readonly name: string
-        readonly handler: (inv: { readonly args: Record<string, unknown> }) => Promise<unknown>
-      }): Disposable {
-        registeredCommands.set(spec.name, (args) => spec.handler({ args }))
-        return () => registeredCommands.delete(spec.name)
-      }
-    }
-
-    class MockAgentService extends Service {
-      static readonly provide = 'agent' as const
-      constructor(ctx: Context) {
-        super(ctx, 'agent')
-      }
-      registerTool(entry: {
-        readonly name: string
-        readonly execute: (
-          args: Record<string, unknown>,
-          ctx: unknown,
-        ) => Promise<{ readonly ok: boolean }>
-      }): Disposable {
-        registeredTools.set(entry.name, entry)
-        return () => registeredTools.delete(entry.name)
-      }
-    }
-
-    class MockWebuiService extends Service implements WebuiLive2dSeam {
-      static readonly provide = 'webui' as const
-      constructor(ctx: Context) {
-        super(ctx, 'webui')
-      }
-      registerRpc<TInput, TOutput>(spec: WebuiLive2dRpcSpecLike<TInput, TOutput>): Disposable {
-        const key = `${spec.namespace}/${spec.method}`
-        registeredRpcs.set(key, spec as WebuiLive2dRpcSpecLike)
-        return () => registeredRpcs.delete(key)
-      }
-      registerSlot(slot: WebuiLive2dSlotLike): Disposable {
-        registeredSlots.push(slot)
-        return () => {
-          const idx = registeredSlots.indexOf(slot)
-          if (idx >= 0) registeredSlots.splice(idx, 1)
-        }
-      }
-      registerPublicApp(basePath: string): Disposable {
-        registeredPublicApps.push(basePath)
-        return () => {
-          const idx = registeredPublicApps.indexOf(basePath)
-          if (idx >= 0) registeredPublicApps.splice(idx, 1)
-        }
-      }
-    }
-
-    await workspace.kernel.mountRootChild(RootChildGroup.BUSINESS, MockCommandsService, undefined)
-    await workspace.kernel.mountRootChild(RootChildGroup.BUSINESS, MockAgentService, undefined)
-    await workspace.kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MockWebuiService, undefined)
+    await workspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      mocks.MockCommandsService,
+      undefined,
+    )
+    await workspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      mocks.MockAgentService,
+      undefined,
+    )
+    await workspace.kernel.mountRootChild(
+      RootChildGroup.CONTROL_PLANE,
+      mocks.MockWebuiService,
+      undefined,
+    )
 
     await waitForCondition(
       () =>
-        registeredCommands.has('live2d expression') &&
-        registeredTools.has(LIVE2D_EXPRESS_TOOL_NAME) &&
-        registeredTools.has(LIVE2D_STATUS_TOOL_NAME) &&
-        registeredRpcs.has('live2d/status') &&
-        registeredRpcs.has('live2d/rendererUrl') &&
-        registeredPublicApps.includes(LIVE2D_PUBLIC_BASE_PATH),
+        mocks.registeredCommands.has('live2d expression') &&
+        mocks.registeredTools.has(LIVE2D_EXPRESS_TOOL_NAME) &&
+        mocks.registeredTools.has(LIVE2D_STATUS_TOOL_NAME) &&
+        mocks.registeredRpcs.has('live2d/status') &&
+        mocks.registeredRpcs.has('live2d/rendererUrl') &&
+        mocks.registeredPublicApps.includes(LIVE2D_PUBLIC_BASE_PATH),
     )
 
-    expect(registeredSlots.some((slot) => slot.slotId === LIVE2D_WEBUI_SLOT_ID)).toBe(true)
-    expect(registeredRpcs.get('live2d/rendererUrl')?.access).toBe('owner')
-    expect(registeredRpcs.has('live2d/applyWindow')).toBe(false)
+    expect(mocks.registeredSlots.some((slot) => slot.slotId === LIVE2D_WEBUI_SLOT_ID)).toBe(true)
+    expect(mocks.registeredRpcs.get('live2d/rendererUrl')?.access).toBe('owner')
+    expect(mocks.registeredRpcs.has('live2d/applyWindow')).toBe(false)
 
-    const expressResult = await registeredTools
+    const expressResult = await mocks.registeredTools
       .get(LIVE2D_EXPRESS_TOOL_NAME)
       ?.execute({ emotion: 'joy' }, {})
     expect(expressResult?.ok).toBe(true)

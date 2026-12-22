@@ -27,22 +27,62 @@ const POLL_INTERVAL_MS = 10
 const DEFAULT_WAIT_MS = 2_000
 const WRITEBACK_DEBOUNCE_MS = 30
 const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+const PNG_IHDR_BYTES = 29
+const PNG_IHDR_LENGTH = 13
+const PNG_OFFSET_IHDR_LEN = 8
+const PNG_OFFSET_IHDR_TAG = 12
+const PNG_OFFSET_WIDTH = 16
+const PNG_OFFSET_HEIGHT = 20
+const PNG_OFFSET_DEPTH = 24
+const PNG_OFFSET_COLOR = 25
+const PNG_BIT_DEPTH = 8
+const PNG_COLOR_RGBA = 6
+const MODEL_TEXTURE_EDGE = 128
+const SECRET_TEXTURE_EDGE = 64
+const MODEL3_VERSION = 3
+const JSON_INDENT_SPACES = 2
+
+const HTTP_STATUS_OK = 200
+const HTTP_STATUS_UNAUTHORIZED = 401
+const HTTP_STATUS_FORBIDDEN = 403
 
 const PRIMARY_ENTRY_ID = 'live2d-primary'
 const SECONDARY_ENTRY_ID = 'live2d-secondary'
+const PRIMARY_PORT_SECURITY = 19_301
+const SECONDARY_PORT_SECURITY = 19_302
+const PRIMARY_PORT_MULTI = 19_401
+const SECONDARY_PORT_MULTI = 19_402
+const UNKNOWN_PORT = 60_999
+const PRIMARY_INITIAL_OFFSET_X = 10
+const PRIMARY_INITIAL_OFFSET_Y = 20
+const SECONDARY_INITIAL_OFFSET_X = 300
+const SECONDARY_INITIAL_OFFSET_Y = 400
+const DIRECT_WRITE_OFFSET_X = 910
+const DIRECT_WRITE_OFFSET_Y = 920
+const FIBER_WRITE_OFFSET_X = 777
+const FIBER_WRITE_OFFSET_Y = 666
+const STUB_PRIMARY_FIBER_UID = 999_999
 
 const cleanupCallbacks: Array<() => Promise<void>> = []
 
 function buildMinimalPng(width: number, height: number): Buffer {
-  const buffer = Buffer.alloc(29)
+  const buffer = Buffer.alloc(PNG_IHDR_BYTES)
   Buffer.from(PNG_SIGNATURE_BYTES).copy(buffer, 0)
-  buffer.writeUInt32BE(13, 8)
-  buffer.write('IHDR', 12, 'ascii')
-  buffer.writeUInt32BE(width, 16)
-  buffer.writeUInt32BE(height, 20)
-  buffer[24] = 8
-  buffer[25] = 6
+  buffer.writeUInt32BE(PNG_IHDR_LENGTH, PNG_OFFSET_IHDR_LEN)
+  buffer.write('IHDR', PNG_OFFSET_IHDR_TAG, 'ascii')
+  buffer.writeUInt32BE(width, PNG_OFFSET_WIDTH)
+  buffer.writeUInt32BE(height, PNG_OFFSET_HEIGHT)
+  buffer[PNG_OFFSET_DEPTH] = PNG_BIT_DEPTH
+  buffer[PNG_OFFSET_COLOR] = PNG_COLOR_RGBA
   return buffer
+}
+
+function readEntryTransform(
+  entries: readonly { readonly config?: unknown }[],
+  index: number,
+): Record<string, unknown> | undefined {
+  return (entries[index]?.config as { readonly transform?: Record<string, unknown> } | undefined)
+    ?.transform
 }
 
 async function waitForCondition(
@@ -74,15 +114,21 @@ async function createMultiInstanceWorkspace(
   await mkdir(path.join(rootDir, 'data', 'live2d_sdk'), { recursive: true })
 
   await writeFile(path.join(haruDir, 'haru.moc3'), 'MOC3_BINARY')
-  await writeFile(path.join(haruDir, 'textures', 'body.png'), buildMinimalPng(128, 128))
+  await writeFile(
+    path.join(haruDir, 'textures', 'body.png'),
+    buildMinimalPng(MODEL_TEXTURE_EDGE, MODEL_TEXTURE_EDGE),
+  )
   await writeFile(
     path.join(haruDir, 'haru.model3.json'),
     JSON.stringify({
-      Version: 3,
+      Version: MODEL3_VERSION,
       FileReferences: { Moc: 'haru.moc3', Textures: ['textures/body.png'] },
     }),
   )
-  await writeFile(path.join(outsideDir, 'secret.png'), buildMinimalPng(64, 64))
+  await writeFile(
+    path.join(outsideDir, 'secret.png'),
+    buildMinimalPng(SECRET_TEXTURE_EDGE, SECRET_TEXTURE_EDGE),
+  )
   await writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET')
 
   const linkKind = process.platform === 'win32' ? 'junction' : 'dir'
@@ -102,8 +148,8 @@ async function createMultiInstanceWorkspace(
           interactionLocked: false,
           transform: {
             scale: 1,
-            offsetX: 10,
-            offsetY: 20,
+            offsetX: PRIMARY_INITIAL_OFFSET_X,
+            offsetY: PRIMARY_INITIAL_OFFSET_Y,
           },
         },
       },
@@ -117,14 +163,14 @@ async function createMultiInstanceWorkspace(
           interactionLocked: false,
           transform: {
             scale: 1,
-            offsetX: 300,
-            offsetY: 400,
+            offsetX: SECONDARY_INITIAL_OFFSET_X,
+            offsetY: SECONDARY_INITIAL_OFFSET_Y,
           },
         },
       },
     ],
   }
-  await writeFile(configPath, `${JSON.stringify(configDoc, null, 2)}\n`, 'utf8')
+  await writeFile(configPath, `${JSON.stringify(configDoc, null, JSON_INDENT_SPACES)}\n`, 'utf8')
 
   const kernel = createKernel({ rootDir, configPath })
   await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
@@ -143,14 +189,17 @@ async function createMultiInstanceWorkspace(
 
 afterEach(async () => {
   while (cleanupCallbacks.length > 0) {
-    const fn = cleanupCallbacks.pop()
-    if (fn !== undefined) await fn()
+    const cleanup = cleanupCallbacks.pop()
+    if (cleanup !== undefined) await cleanup()
   }
 })
 
 describe('plugin-live2d WebGL hub security, honest backend detection & multi-instance writeback', () => {
   it('enforces token auth, hardened CSP, fstat-confined asset serving (blocking traversal/junctions), and honest webgl-preview vs webgl-cubism detection', async () => {
-    const workspace = await createMultiInstanceWorkspace(19_301, 19_302)
+    const workspace = await createMultiInstanceWorkspace(
+      PRIMARY_PORT_SECURITY,
+      SECONDARY_PORT_SECURITY,
+    )
 
     await workspace.kernel.mountRootChild(
       RootChildGroup.BUSINESS,
@@ -158,6 +207,7 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
       {
         port: 0,
         standaloneEnabled: true,
+        autoDownloadSdk: false,
         token: AUTH_TOKEN,
         activeModelPath: 'haru/haru.model3.json',
       },
@@ -174,9 +224,11 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
     expect(live2d.getStatus().features).not.toContain('cubism-core-js')
 
     // 2. Unauthorized HTTP & WS requests strictly rejected with 401
-    expect((await fetch(`${origin}/`)).status).toBe(401)
-    expect((await fetch(`${origin}/snapshot`)).status).toBe(401)
-    expect((await fetch(`${origin}/assets/model/haru/textures/body.png`)).status).toBe(401)
+    expect((await fetch(`${origin}/`)).status).toBe(HTTP_STATUS_UNAUTHORIZED)
+    expect((await fetch(`${origin}/snapshot`)).status).toBe(HTTP_STATUS_UNAUTHORIZED)
+    expect((await fetch(`${origin}/assets/model/haru/textures/body.png`)).status).toBe(
+      HTTP_STATUS_UNAUTHORIZED,
+    )
 
     const badWsStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(`${origin.replace('http:', 'ws:')}/ws`, [
@@ -186,43 +238,43 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
       ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0))
       ws.once('error', () => {})
     })
-    expect(badWsStatus).toBe(401)
+    expect(badWsStatus).toBe(HTTP_STATUS_UNAUTHORIZED)
 
     // 3. Authorized HTML & JS served with hardened CSP & zero inline scripts
-    const htmlResp = await fetch(`${origin}/?token=${encodeURIComponent(AUTH_TOKEN)}`)
-    expect(htmlResp.status).toBe(200)
-    expect(htmlResp.headers.get('content-security-policy')).toContain(
+    const htmlResponse = await fetch(`${origin}/?token=${encodeURIComponent(AUTH_TOKEN)}`)
+    expect(htmlResponse.status).toBe(HTTP_STATUS_OK)
+    expect(htmlResponse.headers.get('content-security-policy')).toContain(
       "script-src 'self' 'wasm-unsafe-eval'",
     )
-    const htmlBody = await htmlResp.text()
+    const htmlBody = await htmlResponse.text()
     expect(htmlBody).toContain('<canvas id="live2d-canvas"')
     expect(htmlBody).toContain('/renderer.js')
 
-    const jsResp = await fetch(`${origin}/renderer.js`)
-    expect(jsResp.status).toBe(200)
-    expect(await jsResp.text()).toContain('webgl2')
+    const jsResponse = await fetch(`${origin}/renderer.js`)
+    expect(jsResponse.status).toBe(HTTP_STATUS_OK)
+    expect(await jsResponse.text()).toContain('webgl2')
 
     // 4. Confined model texture loads cleanly; traversal, junction escape, and disallowed ext return 403
-    const texResp = await fetch(
+    const textureResponse = await fetch(
       `${origin}/assets/model/haru/textures/body.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
     )
-    expect(texResp.status).toBe(200)
-    expect(texResp.headers.get('content-type')).toBe('image/png')
+    expect(textureResponse.status).toBe(HTTP_STATUS_OK)
+    expect(textureResponse.headers.get('content-type')).toBe('image/png')
 
-    const traversalResp = await fetch(
+    const traversalResponse = await fetch(
       `${origin}/assets/model/haru/..%2f..%2flive2d_bg/secret.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
     )
-    expect(traversalResp.status).toBe(403)
+    expect(traversalResponse.status).toBe(HTTP_STATUS_FORBIDDEN)
 
-    const junctionResp = await fetch(
+    const junctionResponse = await fetch(
       `${origin}/assets/model/escape-junction/secret.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
     )
-    expect(junctionResp.status).toBe(403)
+    expect(junctionResponse.status).toBe(HTTP_STATUS_FORBIDDEN)
 
-    const disallowedExtResp = await fetch(
+    const disallowedExtResponse = await fetch(
       `${origin}/assets/model/escape-junction/secret.txt?token=${encodeURIComponent(AUTH_TOKEN)}`,
     )
-    expect(disallowedExtResp.status).toBe(403)
+    expect(disallowedExtResponse.status).toBe(HTTP_STATUS_FORBIDDEN)
 
     // 5. Placing user-provided live2dcubismcore.min.js inside sdkDir upgrades honest backend to webgl-cubism on reload
     await writeFile(
@@ -234,21 +286,21 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
     expect(live2d.getStatus().backend).toBe(Live2dRenderBackend.WEBGL_CUBISM)
     expect(live2d.getStatus().features).toContain('cubism-core-js')
 
-    const sdkResp = await fetch(
+    const sdkResponse = await fetch(
       `${origin}/sdk/${CUBISM_CORE_JS_FILENAME}?token=${encodeURIComponent(AUTH_TOKEN)}`,
     )
-    expect(sdkResp.status).toBe(200)
-    expect(await sdkResp.text()).toContain('Live2DCubismCore')
+    expect(sdkResponse.status).toBe(HTTP_STATUS_OK)
+    expect(await sdkResponse.text()).toContain('Live2DCubismCore')
   })
 
   it('targets exact entries[] index by entryId / loader fiber UID / port disambiguation and refuses ambiguous multi-instance writeback', async () => {
-    const workspace = await createMultiInstanceWorkspace(19_401, 19_402)
+    const workspace = await createMultiInstanceWorkspace(PRIMARY_PORT_MULTI, SECONDARY_PORT_MULTI)
     const entries = workspace.kernel.root.config.getSnapshot().data.entries
 
     expect(findLive2dEntryIndex(entries, SECONDARY_ENTRY_ID)).toBe(1)
     expect(findLive2dEntryIndex(entries, PRIMARY_ENTRY_ID)).toBe(0)
-    expect(findLive2dEntryIndex(entries, undefined, { port: 19_402 })).toBe(1)
-    expect(findLive2dEntryIndex(entries, undefined, { port: 60_999 })).toBe(-1)
+    expect(findLive2dEntryIndex(entries, undefined, { port: SECONDARY_PORT_MULTI })).toBe(1)
+    expect(findLive2dEntryIndex(entries, undefined, { port: UNKNOWN_PORT })).toBe(-1)
     expect(findLive2dEntryIndex(entries, undefined)).toBe(-1)
 
     // Strict schema rejects deprecated desktop window.* and dead physics keys.
@@ -260,22 +312,20 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
       entryId: SECONDARY_ENTRY_ID,
       debounceMs: WRITEBACK_DEBOUNCE_MS,
     })
-    coordinator.queueStageChanged({ transform: { offsetX: 910, offsetY: 920 } })
-    const flushRes = await coordinator.flushNow()
-    expect(flushRes.isWritten).toBe(true)
+    coordinator.queueStageChanged({
+      transform: { offsetX: DIRECT_WRITE_OFFSET_X, offsetY: DIRECT_WRITE_OFFSET_Y },
+    })
+    const flushResult = await coordinator.flushNow()
+    expect(flushResult.isWritten).toBe(true)
     coordinator.dispose()
 
     const afterDirect = workspace.kernel.root.config.getSnapshot().data.entries
-    const firstTransform = (
-      afterDirect[0]?.config as { readonly transform?: Record<string, unknown> }
-    )?.transform
-    const secondTransform = (
-      afterDirect[1]?.config as { readonly transform?: Record<string, unknown> }
-    )?.transform
-    expect(firstTransform?.offsetX).toBe(10)
-    expect(firstTransform?.offsetY).toBe(20)
-    expect(secondTransform?.offsetX).toBe(910)
-    expect(secondTransform?.offsetY).toBe(920)
+    const firstTransform = readEntryTransform(afterDirect, 0)
+    const secondTransform = readEntryTransform(afterDirect, 1)
+    expect(firstTransform?.offsetX).toBe(PRIMARY_INITIAL_OFFSET_X)
+    expect(firstTransform?.offsetY).toBe(PRIMARY_INITIAL_OFFSET_Y)
+    expect(secondTransform?.offsetX).toBe(DIRECT_WRITE_OFFSET_X)
+    expect(secondTransform?.offsetY).toBe(DIRECT_WRITE_OFFSET_Y)
 
     let secondaryFiberUid: number | null = null
     class StubLoaderService extends Service {
@@ -284,7 +334,7 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
         super(ctx, 'loader')
       }
       getEntryFiberUid(id: string): number | null {
-        if (id === PRIMARY_ENTRY_ID) return 999_999
+        if (id === PRIMARY_ENTRY_ID) return STUB_PRIMARY_FIBER_UID
         if (id === SECONDARY_ENTRY_ID && secondaryFiberUid !== null) return secondaryFiberUid
         return null
       }
@@ -301,31 +351,32 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
         writebackDebounceMs: WRITEBACK_DEBOUNCE_MS,
       }),
       {
-        port: 19_402,
+        port: SECONDARY_PORT_MULTI,
         standaloneEnabled: false,
+        autoDownloadSdk: false,
         token: AUTH_TOKEN,
       },
     )
     secondaryFiberUid = secondaryFiber.uid
 
     const live2d = workspace.kernel.root.live2d as Live2dService
-    live2d.reportClientStageChanged({ transform: { offsetX: 777, offsetY: 666 } })
+    live2d.reportClientStageChanged({
+      transform: { offsetX: FIBER_WRITE_OFFSET_X, offsetY: FIBER_WRITE_OFFSET_Y },
+    })
     await waitForCondition(() => {
-      const latest = workspace.kernel.root.config.getSnapshot().data.entries
-      const t = (latest[1]?.config as { readonly transform?: Record<string, unknown> })?.transform
-      return t?.offsetX === 777 && t?.offsetY === 666
+      const latestEntries = workspace.kernel.root.config.getSnapshot().data.entries
+      const transform = readEntryTransform(latestEntries, 1)
+      return (
+        transform?.offsetX === FIBER_WRITE_OFFSET_X && transform?.offsetY === FIBER_WRITE_OFFSET_Y
+      )
     })
 
     const finalEntries = workspace.kernel.root.config.getSnapshot().data.entries
-    const finalPrimaryTransform = (
-      finalEntries[0]?.config as { readonly transform?: Record<string, unknown> }
-    )?.transform
-    const finalSecondaryTransform = (
-      finalEntries[1]?.config as { readonly transform?: Record<string, unknown> }
-    )?.transform
-    expect(finalPrimaryTransform?.offsetX).toBe(10)
-    expect(finalPrimaryTransform?.offsetY).toBe(20)
-    expect(finalSecondaryTransform?.offsetX).toBe(777)
-    expect(finalSecondaryTransform?.offsetY).toBe(666)
+    const finalPrimaryTransform = readEntryTransform(finalEntries, 0)
+    const finalSecondaryTransform = readEntryTransform(finalEntries, 1)
+    expect(finalPrimaryTransform?.offsetX).toBe(PRIMARY_INITIAL_OFFSET_X)
+    expect(finalPrimaryTransform?.offsetY).toBe(PRIMARY_INITIAL_OFFSET_Y)
+    expect(finalSecondaryTransform?.offsetX).toBe(FIBER_WRITE_OFFSET_X)
+    expect(finalSecondaryTransform?.offsetY).toBe(FIBER_WRITE_OFFSET_Y)
   })
 })
