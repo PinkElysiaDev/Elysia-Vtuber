@@ -96,6 +96,9 @@ const BG_COLOR_ERROR_MESSAGE = '背景颜色必须为 #RRGGBB 六位十六进制
 const CUBISM_CORE_URL_PROTOCOL_ERROR = 'Cubism Core 下载地址必须使用 http:// 或 https:// 协议'
 const DEFAULT_VALIDATION_ERROR = 'validation failed'
 const ALLOWED_CUBISM_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
+const UI_GROUP_ID_MODEL = 'model'
+const UI_GROUP_ID_STAGE = 'stage'
+const UI_GROUP_ID_SERVER = 'server'
 const UI_GROUP_ORDER_MODEL = 10
 const UI_GROUP_ORDER_STAGE = 20
 const UI_GROUP_ORDER_SERVER = 30
@@ -309,13 +312,19 @@ function isAllowedHttpUrl(rawUrl: string): boolean {
  */
 export const Live2dPluginConfig = z
   .object({
+    /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
+    standaloneEnabled: z.boolean().default(true).meta({
+      title: '启用独立 WebGL 服务',
+      description: '未挂载 WebUI 时自动启动本地渲染服务',
+      group: UI_GROUP_ID_SERVER,
+    }),
     /** Loopback host bound by the standalone WebGL fallback server when `ctx.webui` is absent. */
     host: z
       .string()
       .default(DEFAULT_LIVE2D_HOST)
       .meta({
         title: '独立 WebGL 监听主机',
-        group: 'server',
+        group: UI_GROUP_ID_SERVER,
         visibleWhen: { field: 'standaloneEnabled', eq: true },
       }),
     /** Loopback TCP port for the standalone WebGL fallback server (`0` for ephemeral, default `19276`). */
@@ -329,47 +338,41 @@ export const Live2dPluginConfig = z
         title: '独立 WebGL 监听端口',
         description: '未开启 WebUI 时作为独立 OBS 浏览器源端口使用',
         widget: 'number',
-        group: 'server',
+        group: UI_GROUP_ID_SERVER,
         visibleWhen: { field: 'standaloneEnabled', eq: true },
       }),
-    /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
-    standaloneEnabled: z.boolean().default(true).meta({
-      title: '启用独立 WebGL 服务',
-      description: '未挂载 WebUI 时自动启动本地渲染服务',
-      group: 'server',
-    }),
     /** Optional access token for `/public/plugin-live2d` and standalone WebGL views. */
     token: z.string().optional().meta({
       title: 'WebGL 视图访问令牌',
       secret: true,
       secretKeyHint: 'live2d_viewer_token',
-      group: 'server',
+      group: UI_GROUP_ID_SERVER,
       advanced: true,
     }),
     /** Whitelisted root directory containing untrusted `.model3.json` model packages. */
     modelsDir: z.string().default(DEFAULT_MODELS_DIR).meta({
       title: 'Live2D 模型根目录',
       description: '存放 .model3.json 模型包的目录',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
     }),
     /** Whitelisted root directory containing stage background image files. */
     stageBackgroundDir: z.string().default(DEFAULT_STAGE_BG_DIR).meta({
       title: '舞台背景图根目录',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
       advanced: true,
     }),
     /** Optional directory caching or storing `live2dcubismcore.min.js` (never committed to repo). */
     sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR).meta({
       title: '自定义 Cubism Core SDK 目录',
       description: '缓存或存放自备 live2dcubismcore.min.js 的本地目录',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
       advanced: true,
     }),
     /** Whether the backend automatically downloads and caches `live2dcubismcore.min.js` when missing. */
     autoDownloadSdk: z.boolean().default(true).meta({
       title: '自动拉取 Cubism Core 运行时',
       description: '本地目录缺少 live2dcubismcore.min.js 时由后端自动下载并缓存落盘',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
       advanced: true,
     }),
     /** Mirror or intranet override URL for fetching `live2dcubismcore.min.js`. */
@@ -379,7 +382,7 @@ export const Live2dPluginConfig = z
       .default(DEFAULT_CUBISM_CORE_URL)
       .meta({
         title: 'Cubism Core 下载地址',
-        group: 'model',
+        group: UI_GROUP_ID_MODEL,
         advanced: true,
         visibleWhen: { field: 'autoDownloadSdk', eq: true },
       }),
@@ -388,19 +391,19 @@ export const Live2dPluginConfig = z
       title: '当前激活模型路径',
       description: '相对于模型根目录的 .model3.json 文件路径',
       placeholder: 'elysia/elysia.model3.json',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
     }),
     /** Optional extra expressions/motions re-injected after model load or reconnect. */
     extraAssets: z.array(Live2dExtraAssetConfigSchema).default([]).meta({
       title: '附加表情/动作资源',
-      group: 'model',
+      group: UI_GROUP_ID_MODEL,
       advanced: true,
     }),
     /** Whether 30Hz `ctx.audio` voice levels drive `live2d.lipSync`. */
     lipSyncEnabled: z.boolean().default(true).meta({
       title: '启用语音口型同步 (Lip-Sync)',
       description: '根据语音音量实时驱动模型嘴部开合',
-      group: 'stage',
+      group: UI_GROUP_ID_STAGE,
     }),
     /** Linear gain multiplier applied to incoming `voice` audio amplitude (`0.2..4`). */
     lipSyncGain: z
@@ -412,28 +415,28 @@ export const Live2dPluginConfig = z
       .meta({
         title: '口型同步灵敏度增益',
         widget: 'slider',
-        group: 'stage',
+        group: UI_GROUP_ID_STAGE,
         visibleWhen: { field: 'lipSyncEnabled', eq: true },
       }),
     /** Semantic emotion key to model expression/motion mapping shared by Agent and Studio rules. */
     emotionMap: z.record(z.string(), Live2dEmotionMappingSchema).prefault({}).meta({
       title: '语义情绪 -> 表情/动作映射',
-      group: 'stage',
+      group: UI_GROUP_ID_STAGE,
       advanced: true,
     }),
     /** 2D affine model placement inside the stage viewport. */
     transform: Live2dTransformConfig.prefault({}).meta({
-      group: 'stage',
+      group: UI_GROUP_ID_STAGE,
     }),
     /** Stage sway and background rendering configuration. */
     stage: Live2dStageConfig.prefault({}).meta({
-      group: 'stage',
+      group: UI_GROUP_ID_STAGE,
     }),
     /** Locks interactive pointer drag and wheel zoom in the WebGL2 viewport when `true`. */
     interactionLocked: z.boolean().default(false).meta({
       title: '锁定视口拖拽与缩放',
       description: 'OBS 推流时建议开启，防止误触移动模型位置',
-      group: 'stage',
+      group: UI_GROUP_ID_STAGE,
     }),
   })
   .strict()
@@ -441,21 +444,19 @@ export const Live2dPluginConfig = z
     title: 'WebGL Live2D 形象渲染配置',
     uiGroups: [
       {
-        id: 'model',
+        id: UI_GROUP_ID_MODEL,
         title: '模型资源',
         order: UI_GROUP_ORDER_MODEL,
       },
       {
-        id: 'stage',
+        id: UI_GROUP_ID_STAGE,
         title: '舞台、变换与口型同步',
         order: UI_GROUP_ORDER_STAGE,
       },
       {
-        id: 'server',
+        id: UI_GROUP_ID_SERVER,
         title: 'WebGL 服务与安全令牌',
         order: UI_GROUP_ORDER_SERVER,
-        collapsible: true,
-        defaultCollapsed: true,
       },
     ],
   })
