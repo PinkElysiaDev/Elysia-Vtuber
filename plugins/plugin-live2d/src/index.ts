@@ -56,6 +56,8 @@ export {
   createLive2dError,
   DEFAULT_BG_ALPHA,
   DEFAULT_BG_COLOR,
+  DEFAULT_CUBISM_CORE_URL,
+  DEFAULT_CUBISM_SDK_DOWNLOAD_TIMEOUT_MS,
   DEFAULT_LIP_SYNC_GAIN,
   DEFAULT_LIVE2D_HOST,
   DEFAULT_LIVE2D_PORT,
@@ -133,6 +135,14 @@ export {
   type ParsedMotion3Document,
   parseMotion3Document,
 } from './cubism-motion.ts'
+export {
+  type CubismSdkEnsureResult,
+  type CubismSdkSource,
+  type EnsureCubismCoreSdkOptions,
+  ensureCubismCoreSdk,
+  isValidCubismCoreScript,
+  type Live2dSdkFetchFn,
+} from './cubism-sdk-fetcher.ts'
 export {
   type AudioLevelSampleLike,
   type AudioLevelsFrameLike,

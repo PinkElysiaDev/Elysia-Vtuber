@@ -27,8 +27,8 @@ import { createLive2dCommandsAddon } from './addons/commands-addon.ts'
 import { createLive2dPermissionsAddon } from './addons/permissions-addon.ts'
 import { createLive2dWebuiAddon } from './addons/webui-addon.ts'
 import {
-  CUBISM_CORE_JS_FILENAME,
   createLive2dError,
+  DEFAULT_CUBISM_SDK_DOWNLOAD_TIMEOUT_MS,
   LIVE2D_EVENT_EXECUTOR_STATE,
   LIVE2D_EVENT_MODEL_LOADED,
   LIVE2D_EVENT_STAGE_CHANGED,
@@ -65,16 +65,16 @@ import {
   LIVE2D_SILENT_WRITEBACK_ACTOR,
   Live2dConfigWritebackCoordinator,
 } from './config-writeback.ts'
+import { ensureCubismCoreSdk, type Live2dSdkFetchFn } from './cubism-sdk-fetcher.ts'
 import {
   type ModelValidationLimits,
-  readConfinedFileBounded,
   scanModelsDirectory,
   type ValidatedModelPackage,
   validateExtraModelAsset,
   validateModelPackage,
   validateStageBackgroundImage,
 } from './model-validator.ts'
-import { Live2dWebglHub, MAX_CUBISM_CORE_JS_BYTES } from './webgl-hub.ts'
+import { Live2dWebglHub } from './webgl-hub.ts'
 
 const LIVE2D_LOGGER_SCOPE = 'plugin-live2d'
 const LIVE2D_SERVICE_EFFECT_LABEL = 'plugin-live2d:service'
@@ -92,9 +92,21 @@ const CONFIG_POINTER_SEGMENT = 'config'
 const INTERACTION_LOCKED_SECTION_KEY = 'interactionLocked'
 const STAGE_SECTION_KEY = 'stage'
 const TRANSFORM_SECTION_KEY = 'transform'
+const SDK_DIR_SECTION_KEY = 'sdkDir'
+const AUTO_DOWNLOAD_SDK_SECTION_KEY = 'autoDownloadSdk'
+const CUBISM_CORE_URL_SECTION_KEY = 'cubismCoreUrl'
 const DEFAULT_SUBTITLE_STYLE = 'default'
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const OFFLINE_RESPONSE_TEXT = 'Live2D WebGL renderer offline'
+const CONTENT_TYPE_TEXT_PLAIN = 'text/plain; charset=utf-8'
+const CACHE_CONTROL_NO_STORE = 'no-store'
+const LIVE2D_OFFLINE_ERROR = 'live2d-offline'
+const CONFIG_RECONCILED_STATUS_APPLIED = 'applied'
+const CUBISM_SDK_SOURCE_DOWNLOADED = 'downloaded'
 
 const BASE_WEBGL_FEATURES = ['webgl2', 'lip-sync', 'subtitle', 'stage', 'transform'] as const
+const CUBISM_WEBGL_FEATURES = ['motion3', 'stencil-mask', 'cubism-core-js'] as const
+const PREVIEW_WEBGL_FEATURES = ['texture-preview'] as const
 
 /**
  * Optional runtime overrides accepted by {@link Live2dService} and {@link createLive2dPlugin}
@@ -115,6 +127,10 @@ export interface Live2dServiceRuntimeOptions {
   readonly lipSyncSilenceHoldMs?: number
   /** Optional custom model package resource caps. */
   readonly modelValidationLimits?: Partial<ModelValidationLimits>
+  /** Optional custom Fetch function for downloading `live2dcubismcore.min.js`. */
+  readonly sdkFetchFn?: Live2dSdkFetchFn
+  /** Optional timeout override in milliseconds for Cubism Core SDK auto-download. */
+  readonly sdkDownloadTimeoutMs?: number
   /** Injectable wall-clock function returning UTC milliseconds. */
   readonly now?: () => number
 }
@@ -122,7 +138,7 @@ export interface Live2dServiceRuntimeOptions {
 interface MutableLive2dModelState {
   isLoaded: boolean
   backend: Live2dRenderBackend
-  sdkAvailable: boolean
+  isSdkAvailable: boolean
   path: string
   expressions: string[]
   motions: string[]
@@ -164,44 +180,57 @@ function hasPointerTargetingSection(
   )
 }
 
-function buildWebuiOriginFromSnapshot(ctx: Context): string | null {
-  const webui = ctx.config.getSnapshot().data.webui
-  if (!webui.enabled) return null
+function resolveHostRuntimeRootDir(ctx: Context): string | undefined {
+  const hostRuntime = ctx.get('hostRuntime', true) as { readonly rootDir?: unknown } | undefined
+  return typeof hostRuntime?.rootDir === 'string' && hostRuntime.rootDir.length > 0
+    ? hostRuntime.rootDir
+    : undefined
+}
+
+function resolveActiveWebuiOrigin(ctx: Context): string | null {
   const webuiService = ctx.get('webui', true) as { readonly baseUrl?: string | null } | undefined
-  if (typeof webuiService?.baseUrl === 'string' && webuiService.baseUrl.length > 0) {
+  if (webuiService === undefined) return null
+  const webuiConfig = ctx.config.getSnapshot().data.webui
+  if (!webuiConfig.enabled) return null
+  if (typeof webuiService.baseUrl === 'string' && webuiService.baseUrl.length > 0) {
     return webuiService.baseUrl.replace(/\/$/, '')
   }
-  const scheme = webui.tls !== undefined ? HTTPS_URL_SCHEME : HTTP_URL_SCHEME
-  return `${scheme}${webui.host}:${String(webui.port)}`
+  const scheme = webuiConfig.tls !== undefined ? HTTPS_URL_SCHEME : HTTP_URL_SCHEME
+  return `${scheme}${webuiConfig.host}:${String(webuiConfig.port)}`
 }
 
 function buildWebglAssetsFromValidatedPackage(
   canonicalModelsRoot: string,
-  pkg: ValidatedModelPackage,
+  modelPackage: ValidatedModelPackage,
 ): Live2dWebglModelAssets {
   const expressionFiles: Record<string, string> = {}
-  for (const expr of pkg.expressions) {
-    expressionFiles[expr.name] = toPosixRelative(canonicalModelsRoot, expr.canonicalPath)
+  for (const expression of modelPackage.expressions) {
+    expressionFiles[expression.name] = toPosixRelative(
+      canonicalModelsRoot,
+      expression.canonicalPath,
+    )
   }
   const motionFiles: Record<string, string> = {}
-  for (const motion of pkg.motions) {
+  for (const motion of modelPackage.motions) {
     motionFiles[motion.name] = toPosixRelative(canonicalModelsRoot, motion.canonicalPath)
   }
   return Object.freeze({
-    relativeModelPath: pkg.relativeModelPath,
-    moc3RelPath: toPosixRelative(canonicalModelsRoot, pkg.canonicalMoc3Path),
+    relativeModelPath: modelPackage.relativeModelPath,
+    moc3RelPath: toPosixRelative(canonicalModelsRoot, modelPackage.canonicalMoc3Path),
     textureRelPaths: Object.freeze(
-      pkg.textures.map((tex) => toPosixRelative(canonicalModelsRoot, tex.canonicalPath)),
+      modelPackage.textures.map((texture) =>
+        toPosixRelative(canonicalModelsRoot, texture.canonicalPath),
+      ),
     ),
     expressionFiles: Object.freeze(expressionFiles),
     motionFiles: Object.freeze(motionFiles),
   })
 }
 
-function computeHonestFeatures(sdkAvailable: boolean): readonly string[] {
+function computeHonestFeatures(isCubismBackend: boolean): readonly string[] {
   return Object.freeze([
     ...BASE_WEBGL_FEATURES,
-    ...(sdkAvailable ? ['motion3', 'stencil-mask', 'cubism-core-js'] : ['texture-preview']),
+    ...(isCubismBackend ? CUBISM_WEBGL_FEATURES : PREVIEW_WEBGL_FEATURES),
   ])
 }
 
@@ -218,19 +247,22 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
   private readonly serviceCtx: Context
   private readonly runtimeOptions: Live2dServiceRuntimeOptions
+  private readonly rootDir: string
   private readonly resolvedModelsDir: string
   private readonly fallbackRedactor = createSecretRedactor()
   private readonly resolvedStageBgDir: string
-  private readonly resolvedSdkDir: string
   private readonly now: () => number
   private readonly stateSubscribers = new Set<(frame: Live2dWebglPushFrame) => void>()
 
+  private resolvedSdkDir: string
+  private sdkAbortController: AbortController | null = null
   private config: Live2dPluginConfig
   private activeCanonicalModelRoot: string | null = null
+  private activeCanonicalModelsRoot: string | null = null
   private modelState: MutableLive2dModelState
   private transformState: Live2dTransformConfig
   private stageState: Live2dStageConfig
-  private interactionLocked: boolean
+  private isInteractionLocked: boolean
   private webglHub: Live2dWebglHub | null = null
   private activeToken = ''
   private writebackCoordinator: Live2dConfigWritebackCoordinator | null = null
@@ -248,17 +280,18 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.now = this.runtimeOptions.now ?? Date.now
     this.config = Live2dPluginConfig.parse(rawConfig ?? {})
 
-    const rootDir = this.runtimeOptions.rootDir ?? process.cwd()
+    const rootDir = this.runtimeOptions.rootDir ?? resolveHostRuntimeRootDir(ctx) ?? process.cwd()
+    this.rootDir = rootDir
     this.resolvedModelsDir = resolveConfiguredDirectory(this.config.modelsDir, rootDir)
     this.resolvedStageBgDir = resolveConfiguredDirectory(this.config.stageBackgroundDir, rootDir)
     this.resolvedSdkDir = resolveConfiguredDirectory(this.config.sdkDir, rootDir)
     this.transformState = { ...this.config.transform }
     this.stageState = { ...this.config.stage }
-    this.interactionLocked = this.config.interactionLocked
+    this.isInteractionLocked = this.config.interactionLocked
     this.modelState = {
       isLoaded: false,
       backend: Live2dRenderBackend.WEBGL_PREVIEW,
-      sdkAvailable: false,
+      isSdkAvailable: false,
       path: this.config.activeModelPath,
       expressions: [],
       motions: [],
@@ -285,9 +318,12 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** @inheritdoc */
   async serveWebglAsset(routePath: string): Promise<Response> {
     if (this.webglHub === null) {
-      return new Response('Live2D WebGL renderer offline', {
-        status: 503,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      return new Response(OFFLINE_RESPONSE_TEXT, {
+        status: HTTP_STATUS_SERVICE_UNAVAILABLE,
+        headers: {
+          'Content-Type': CONTENT_TYPE_TEXT_PLAIN,
+          'Cache-Control': CACHE_CONTROL_NO_STORE,
+        },
       })
     }
     return this.webglHub.serveAssetByRoutePath(routePath)
@@ -298,54 +334,15 @@ export class Live2dService extends Service implements Live2dServiceApi {
     await this.serviceCtx.effect(async () => {
       const token = this.resolveRendererToken()
       this.activeToken = token
-      await this.detectOptionalCubismSdk()
+      const sdkAbortController = new AbortController()
+      this.sdkAbortController = sdkAbortController
+      await this.ensureOptionalCubismSdk()
 
       const writeback = this.createWritebackCoordinator()
-      const hub = new Live2dWebglHub({
-        token,
-        modelsDir: this.resolvedModelsDir,
-        stageBackgroundDir: this.resolvedStageBgDir,
-        sdkDir: this.resolvedSdkDir,
-        getState: () => this.getWebglState(),
-        onClientTelemetry: (fps, backend) => {
-          this.modelState.fps = fps
-          if (backend === Live2dRenderBackend.WEBGL_CUBISM && this.modelState.sdkAvailable) {
-            this.modelState.backend = Live2dRenderBackend.WEBGL_CUBISM
-          } else if (
-            backend === Live2dRenderBackend.WEBGL_PREVIEW &&
-            this.modelState.backend !== Live2dRenderBackend.WEBGL_PREVIEW
-          ) {
-            this.modelState.backend = Live2dRenderBackend.WEBGL_PREVIEW
-            this.serviceCtx
-              .logger(LIVE2D_LOGGER_SCOPE)
-              .warn(
-                { sdkAvailable: this.modelState.sdkAvailable },
-                'WebGL client downgraded Live2D backend to webgl-preview (Cubism SDK load or moc3 init failed)',
-              )
-          }
-        },
-        onClientStageChanged: (event) => this.applyRemoteStageChanged(event),
-      })
-
+      const hub = this.createWebglHub(token)
       this.writebackCoordinator = writeback
       this.webglHub = hub
-
-      const hasWebui = this.serviceCtx.get('webui', true) !== undefined
-      if (this.config.standaloneEnabled && !hasWebui) {
-        try {
-          await hub.startStandalone(this.config.host, this.config.port)
-        } catch (error: unknown) {
-          writeback.dispose()
-          await hub.close()
-          this.writebackCoordinator = null
-          this.webglHub = null
-          throw createLive2dError({
-            code: Live2dErrorCode.EXECUTOR_START_FAILED,
-            message: `Failed to start standalone WebGL Live2D server on ${this.config.host}:${String(this.config.port)}`,
-            cause: error,
-          })
-        }
-      }
+      await this.startStandaloneIfNeeded(hub, writeback)
 
       this.isOnline = true
       this.serviceCtx.emit(
@@ -357,16 +354,12 @@ export class Live2dService extends Service implements Live2dServiceApi {
         void this.reconcileExternalConfigChange(event)
       })
       this.mountOptionalAddons()
-
-      if (this.config.activeModelPath.trim().length > 0) {
-        const loadOutcome = await this.loadModel(this.config.activeModelPath)
-        if (loadOutcome.ok) await this.replayConfiguredExtraAssets()
-      }
+      await this.loadInitialModelIfConfigured()
 
       this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).info(
         {
           backend: this.modelState.backend,
-          sdkAvailable: this.modelState.sdkAvailable,
+          sdkAvailable: this.modelState.isSdkAvailable,
           standalonePort: hub.boundPort,
         },
         'live2d webgl renderer service online',
@@ -374,6 +367,8 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
       return async () => {
         detachConfigListener()
+        sdkAbortController.abort()
+        this.sdkAbortController = null
         writeback.dispose()
         this.isOnline = false
         this.stateSubscribers.clear()
@@ -413,7 +408,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       mouthOpenY: this.modelState.mouthOpenY,
       transform: Object.freeze({ ...this.transformState }),
       stage: Object.freeze({ ...this.stageState }),
-      interactionLocked: this.interactionLocked,
+      interactionLocked: this.isInteractionLocked,
       emotionKeys: Object.freeze(Object.keys(this.config.emotionMap)),
     })
   }
@@ -422,7 +417,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   getWebglState(): Live2dWebglStatePayload {
     return Object.freeze({
       backend: this.modelState.backend,
-      sdkAvailable: this.modelState.sdkAvailable,
+      sdkAvailable: this.modelState.isSdkAvailable,
       connected: this.connected,
       clientCount: this.webglHub?.clientCount ?? 0,
       model: this.getStatus(),
@@ -431,7 +426,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       mouthOpenY: this.modelState.mouthOpenY,
       transform: Object.freeze({ ...this.transformState }),
       stage: Object.freeze({ ...this.stageState }),
-      interactionLocked: this.interactionLocked,
+      interactionLocked: this.isInteractionLocked,
       subtitle: this.modelState.subtitle,
       updatedAt: this.now(),
     })
@@ -440,8 +435,8 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** Return the tokenized WebGL renderer URL (`/public/plugin-live2d` or standalone loopback). */
   getRendererUrl(): string | null {
     if (!this.connected) return null
-    const webuiOrigin = buildWebuiOriginFromSnapshot(this.serviceCtx)
-    if (webuiOrigin !== null && this.serviceCtx.get('webui', true) !== undefined) {
+    const webuiOrigin = resolveActiveWebuiOrigin(this.serviceCtx)
+    if (webuiOrigin !== null) {
       return `${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/?token=${encodeURIComponent(this.activeToken)}`
     }
     return this.webglHub?.standaloneUrl ?? null
@@ -492,25 +487,26 @@ export class Live2dService extends Service implements Live2dServiceApi {
       return Object.freeze({
         ok: false,
         diagnostics: validation.package.diagnostics,
-        error: 'live2d-offline',
+        error: LIVE2D_OFFLINE_ERROR,
       })
     }
 
-    await this.detectOptionalCubismSdk()
-    const pkg = validation.package
+    await this.ensureOptionalCubismSdk()
+    const modelPackage = validation.package
     const canonicalModelsRoot = path.resolve(
-      pkg.canonicalModel3Path,
-      ...pkg.relativeModelPath.split('/').map(() => '..'),
+      modelPackage.canonicalModel3Path,
+      ...modelPackage.relativeModelPath.split('/').map(() => '..'),
     )
-    this.activeCanonicalModelRoot = pkg.canonicalModelRoot
+    this.activeCanonicalModelRoot = modelPackage.canonicalModelRoot
+    this.activeCanonicalModelsRoot = canonicalModelsRoot
     this.modelState.isLoaded = true
-    this.modelState.path = pkg.relativeModelPath
-    this.modelState.expressions = pkg.expressions.map((item) => item.name)
-    this.modelState.motions = pkg.motions.map((item) => item.name)
+    this.modelState.path = modelPackage.relativeModelPath
+    this.modelState.expressions = modelPackage.expressions.map((expression) => expression.name)
+    this.modelState.motions = modelPackage.motions.map((motion) => motion.name)
     this.modelState.currentExpression = null
     this.modelState.activeMotion = ''
-    this.modelState.diagnostics = pkg.diagnostics
-    this.modelState.assets = buildWebglAssetsFromValidatedPackage(canonicalModelsRoot, pkg)
+    this.modelState.diagnostics = modelPackage.diagnostics
+    this.modelState.assets = buildWebglAssetsFromValidatedPackage(canonicalModelsRoot, modelPackage)
 
     this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
     this.serviceCtx.emit(
@@ -545,31 +541,30 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** Inject an extra expression or motion JSON file relative to the active model directory. */
   async loadExtra(asset: Live2dExtraAssetConfig): Promise<void> {
     this.assertOnline()
-    if (this.activeCanonicalModelRoot === null || this.modelState.assets === null) {
+    if (
+      this.activeCanonicalModelRoot === null ||
+      this.activeCanonicalModelsRoot === null ||
+      this.modelState.assets === null
+    ) {
       throw createLive2dError({
         code: Live2dErrorCode.INVALID_MODEL,
         message: 'Cannot load extra Live2D resource before a model is loaded',
       })
     }
 
-    const check = await validateExtraModelAsset(this.activeCanonicalModelRoot, asset.file)
-    if (!check.isOk) {
+    const validation = await validateExtraModelAsset(this.activeCanonicalModelRoot, asset.file)
+    if (!validation.isOk) {
       throw createLive2dError({
-        code: check.errorCode,
-        message: check.errorMessage,
+        code: validation.errorCode,
+        message: validation.errorMessage,
         details: { file: asset.file, type: asset.type },
       })
     }
 
-    const modelsRoot = path.resolve(
-      this.activeCanonicalModelRoot,
-      ...path
-        .dirname(this.modelState.path)
-        .split('/')
-        .filter(Boolean)
-        .map(() => '..'),
+    const relativeAssetPath = toPosixRelative(
+      this.activeCanonicalModelsRoot,
+      validation.canonicalPath,
     )
-    const relFromModels = toPosixRelative(modelsRoot, check.canonicalPath)
     const label = asset.name ?? path.basename(asset.file, path.extname(asset.file))
 
     if (asset.type === Live2dExtraAssetType.EXPRESSION) {
@@ -580,7 +575,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
         ...this.modelState.assets,
         expressionFiles: Object.freeze({
           ...this.modelState.assets.expressionFiles,
-          [label]: relFromModels,
+          [label]: relativeAssetPath,
         }),
       })
     } else {
@@ -592,7 +587,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
         ...this.modelState.assets,
         motionFiles: Object.freeze({
           ...this.modelState.assets.motionFiles,
-          [motionKey]: relFromModels,
+          [motionKey]: relativeAssetPath,
         }),
       })
     }
@@ -687,43 +682,25 @@ export class Live2dService extends Service implements Live2dServiceApi {
         message: 'display.show durationMs must be a non-negative integer',
       })
     }
-    const runtimeModerator = this.serviceCtx.get('runtime', true) as
-      | {
-          readonly moderateOutboundText?: (
-            text: string,
-          ) =>
-            | { readonly isBlocked: true; readonly reason: string }
-            | { readonly isBlocked: false; readonly text: string }
-        }
-      | undefined
-    let displayText = payload.text
-    if (displayText.length > 0) {
-      if (typeof runtimeModerator?.moderateOutboundText === 'function') {
-        const moderated = runtimeModerator.moderateOutboundText(displayText)
-        if (moderated.isBlocked) {
-          this.modelState.subtitle = null
-          this.pushFrame({ type: 'subtitle', subtitle: null })
-          return
-        }
-        displayText = moderated.text
-      } else {
-        displayText = this.fallbackRedactor.redactString(displayText)
-      }
+
+    const moderatedText = this.moderateSubtitleText(payload.text)
+    if (moderatedText === null || moderatedText.length === 0) {
+      this.modelState.subtitle = null
+      this.pushFrame({ type: 'subtitle', subtitle: null })
+      return
     }
+
     const nowMs = this.now()
-    const subtitle: Live2dSubtitleState | null =
-      displayText.length === 0
-        ? null
-        : Object.freeze({
-            text: displayText,
-            style: payload.style ?? DEFAULT_SUBTITLE_STYLE,
-            emotion: payload.emotion ?? null,
-            expiresAt:
-              payload.durationMs !== undefined && payload.durationMs > 0
-                ? nowMs + payload.durationMs
-                : null,
-            updatedAt: nowMs,
-          })
+    const subtitle: Live2dSubtitleState = Object.freeze({
+      text: moderatedText,
+      style: payload.style ?? DEFAULT_SUBTITLE_STYLE,
+      emotion: payload.emotion ?? null,
+      expiresAt:
+        payload.durationMs !== undefined && payload.durationMs > 0
+          ? nowMs + payload.durationMs
+          : null,
+      updatedAt: nowMs,
+    })
     this.modelState.subtitle = subtitle
     this.pushFrame({ type: 'subtitle', subtitle })
   }
@@ -731,7 +708,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** Lock or unlock interactive viewport dragging and wheel zoom. */
   async setLocked(isLocked: boolean): Promise<void> {
     this.assertOnline()
-    this.interactionLocked = isLocked
+    this.isInteractionLocked = isLocked
     this.pushStageFrame()
   }
 
@@ -745,11 +722,14 @@ export class Live2dService extends Service implements Live2dServiceApi {
     const hasExplicitBgImage = validated.bgImage !== undefined && validated.bgImage.length > 0
     const isEnteringImageMode = validated.bgMode === Live2dBgMode.IMAGE && nextBgImage.length > 0
     if (hasExplicitBgImage || isEnteringImageMode) {
-      const bgCheck = await validateStageBackgroundImage(this.resolvedStageBgDir, nextBgImage)
-      if (!bgCheck.isOk) {
+      const backgroundValidation = await validateStageBackgroundImage(
+        this.resolvedStageBgDir,
+        nextBgImage,
+      )
+      if (!backgroundValidation.isOk) {
         throw createLive2dError({
-          code: bgCheck.errorCode,
-          message: bgCheck.errorMessage,
+          code: backgroundValidation.errorCode,
+          message: backgroundValidation.errorMessage,
           details: { bgImage: nextBgImage },
         })
       }
@@ -788,16 +768,124 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.applyRemoteStageChanged(event)
   }
 
-  private async detectOptionalCubismSdk(): Promise<void> {
-    const sdkProbe = await readConfinedFileBounded(
-      this.resolvedSdkDir,
-      CUBISM_CORE_JS_FILENAME,
-      MAX_CUBISM_CORE_JS_BYTES,
-    )
-    this.modelState.sdkAvailable = sdkProbe.isOk
-    this.modelState.backend = sdkProbe.isOk
+  private createWebglHub(token: string): Live2dWebglHub {
+    return new Live2dWebglHub({
+      token,
+      modelsDir: this.resolvedModelsDir,
+      stageBackgroundDir: this.resolvedStageBgDir,
+      sdkDir: this.resolvedSdkDir,
+      getState: () => this.getWebglState(),
+      onClientTelemetry: (fps, backend) => this.handleClientTelemetry(fps, backend),
+      onClientStageChanged: (event) => this.applyRemoteStageChanged(event),
+    })
+  }
+
+  private handleClientTelemetry(fps: number, backend: Live2dRenderBackend): void {
+    this.modelState.fps = fps
+    if (backend === Live2dRenderBackend.WEBGL_CUBISM && this.modelState.isSdkAvailable) {
+      this.modelState.backend = Live2dRenderBackend.WEBGL_CUBISM
+      return
+    }
+    if (
+      backend === Live2dRenderBackend.WEBGL_PREVIEW &&
+      this.modelState.backend !== Live2dRenderBackend.WEBGL_PREVIEW
+    ) {
+      this.modelState.backend = Live2dRenderBackend.WEBGL_PREVIEW
+      this.serviceCtx
+        .logger(LIVE2D_LOGGER_SCOPE)
+        .warn(
+          { sdkAvailable: this.modelState.isSdkAvailable },
+          'WebGL client downgraded Live2D backend to webgl-preview (Cubism SDK load or moc3 init failed)',
+        )
+    }
+  }
+
+  private async startStandaloneIfNeeded(
+    hub: Live2dWebglHub,
+    writeback: Live2dConfigWritebackCoordinator,
+  ): Promise<void> {
+    const hasWebui = this.serviceCtx.get('webui', true) !== undefined
+    if (!this.config.standaloneEnabled || hasWebui) return
+    try {
+      await hub.startStandalone(this.config.host, this.config.port)
+    } catch (error: unknown) {
+      writeback.dispose()
+      await hub.close()
+      this.writebackCoordinator = null
+      this.webglHub = null
+      throw createLive2dError({
+        code: Live2dErrorCode.EXECUTOR_START_FAILED,
+        message: `Failed to start standalone WebGL Live2D server on ${this.config.host}:${String(this.config.port)}`,
+        cause: error,
+      })
+    }
+  }
+
+  private async loadInitialModelIfConfigured(): Promise<void> {
+    if (this.config.activeModelPath.trim().length === 0) return
+    const loadOutcome = await this.loadModel(this.config.activeModelPath)
+    if (loadOutcome.ok) await this.replayConfiguredExtraAssets()
+  }
+
+  private moderateSubtitleText(rawText: string): string | null {
+    if (rawText.length === 0) return ''
+    const runtimeModerator = this.serviceCtx.get('runtime', true) as
+      | {
+          readonly moderateOutboundText?: (
+            text: string,
+          ) =>
+            | { readonly isBlocked: true; readonly reason: string }
+            | { readonly isBlocked: false; readonly text: string }
+        }
+      | undefined
+    if (typeof runtimeModerator?.moderateOutboundText !== 'function') {
+      return this.fallbackRedactor.redactString(rawText)
+    }
+    const moderationResult = runtimeModerator.moderateOutboundText(rawText)
+    return moderationResult.isBlocked ? null : moderationResult.text
+  }
+
+  private async ensureOptionalCubismSdk(): Promise<void> {
+    const result = await ensureCubismCoreSdk({
+      sdkDir: this.resolvedSdkDir,
+      url: this.config.cubismCoreUrl,
+      autoDownloadSdk: this.config.autoDownloadSdk,
+      timeoutMs: this.runtimeOptions.sdkDownloadTimeoutMs ?? DEFAULT_CUBISM_SDK_DOWNLOAD_TIMEOUT_MS,
+      fetchFn: this.runtimeOptions.sdkFetchFn,
+      signal: this.sdkAbortController?.signal,
+    })
+    this.modelState.isSdkAvailable = result.isAvailable
+    this.modelState.backend = result.isAvailable
       ? Live2dRenderBackend.WEBGL_CUBISM
       : Live2dRenderBackend.WEBGL_PREVIEW
+
+    const logger = this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE)
+    if (result.source === CUBISM_SDK_SOURCE_DOWNLOADED) {
+      logger.info(
+        {
+          url: this.config.cubismCoreUrl,
+          sdkDir: this.resolvedSdkDir,
+          byteLength: result.byteLength,
+        },
+        'downloaded and cached Cubism Core WebGL runtime',
+      )
+      return
+    }
+    if (
+      !result.isAvailable &&
+      this.config.autoDownloadSdk &&
+      result.failureReason !== undefined &&
+      this.sdkAbortController?.signal.aborted !== true
+    ) {
+      logger.warn(
+        {
+          url: this.config.cubismCoreUrl,
+          sdkDir: this.resolvedSdkDir,
+          reason: result.failureReason,
+        },
+        'failed to auto-download Cubism Core runtime; falling back to webgl-preview',
+      )
+    }
   }
 
   private pushStageFrame(): void {
@@ -805,7 +893,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       type: 'stage',
       stage: Object.freeze({ ...this.stageState }),
       transform: Object.freeze({ ...this.transformState }),
-      interactionLocked: this.interactionLocked,
+      interactionLocked: this.isInteractionLocked,
       updatedAt: this.now(),
     })
   }
@@ -847,6 +935,24 @@ export class Live2dService extends Service implements Live2dServiceApi {
     })
   }
 
+  private collectAncestorFiberUids(): ReadonlySet<number> {
+    const ancestorFiberUids = new Set<number>()
+    const visitedFibers = new Set<unknown>()
+    let cursor = this.serviceCtx.fiber as
+      | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
+      | null
+      | undefined
+    while (cursor !== undefined && cursor !== null && !visitedFibers.has(cursor)) {
+      visitedFibers.add(cursor)
+      if (typeof cursor.uid === 'number') ancestorFiberUids.add(cursor.uid)
+      cursor = cursor.parent?.fiber as
+        | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
+        | null
+        | undefined
+    }
+    return ancestorFiberUids
+  }
+
   private resolveInstanceEntryId(): string | undefined {
     const explicit = this.runtimeOptions.entryId?.trim()
     if (explicit !== undefined && explicit.length > 0) return explicit
@@ -857,18 +963,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       | undefined
     if (typeof loader?.getEntryFiberUid !== 'function') return undefined
 
-    const ancestorFiberUids = new Set<number>()
-    const visitedFibers = new Set<unknown>()
-    let cursor = this.serviceCtx.fiber as
-      | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
-      | undefined
-    while (cursor !== undefined && cursor !== null && !visitedFibers.has(cursor)) {
-      visitedFibers.add(cursor)
-      if (typeof cursor.uid === 'number') ancestorFiberUids.add(cursor.uid)
-      cursor = cursor.parent?.fiber as
-        | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
-        | undefined
-    }
+    const ancestorFiberUids = this.collectAncestorFiberUids()
     if (ancestorFiberUids.size === 0) return undefined
 
     const entries = this.serviceCtx.config.getSnapshot().data.entries
@@ -925,7 +1020,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
   private async reconcileExternalConfigChange(event: ConfigReconciledEvent): Promise<void> {
     if (
-      event.status !== 'applied' ||
+      event.status !== CONFIG_RECONCILED_STATUS_APPLIED ||
       event.actor === LIVE2D_SILENT_WRITEBACK_ACTOR ||
       this.writebackCoordinator?.isSuppressingEcho === true
     ) {
@@ -944,14 +1039,16 @@ export class Live2dService extends Service implements Live2dServiceApi {
     const parsed = Live2dPluginConfig.safeParse(entry.config)
     if (!parsed.success) return
 
+    const prevConfig = this.config
     const nextConfig = parsed.data
     this.config = nextConfig
     if (!this.connected) return
 
-    await this.pushExternalConfigDiffs(nextConfig, entryIndex, event.changedPointers)
+    await this.pushExternalConfigDiffs(prevConfig, nextConfig, entryIndex, event.changedPointers)
   }
 
   private async pushExternalConfigDiffs(
+    prevConfig: Live2dPluginConfig,
     nextConfig: Live2dPluginConfig,
     entryIndex: number,
     changedPointers: readonly string[],
@@ -959,7 +1056,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     const writeback = this.writebackCoordinator
     const shouldSyncLocked =
       hasPointerTargetingSection(changedPointers, entryIndex, INTERACTION_LOCKED_SECTION_KEY) &&
-      this.interactionLocked !== nextConfig.interactionLocked
+      this.isInteractionLocked !== nextConfig.interactionLocked
     const shouldSyncStage =
       hasPointerTargetingSection(changedPointers, entryIndex, STAGE_SECTION_KEY) &&
       writeback?.hasPendingStageEdits !== true &&
@@ -968,8 +1065,16 @@ export class Live2dService extends Service implements Live2dServiceApi {
       hasPointerTargetingSection(changedPointers, entryIndex, TRANSFORM_SECTION_KEY) &&
       writeback?.hasPendingTransformEdits !== true &&
       !isJsonValueEqual(this.transformState, nextConfig.transform)
+    const shouldSyncSdk =
+      (hasPointerTargetingSection(changedPointers, entryIndex, SDK_DIR_SECTION_KEY) &&
+        prevConfig.sdkDir !== nextConfig.sdkDir) ||
+      (hasPointerTargetingSection(changedPointers, entryIndex, AUTO_DOWNLOAD_SDK_SECTION_KEY) &&
+        prevConfig.autoDownloadSdk !== nextConfig.autoDownloadSdk) ||
+      (hasPointerTargetingSection(changedPointers, entryIndex, CUBISM_CORE_URL_SECTION_KEY) &&
+        prevConfig.cubismCoreUrl !== nextConfig.cubismCoreUrl)
 
     try {
+      if (shouldSyncSdk) await this.syncSdkConfigChange(nextConfig.sdkDir)
       if (shouldSyncLocked) await this.setLocked(nextConfig.interactionLocked)
       if (shouldSyncStage) await this.applyStage(nextConfig.stage)
       if (shouldSyncTransform) await this.applyTransform(nextConfig.transform)
@@ -977,6 +1082,20 @@ export class Live2dService extends Service implements Live2dServiceApi {
       this.serviceCtx
         .logger(LIVE2D_LOGGER_SCOPE)
         .warn({ err: error }, 'failed to apply external Live2D config changes')
+    }
+  }
+
+  private async syncSdkConfigChange(nextSdkDir: string): Promise<void> {
+    const prevSdkAvailable = this.modelState.isSdkAvailable
+    const prevBackend = this.modelState.backend
+    this.resolvedSdkDir = resolveConfiguredDirectory(nextSdkDir, this.rootDir)
+    this.webglHub?.setSdkDir(this.resolvedSdkDir)
+    await this.ensureOptionalCubismSdk()
+    if (
+      this.modelState.isSdkAvailable !== prevSdkAvailable ||
+      this.modelState.backend !== prevBackend
+    ) {
+      this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
     }
   }
 
@@ -989,6 +1108,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.modelState.assets = null
     this.modelState.subtitle = null
     this.activeCanonicalModelRoot = null
+    this.activeCanonicalModelsRoot = null
   }
 
   private assertOnline(): void {

@@ -18,7 +18,7 @@ import {
   CUBISM_CORE_JS_FILENAME,
   DEFAULT_LIVE2D_HOST,
   LIVE2D_PUBLIC_BASE_PATH,
-  type Live2dRenderBackend,
+  Live2dRenderBackend,
   type Live2dStageChangedEvent,
   type Live2dWebglPushFrame,
   type Live2dWebglStatePayload,
@@ -84,11 +84,27 @@ const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const HTTP_STATUS_INTERNAL_SERVER_ERROR = 500
 const MAX_CONSECUTIVE_SLOW_DROPS = 3
 const LIVE2D_TOKEN_HEADER = 'x-live2d-token'
 const WS_PROTOCOL_NAME = 'elysia-live2d'
 const WS_PROTOCOL_PREFIX = 'elysia-live2d.'
 const DUMMY_LOOPBACK_ORIGIN = 'http://127.0.0.1'
+const LOCAL_REMOTE_ADDRESS_FALLBACK = 'local'
+const TOKEN_HASH_ALGORITHM = 'sha256'
+const RENDERER_SCRIPT_ROUTE = '/renderer.js'
+const INDEX_HTML_ROUTE = '/index.html'
+const SNAPSHOT_ROUTE = '/snapshot'
+const WS_ROUTE_SUFFIX = '/ws'
+const MODEL_ASSET_ROUTE_PREFIX = '/assets/model/'
+const BG_ASSET_ROUTE_PREFIX = '/assets/bg/'
+const SDK_CORE_ROUTE = `/sdk/${CUBISM_CORE_JS_FILENAME}`
+const CONTENT_TYPE_TEXT_PLAIN = 'text/plain'
+const CONTENT_TYPE_JS = 'text/javascript; charset=utf-8'
+const CONTENT_TYPE_JSON = 'application/json; charset=utf-8'
+const CONTENT_TYPE_HTML = 'text/html; charset=utf-8'
+const CLIENT_MESSAGE_TELEMETRY = 'client.telemetry'
+const CLIENT_MESSAGE_STAGE_CHANGED = 'stage.changed'
 const RAW_TRAVERSAL_SEGMENT_PATTERN =
   /(?:^|\/|%2f|%5c|\\)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|%2f|%5c|\\|$|\?)/i
 
@@ -96,11 +112,11 @@ const STATIC_MIME_AND_CAP_BY_EXT: Readonly<
   Record<string, { readonly mime: string; readonly maxBytes: number }>
 > = Object.freeze({
   '.moc3': { mime: 'application/octet-stream', maxBytes: MAX_MOC3_BYTES },
-  '.json': { mime: 'application/json; charset=utf-8', maxBytes: MAX_MODEL3_JSON_BYTES },
+  '.json': { mime: CONTENT_TYPE_JSON, maxBytes: MAX_MODEL3_JSON_BYTES },
   '.png': { mime: 'image/png', maxBytes: MAX_TEXTURE_FILE_BYTES },
   '.jpg': { mime: 'image/jpeg', maxBytes: MAX_TEXTURE_FILE_BYTES },
   '.jpeg': { mime: 'image/jpeg', maxBytes: MAX_TEXTURE_FILE_BYTES },
-  '.js': { mime: 'text/javascript; charset=utf-8', maxBytes: MAX_CUBISM_CORE_JS_BYTES },
+  '.js': { mime: CONTENT_TYPE_JS, maxBytes: MAX_CUBISM_CORE_JS_BYTES },
 })
 
 /** Structural HTTP upgrade request shape compatible with Node `IncomingMessage` and WebUI seam. */
@@ -172,12 +188,12 @@ interface TrackedWsClient {
 
 function normalizeRemoteAddress(rawAddress: string | undefined): string {
   const trimmed = rawAddress?.trim()
-  if (!trimmed) return 'local'
+  if (!trimmed) return LOCAL_REMOTE_ADDRESS_FALLBACK
   return trimmed.replace(IPV4_MAPPED_PREFIX_PATTERN, '').toLowerCase()
 }
 
 function buildRateBucketKey(token: string, remoteAddress: string | undefined): string {
-  const tokenFingerprint = createHash('sha256')
+  const tokenFingerprint = createHash(TOKEN_HASH_ALGORITHM)
     .update(token)
     .digest('hex')
     .slice(0, TOKEN_FINGERPRINT_HEX_LENGTH)
@@ -186,10 +202,24 @@ function buildRateBucketKey(token: string, remoteAddress: string | undefined): s
 
 function isTokenEqualTimingSafe(candidate: string, expected: string): boolean {
   if (candidate.length === 0 || expected.length === 0) return false
-  const a = Buffer.from(candidate, 'utf8')
-  const b = Buffer.from(expected, 'utf8')
-  if (a.byteLength !== b.byteLength) return false
-  return timingSafeEqual(a, b)
+  const candidateBuffer = Buffer.from(candidate, 'utf8')
+  const expectedBuffer = Buffer.from(expected, 'utf8')
+  if (candidateBuffer.byteLength !== expectedBuffer.byteLength) return false
+  return timingSafeEqual(candidateBuffer, expectedBuffer)
+}
+
+function resolvePositiveOption(
+  value: number | undefined,
+  fallback: number,
+  options?: { readonly min?: number; readonly isInteger?: boolean },
+): number {
+  const candidate = value ?? fallback
+  const minValue = options?.min ?? 0
+  const isValid =
+    Number.isFinite(candidate) &&
+    (options?.min === undefined ? candidate > 0 : candidate >= minValue)
+  if (!isValid) return fallback
+  return options?.isInteger ? Math.floor(candidate) : candidate
 }
 
 function readHeaderString(
@@ -238,8 +268,8 @@ function decodeSafeSubpath(rawSubpath: string): string | null {
   try {
     const decoded = rawSubpath
       .split('/')
-      .filter((seg) => seg.length > 0)
-      .map((seg) => decodeURIComponent(seg))
+      .filter((segment) => segment.length > 0)
+      .map((segment) => decodeURIComponent(segment))
       .join('/')
     return decoded.length > 0 ? decoded : null
   } catch {
@@ -289,12 +319,14 @@ export class Live2dWebglHub {
   private readonly wsServer: WebSocketServer
   private readonly clients = new Set<TrackedWsClient>()
   private readonly sharedRateBuckets = new Map<string, SharedInboundRateBucket>()
+  private sdkDir: string
   private standaloneServer: Server | null = null
   private standaloneBoundPort = 0
   private standaloneHost = DEFAULT_LIVE2D_HOST
 
   constructor(options: Live2dWebglHubOptions) {
     this.options = options
+    this.sdkDir = options.sdkDir
     this.wsServer = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_LIVE2D_WS_INBOUND_BYTES,
@@ -313,6 +345,11 @@ export class Live2dWebglHub {
   /** Concrete bound TCP port of the standalone loopback server, or `0` when not running. */
   get boundPort(): number {
     return this.standaloneBoundPort
+  }
+
+  /** Update the confined directory used to serve `live2dcubismcore.min.js`. */
+  setSdkDir(nextSdkDir: string): void {
+    this.sdkDir = nextSdkDir
   }
 
   /** Direct standalone loopback URL with token, or `null` when standalone server is not active. */
@@ -342,35 +379,35 @@ export class Live2dWebglHub {
    */
   async serveAssetByRoutePath(routePath: string): Promise<Response> {
     if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(routePath)) {
-      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', 'text/plain')
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', CONTENT_TYPE_TEXT_PLAIN)
     }
     const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`
-    if (normalizedPath === '/renderer.js') {
+    if (normalizedPath === RENDERER_SCRIPT_ROUTE) {
       return new Response(LIVE2D_WEBGL_RENDERER_SCRIPT, {
         status: HTTP_STATUS_OK,
         headers: {
-          'Content-Type': 'text/javascript; charset=utf-8',
+          'Content-Type': CONTENT_TYPE_JS,
           'Cache-Control': 'no-cache',
           'X-Content-Type-Options': 'nosniff',
         },
       })
     }
-    if (normalizedPath.startsWith('/assets/model/')) {
+    if (normalizedPath.startsWith(MODEL_ASSET_ROUTE_PREFIX)) {
       return this.serveConfinedStaticAsset(
         this.options.modelsDir,
-        normalizedPath.slice('/assets/model/'.length),
+        normalizedPath.slice(MODEL_ASSET_ROUTE_PREFIX.length),
       )
     }
-    if (normalizedPath.startsWith('/assets/bg/')) {
+    if (normalizedPath.startsWith(BG_ASSET_ROUTE_PREFIX)) {
       return this.serveConfinedStaticAsset(
         this.options.stageBackgroundDir,
-        normalizedPath.slice('/assets/bg/'.length),
+        normalizedPath.slice(BG_ASSET_ROUTE_PREFIX.length),
       )
     }
-    if (normalizedPath === `/sdk/${CUBISM_CORE_JS_FILENAME}`) {
-      return this.serveConfinedStaticAsset(this.options.sdkDir, CUBISM_CORE_JS_FILENAME)
+    if (normalizedPath === SDK_CORE_ROUTE) {
+      return this.serveConfinedStaticAsset(this.sdkDir, CUBISM_CORE_JS_FILENAME)
     }
-    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')
+    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', CONTENT_TYPE_TEXT_PLAIN)
   }
 
   /**
@@ -388,7 +425,7 @@ export class Live2dWebglHub {
     }
 
     const normalizedPath = upgradeCtx.pathname.replace(/\/+$/, '')
-    if (!normalizedPath.endsWith('/ws')) {
+    if (!normalizedPath.endsWith(WS_ROUTE_SUFFIX)) {
       writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_NOT_FOUND, 'Not Found')
       return
     }
@@ -445,8 +482,8 @@ export class Live2dWebglHub {
    */
   async startStandalone(host: string, port: number): Promise<number> {
     if (this.standaloneServer !== null) return this.standaloneBoundPort
-    const server = createServer((req, res) => {
-      void this.handleNodeHttpRequest(req, res)
+    const server = createServer((request, response) => {
+      void this.handleNodeHttpRequest(request, response)
     })
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
       const parsed = new URL(request.url ?? '/', DUMMY_LOOPBACK_ORIGIN)
@@ -466,11 +503,11 @@ export class Live2dWebglHub {
         resolveListen()
       })
     })
-    const addr = server.address() as AddressInfo
+    const addressInfo = server.address() as AddressInfo
     this.standaloneServer = server
     this.standaloneHost = host
-    this.standaloneBoundPort = addr.port
-    return addr.port
+    this.standaloneBoundPort = addressInfo.port
+    return addressInfo.port
   }
 
   /** Close all WebGL viewer sockets and shut down any standalone loopback server cleanly. */
@@ -495,8 +532,10 @@ export class Live2dWebglHub {
   }
 
   private resolveMaxTrackedRateBuckets(): number {
-    const raw = this.options.maxTrackedRateBuckets ?? MAX_TRACKED_RATE_BUCKETS
-    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : MAX_TRACKED_RATE_BUCKETS
+    return resolvePositiveOption(this.options.maxTrackedRateBuckets, MAX_TRACKED_RATE_BUCKETS, {
+      min: 1,
+      isInteger: true,
+    })
   }
 
   private touchRateBucket(bucket: SharedInboundRateBucket, nowMs: number): void {
@@ -595,18 +634,24 @@ export class Live2dWebglHub {
   }
 
   private resolveInboundRatePerSec(): number {
-    const raw = this.options.inboundRatePerSec ?? DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC
-    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC
+    return resolvePositiveOption(
+      this.options.inboundRatePerSec,
+      DEFAULT_LIVE2D_WS_INBOUND_RATE_PER_SEC,
+    )
   }
 
   private resolveInboundBurst(): number {
-    const raw = this.options.inboundBurst ?? DEFAULT_LIVE2D_WS_INBOUND_BURST
-    return Number.isFinite(raw) && raw >= 1 ? raw : DEFAULT_LIVE2D_WS_INBOUND_BURST
+    return resolvePositiveOption(this.options.inboundBurst, DEFAULT_LIVE2D_WS_INBOUND_BURST, {
+      min: 1,
+    })
   }
 
   private resolveMaxRateDrops(): number {
-    const raw = this.options.maxInboundRateDrops ?? DEFAULT_LIVE2D_WS_MAX_RATE_DROPS
-    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : DEFAULT_LIVE2D_WS_MAX_RATE_DROPS
+    return resolvePositiveOption(
+      this.options.maxInboundRateDrops,
+      DEFAULT_LIVE2D_WS_MAX_RATE_DROPS,
+      { min: 1, isInteger: true },
+    )
   }
 
   private consumeInboundMessageToken(client: TrackedWsClient): boolean {
@@ -642,9 +687,12 @@ export class Live2dWebglHub {
     }
     if (!isPlainRecord(parsed) || typeof parsed.type !== 'string') return
 
-    if (parsed.type === 'client.telemetry') {
+    if (parsed.type === CLIENT_MESSAGE_TELEMETRY) {
       const fps = typeof parsed.fps === 'number' && Number.isFinite(parsed.fps) ? parsed.fps : 0
-      const backend = parsed.backend === 'webgl-cubism' ? 'webgl-cubism' : 'webgl-preview'
+      const backend =
+        parsed.backend === Live2dRenderBackend.WEBGL_CUBISM
+          ? Live2dRenderBackend.WEBGL_CUBISM
+          : Live2dRenderBackend.WEBGL_PREVIEW
       this.options.onClientTelemetry?.(Math.max(0, Math.round(fps)), backend)
       return
     }
@@ -652,7 +700,7 @@ export class Live2dWebglHub {
     const currentState = this.options.getState()
     if (currentState.interactionLocked) return
 
-    if (parsed.type === 'stage.changed') {
+    if (parsed.type === CLIENT_MESSAGE_STAGE_CHANGED) {
       try {
         const stage = isPlainRecord(parsed.stage) ? parseStagePatch(parsed.stage) : undefined
         const transform = isPlainRecord(parsed.transform)
@@ -669,29 +717,35 @@ export class Live2dWebglHub {
 
   private async handleFetchRequest(request: Request, basePath: string): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return buildTextResponse(HTTP_STATUS_METHOD_NOT_ALLOWED, 'Method Not Allowed', 'text/plain')
+      return buildTextResponse(
+        HTTP_STATUS_METHOD_NOT_ALLOWED,
+        'Method Not Allowed',
+        CONTENT_TYPE_TEXT_PLAIN,
+      )
     }
 
     const url = new URL(request.url)
     const pathname = url.pathname
 
-    if (pathname === '/renderer.js') {
+    if (pathname === RENDERER_SCRIPT_ROUTE) {
       return this.serveAssetByRoutePath(pathname)
     }
 
     const candidateToken = extractTokenFromRequest(url, request.headers)
     if (!isTokenEqualTimingSafe(candidateToken, this.options.token)) {
-      return buildTextResponse(HTTP_STATUS_UNAUTHORIZED, 'Unauthorized', 'text/plain')
+      return buildTextResponse(HTTP_STATUS_UNAUTHORIZED, 'Unauthorized', CONTENT_TYPE_TEXT_PLAIN)
     }
 
-    if (pathname === '/' || pathname === '' || pathname === '/index.html') {
-      const normalizedBase = basePath === '/' ? '' : basePath.replace(/\/$/, '')
+    if (pathname === '/' || pathname === '' || pathname === INDEX_HTML_ROUTE) {
+      const normalizedBase = basePath.replace(/\/+$/, '')
       const scriptHref =
-        normalizedBase.length > 0 ? `${normalizedBase}/renderer.js` : '/renderer.js'
+        normalizedBase.length > 0
+          ? `${normalizedBase}${RENDERER_SCRIPT_ROUTE}`
+          : RENDERER_SCRIPT_ROUTE
       return new Response(buildLive2dWebglHtml(scriptHref, normalizedBase || '.'), {
         status: HTTP_STATUS_OK,
         headers: {
-          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Type': CONTENT_TYPE_HTML,
           'Content-Security-Policy': LIVE2D_WEBGL_CSP_HEADER,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
@@ -699,79 +753,78 @@ export class Live2dWebglHub {
       })
     }
 
-    if (pathname === '/snapshot') {
+    if (pathname === SNAPSHOT_ROUTE) {
       return buildTextResponse(
         HTTP_STATUS_OK,
         JSON.stringify(this.options.getState()),
-        'application/json; charset=utf-8',
+        CONTENT_TYPE_JSON,
       )
     }
 
-    if (
-      pathname.startsWith('/assets/model/') ||
-      pathname.startsWith('/assets/bg/') ||
-      pathname === `/sdk/${CUBISM_CORE_JS_FILENAME}`
-    ) {
-      return this.serveAssetByRoutePath(pathname)
-    }
-
-    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')
+    return this.serveAssetByRoutePath(pathname)
   }
 
   private async serveConfinedStaticAsset(rootDir: string, rawSubpath: string): Promise<Response> {
     const relativePath = decodeSafeSubpath(rawSubpath)
     if (relativePath === null) {
-      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', 'text/plain')
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', CONTENT_TYPE_TEXT_PLAIN)
     }
 
-    const ext = path.extname(relativePath).toLowerCase()
-    const mimeRule = STATIC_MIME_AND_CAP_BY_EXT[ext]
+    const extension = path.extname(relativePath).toLowerCase()
+    const mimeRule = STATIC_MIME_AND_CAP_BY_EXT[extension]
     if (mimeRule === undefined) {
-      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Unsupported Live2D asset type', 'text/plain')
+      return buildTextResponse(
+        HTTP_STATUS_FORBIDDEN,
+        'Unsupported Live2D asset type',
+        CONTENT_TYPE_TEXT_PLAIN,
+      )
     }
 
     const maxBytes =
-      ext === '.json' && !relativePath.toLowerCase().endsWith('.model3.json')
+      extension === '.json' && !relativePath.toLowerCase().endsWith('.model3.json')
         ? MAX_EXTRA_JSON_BYTES
         : mimeRule.maxBytes
-    const loaded = await readConfinedFileBounded(rootDir, relativePath, maxBytes)
-    if (!loaded.isOk) {
+    const fileReadResult = await readConfinedFileBounded(rootDir, relativePath, maxBytes)
+    if (!fileReadResult.isOk) {
       const status =
-        loaded.errorKind === 'path_escape' ? HTTP_STATUS_FORBIDDEN : HTTP_STATUS_NOT_FOUND
-      return buildTextResponse(status, loaded.errorMessage, 'text/plain')
+        fileReadResult.errorKind === 'path_escape' ? HTTP_STATUS_FORBIDDEN : HTTP_STATUS_NOT_FOUND
+      return buildTextResponse(status, fileReadResult.errorMessage, CONTENT_TYPE_TEXT_PLAIN)
     }
-    return buildBinaryResponse(loaded.bytes, mimeRule.mime)
+    return buildBinaryResponse(fileReadResult.bytes, mimeRule.mime)
   }
 
-  private async handleNodeHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleNodeHttpRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
     try {
-      const rawReqUrl = req.url ?? '/'
-      if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(rawReqUrl)) {
-        res.statusCode = HTTP_STATUS_FORBIDDEN
-        res.setHeader('Content-Type', 'text/plain')
-        res.end('Forbidden')
+      const rawRequestUrl = request.url ?? '/'
+      if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(rawRequestUrl)) {
+        response.statusCode = HTTP_STATUS_FORBIDDEN
+        response.setHeader('Content-Type', CONTENT_TYPE_TEXT_PLAIN)
+        response.end('Forbidden')
         return
       }
-      const reqUrl = new URL(rawReqUrl, DUMMY_LOOPBACK_ORIGIN)
+      const requestUrl = new URL(rawRequestUrl, DUMMY_LOOPBACK_ORIGIN)
       const headers = new Headers()
-      for (const [key, value] of Object.entries(req.headers)) {
+      for (const [key, value] of Object.entries(request.headers)) {
         if (typeof value === 'string') headers.set(key, value)
         else if (Array.isArray(value) && value[0] !== undefined) headers.set(key, value[0])
       }
-      const response = await this.handleFetchRequest(
-        new Request(reqUrl.href, { method: req.method ?? 'GET', headers }),
+      const fetchResponse = await this.handleFetchRequest(
+        new Request(requestUrl.href, { method: request.method ?? 'GET', headers }),
         '/',
       )
-      res.statusCode = response.status
-      response.headers.forEach((value, key) => {
-        res.setHeader(key, value)
+      response.statusCode = fetchResponse.status
+      fetchResponse.headers.forEach((value, key) => {
+        response.setHeader(key, value)
       })
-      const bodyBuffer = Buffer.from(await response.arrayBuffer())
-      res.end(bodyBuffer)
+      const bodyBuffer = Buffer.from(await fetchResponse.arrayBuffer())
+      response.end(bodyBuffer)
     } catch {
-      if (!res.headersSent) {
-        res.statusCode = 500
-        res.end('Internal Server Error')
+      if (!response.headersSent) {
+        response.statusCode = HTTP_STATUS_INTERNAL_SERVER_ERROR
+        response.end('Internal Server Error')
       }
     }
   }
