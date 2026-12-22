@@ -20,7 +20,7 @@
 |---|---|
 | **npm 包与路径** | `@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`，L6） |
 | **渲染与托管载体** | 零 C++ 图形执行器；内置 `Live2dWebglHub`（`src/webgl-hub.ts`、`src/webgl-renderer-assets.ts`），优先经 `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)` 挂载，未装 WebUI 时可选启动独立 `127.0.0.1:<port>` 回环服务，同时向 `plugin-live-studio` 暴露 `serveWebglAsset(routePath)` 接缝供 OBS `/overlay/live2d` 令牌受控复用 |
-| **可选 Cubism WebGL SDK** | 用户可按需将官方 `live2dcubismcore.min.js` 放入本地 `sdkDir`（默认 `data/live2d_sdk/`）；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
+| **Cubism Core WebGL 运行时** | 默认由后端自动从官方地址拉取并原子校验缓存至本地 `sdkDir`（默认 `data/live2d_sdk/live2dcubismcore.min.js`）；`sdkDir`、`autoDownloadSdk`、`cubismCoreUrl` 均收拢在 WebUI「高级设置」中便于离线部署或内网镜像覆盖；离线/拉取失败时自动降级 `webgl-preview`；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
 | **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站、数据库或 LLM） |
 | **可选软探测（5 个隔离子插件）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`permissions`（显式登记 `live2d:read`、`live2d:express`、`live2d:command.express`、`live2d:manage` 4 个冒号能力位，确保无 `commands` 时 Agent 工具不 Fail-Closed）、`commands`（注册 `/表情`、`/动作`、`/换装` [`live2d:command.express`] 与 `/切换模型` [`live2d:manage`]，均默认 `admin`）、`agent`（注册 `live2d.status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（`plugin-live2d:webui` 子插件以 `inject: ['live2d', 'webui']` 随 `webui` 生命周期自动热重绑，挂载 `/public/plugin-live2d`、10 个 `live2d/*` RPC 与 `studio.stage` Slot） |
@@ -40,7 +40,7 @@
 | `GET /public/plugin-live2d/renderer.js` | 同源无内联 WebGL2 渲染脚本（缓冲早期 `lipSync` / `subtitle` 帧直至场景就绪） |
 | `GET /public/plugin-live2d/snapshot` | 需鉴权令牌的只读渲染状态 JSON 快照（返回 `Live2dWebglStatePayload`） |
 | `GET /public/plugin-live2d/assets/model/*` 与 `/assets/bg/*` | 需鉴权令牌且经扩展名白名单与 `realpath` / `fstat` 严格限域的当前模型（`.model3.json`、`.moc3`、贴图、动作/表情 JSON）与舞台背景图只读分发 |
-| `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 需鉴权令牌；仅当本地 `sdkDir/live2dcubismcore.min.js` 存在（且 `<= 16 MiB`）时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
+| `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 需鉴权令牌；仅当本地 `sdkDir/live2dcubismcore.min.js` 存在（自动拉取缓存或用户自备，且 `<= 16 MiB`）时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
 | `WS /public/plugin-live2d/ws` | 实时状态双向推流（令牌经 `?token=`、`x-live2d-token` 或 `Sec-WebSocket-Protocol: elysia-live2d.<token>` 校验；首帧下发完整 `snapshot`，增量推送 `lipSync`、`expression`、`motion`、`subtitle`、`stage`）；客户端通过 `client.telemetry` 实时回传真实后端模式与帧率，并在顶层 `interactionLocked === false` 时允许上报 `stage.changed` 经防回声守卫写回 L0 配置 |
 | `ctx.live2d.serveWebglAsset(routePath)` | 面向 `plugin-live-studio` 的内部资产复用接缝（必填方法，返回 `Promise<Response>`，离线时返回 `503`），使 OBS `/overlay/live2d` 能在自身只读令牌与 `allowedViews` 门禁之后安全复用同一套 WebGL2 脚本与受控模型/背景/SDK 文件 |
 
@@ -62,12 +62,12 @@
 
 ### 3.3 诚实 WebGL2 渲染能力矩阵（`Live2dRenderBackend`）
 
-`ctx.live2d.getStatus()` 坚持**诚实能力声明**——依据用户是否在 `sdkDir` 放置了 `live2dcubismcore.min.js` 如实返回 `backend` 与 `features[]`，绝不虚标未安装的 Cubism 骨骼变形管线：
+`ctx.live2d.getStatus()` 坚持**诚实能力声明**——依据本地 `sdkDir/live2dcubismcore.min.js` 是否已缓存就绪（后端自动拉取或用户自备）及客户端遥测如实返回 `backend` 与 `features[]`，绝不虚标未安装的 Cubism 骨骼变形管线：
 
 | 渲染模式（`Live2dRenderBackend`） | 触发条件 | 实际渲染与交互行为 | `getStatus()` 能力回报 |
 |---|---|---|---|
-| **`webgl-cubism`** | 用户本地 `sdkDir/live2dcubismcore.min.js` 存在且可读，且浏览器成功初始化 Cubism Core WASM | 加载官方 Cubism WebGL2 WASM 核心，执行 `.moc3` 骨骼/网格渲染、`canvasinfo` 归一化投影、`.motion3.json` 曲线动作回放、Stencil 遮罩裁剪、加/乘混合模式、表情混合、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加；若浏览器初始化失败则经 `client.telemetry` 自动双向降级回 `webgl-preview` | `backend: "webgl-cubism"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "motion3", "stencil-mask", "cubism-core-js"]` |
-| **`webgl-preview`** | 未安装专有 Cubism Core JS（开箱默认）或客户端遥测上报 SDK 降级 | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "texture-preview"]` |
+| **`webgl-cubism`** | 本地 `sdkDir/live2dcubismcore.min.js` 已就绪（由后端 `autoDownloadSdk` 自动拉取原子落盘，或用户放入自备文件）且可读，且浏览器成功初始化 Cubism Core WASM | 加载官方 Cubism WebGL2 WASM 核心，执行 `.moc3` 骨骼/网格渲染、`canvasinfo` 归一化投影、`.motion3.json` 曲线动作回放、Stencil 遮罩裁剪、加/乘混合模式、表情混合、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加；若浏览器初始化失败则经 `client.telemetry` 自动双向降级回 `webgl-preview` | `backend: "webgl-cubism"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "motion3", "stencil-mask", "cubism-core-js"]` |
+| **`webgl-preview`** | 离线或拉取失败、手动关闭 `autoDownloadSdk` 且本地无有效 SDK，或客户端遥测上报 SDK 降级 | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "texture-preview"]` |
 
 ---
 
@@ -140,7 +140,12 @@ export const Live2dPluginConfig = z
     token: z.string().optional().meta({ secret: true }),
     modelsDir: z.string().default('data/models'),
     stageBackgroundDir: z.string().default('data/live2d_bg'),
+    /** 高级设置：自定义 Cubism Core 缓存/存放目录 */
     sdkDir: z.string().default('data/live2d_sdk'),
+    /** 高级设置：本地缺失时自动拉取并原子落盘缓存 */
+    autoDownloadSdk: z.boolean().default(true),
+    /** 高级设置：Cubism Core 下载地址（支持 http/https 镜像覆盖） */
+    cubismCoreUrl: z.url().default('https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js'),
     activeModelPath: z.string().default(''),
     extraAssets: z.array(Live2dExtraAssetConfigSchema).default([]),
     lipSyncEnabled: z.boolean().default(true),
