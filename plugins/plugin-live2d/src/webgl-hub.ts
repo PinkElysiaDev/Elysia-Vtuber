@@ -4,7 +4,7 @@
  * Serves the WebGL2 Live2D stage HTML/JS, strictly `fstat`-confined static model/texture/
  * background/SDK assets, and token-authenticated read-only WebSocket state + 30Hz lip-sync
  * broadcasts. Can be mounted directly on `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)`
- * AND/OR run as a standalone loopback HTTP/WS server when `ctx.webui` is absent.
+ * AND/OR run as a standalone local HTTP/WS server.
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto'
@@ -85,8 +85,11 @@ const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_INTERNAL_SERVER_ERROR = 500
+const HTTP_METHOD_GET = 'GET'
+const HTTP_METHOD_HEAD = 'HEAD'
 const MAX_CONSECUTIVE_SLOW_DROPS = 3
 const LIVE2D_TOKEN_HEADER = 'x-live2d-token'
+const TOKEN_QUERY_PARAM = 'token'
 const WS_PROTOCOL_NAME = 'elysia-live2d'
 const WS_PROTOCOL_PREFIX = 'elysia-live2d.'
 const DUMMY_LOOPBACK_ORIGIN = 'http://127.0.0.1'
@@ -135,6 +138,8 @@ export interface Live2dWsUpgradeContext {
   readonly pathname: string
   /** Peer IP address propagated by WebUI `registerPublicApp` or standalone HTTP upgrade. */
   readonly remoteAddress?: string
+  /** Whether the upgrade arrived directly on the standalone HTTP/WS listener. */
+  readonly isStandaloneRequest?: boolean
 }
 
 /** Structural Fetch-standard public app handler accepted by `ctx.webui.registerPublicApp`. */
@@ -146,6 +151,8 @@ export interface Live2dPublicFetchApp {
 export interface Live2dWebglHubOptions {
   /** Authentication token guarding HTTP snapshot/assets and WS upgrades. */
   readonly token: string
+  /** When `true`, standalone loopback requests bypass token auth (WebUI routes remain token-gated). */
+  readonly shouldAllowUnauthenticatedStandalone?: boolean
   /** Canonical root directory containing Live2D models. */
   readonly modelsDir: string
   /** Canonical root directory containing stage background images. */
@@ -200,6 +207,18 @@ function buildRateBucketKey(token: string, remoteAddress: string | undefined): s
   return `${normalizeRemoteAddress(remoteAddress)}|${tokenFingerprint}`
 }
 
+function formatHostForUrl(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
+function parseLocalRequestUrl(rawUrl: string | undefined): URL | null {
+  try {
+    return new URL(rawUrl ?? '/', DUMMY_LOOPBACK_ORIGIN)
+  } catch {
+    return null
+  }
+}
+
 function isTokenEqualTimingSafe(candidate: string, expected: string): boolean {
   if (candidate.length === 0 || expected.length === 0) return false
   const candidateBuffer = Buffer.from(candidate, 'utf8')
@@ -250,7 +269,7 @@ function extractTokenFromRequest(
   url: URL,
   headers: Readonly<Record<string, string | readonly string[] | undefined>> | Headers,
 ): string {
-  const queryToken = url.searchParams.get('token')?.trim() ?? ''
+  const queryToken = url.searchParams.get(TOKEN_QUERY_PARAM)?.trim() ?? ''
   if (queryToken.length > 0) return queryToken
   const headerToken = readHeaderString(headers, LIVE2D_TOKEN_HEADER)?.trim() ?? ''
   if (headerToken.length > 0) return headerToken
@@ -319,6 +338,8 @@ export class Live2dWebglHub {
   private readonly wsServer: WebSocketServer
   private readonly clients = new Set<TrackedWsClient>()
   private readonly sharedRateBuckets = new Map<string, SharedInboundRateBucket>()
+  private token: string
+  private isStandaloneUnauthenticatedAllowed: boolean
   private sdkDir: string
   private standaloneServer: Server | null = null
   private standaloneBoundPort = 0
@@ -326,6 +347,8 @@ export class Live2dWebglHub {
 
   constructor(options: Live2dWebglHubOptions) {
     this.options = options
+    this.token = options.token
+    this.isStandaloneUnauthenticatedAllowed = Boolean(options.shouldAllowUnauthenticatedStandalone)
     this.sdkDir = options.sdkDir
     this.wsServer = new WebSocketServer({
       noServer: true,
@@ -342,28 +365,58 @@ export class Live2dWebglHub {
     return this.clients.size
   }
 
-  /** Concrete bound TCP port of the standalone loopback server, or `0` when not running. */
+  /** Concrete bound TCP port of the standalone HTTP/WS server, or `0` when not running. */
   get boundPort(): number {
     return this.standaloneBoundPort
   }
 
-  /** Update the confined directory used to serve `live2dcubismcore.min.js`. */
+  /** Direct standalone URL (with token unless unauthenticated standalone access is enabled), or `null` when stopped. */
+  get standaloneUrl(): string | null {
+    if (this.standaloneServer === null) return null
+    const formattedHost = formatHostForUrl(this.standaloneHost)
+    const origin = `http://${formattedHost}:${String(this.standaloneBoundPort)}/`
+    return this.isStandaloneUnauthenticatedAllowed
+      ? origin
+      : `${origin}?${TOKEN_QUERY_PARAM}=${encodeURIComponent(this.token)}`
+  }
+
+  /**
+   * Update the confined directory used to serve `live2dcubismcore.min.js`.
+   *
+   * @param nextSdkDir - Resolved absolute directory containing optional Cubism Core assets.
+   */
   setSdkDir(nextSdkDir: string): void {
     this.sdkDir = nextSdkDir
   }
 
-  /** Direct standalone loopback URL with token, or `null` when standalone server is not active. */
-  get standaloneUrl(): string | null {
-    if (this.standaloneServer === null || this.standaloneBoundPort <= 0) return null
-    return `http://${this.standaloneHost}:${String(this.standaloneBoundPort)}/?token=${encodeURIComponent(this.options.token)}`
+  /**
+   * Update the active authentication token guarding WebUI routes and authenticated standalone access.
+   *
+   * @param nextToken - Non-empty bearer token compared in constant time.
+   */
+  setToken(nextToken: string): void {
+    this.token = nextToken
+  }
+
+  /**
+   * Enable or disable tokenless access strictly for direct standalone listener requests.
+   *
+   * @param isAllowed - When `true`, direct standalone HTTP/WS requests skip token verification.
+   */
+  setAllowUnauthenticatedStandalone(isAllowed: boolean): void {
+    this.isStandaloneUnauthenticatedAllowed = isAllowed
   }
 
   /**
    * Create a Fetch-standard sub-app compatible with `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)`.
+   *
+   * @param basePath - Public mount prefix used for resolving renderer script URLs.
+   * @returns Fetch-standard public app handler.
    */
   createPublicFetchApp(basePath: string = LIVE2D_PUBLIC_BASE_PATH): Live2dPublicFetchApp {
     return {
-      fetch: (request: Request) => this.handleFetchRequest(request, basePath),
+      fetch: (request: Request) =>
+        this.handleFetchRequest(request, { basePath, isStandaloneRequest: false }),
     }
   }
 
@@ -415,11 +468,8 @@ export class Live2dWebglHub {
    * or the standalone loopback HTTP server.
    */
   handleUpgrade(upgradeCtx: Live2dWsUpgradeContext): void {
-    const rawUrl = upgradeCtx.request.url ?? '/'
-    let parsedUrl: URL
-    try {
-      parsedUrl = new URL(rawUrl, DUMMY_LOOPBACK_ORIGIN)
-    } catch {
+    const parsedUrl = parseLocalRequestUrl(upgradeCtx.request.url)
+    if (parsedUrl === null) {
       writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_BAD_REQUEST, 'Bad Request')
       return
     }
@@ -430,8 +480,13 @@ export class Live2dWebglHub {
       return
     }
 
-    const candidateToken = extractTokenFromRequest(parsedUrl, upgradeCtx.request.headers)
-    if (!isTokenEqualTimingSafe(candidateToken, this.options.token)) {
+    if (
+      !this.isAuthorizedRequest(
+        parsedUrl,
+        upgradeCtx.request.headers,
+        upgradeCtx.isStandaloneRequest === true,
+      )
+    ) {
       writeUpgradeError(upgradeCtx.socket, HTTP_STATUS_UNAUTHORIZED, 'Unauthorized')
       return
     }
@@ -478,7 +533,11 @@ export class Live2dWebglHub {
   }
 
   /**
-   * Start an optional standalone loopback HTTP/WS server for setups running without `ctx.webui`.
+   * Start the standalone local HTTP/WS server on `host:port` (no-op if already bound).
+   *
+   * @param host - Interface address to bind (e.g. `127.0.0.1`).
+   * @param port - TCP port to bind (`0` for an OS-assigned ephemeral port).
+   * @returns Concrete bound TCP port.
    */
   async startStandalone(host: string, port: number): Promise<number> {
     if (this.standaloneServer !== null) return this.standaloneBoundPort
@@ -486,13 +545,18 @@ export class Live2dWebglHub {
       void this.handleNodeHttpRequest(request, response)
     })
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
-      const parsed = new URL(request.url ?? '/', DUMMY_LOOPBACK_ORIGIN)
+      const parsed = parseLocalRequestUrl(request.url)
+      if (parsed === null) {
+        writeUpgradeError(socket, HTTP_STATUS_BAD_REQUEST, 'Bad Request')
+        return
+      }
       this.handleUpgrade({
         request,
         socket,
         head,
         pathname: parsed.pathname,
         remoteAddress: request.socket?.remoteAddress,
+        isStandaloneRequest: true,
       })
     })
 
@@ -510,7 +574,22 @@ export class Live2dWebglHub {
     return addressInfo.port
   }
 
-  /** Close all WebGL viewer sockets and shut down any standalone loopback server cleanly. */
+  /**
+   * Stop the standalone HTTP/WS server if running, closing idle keep-alive sockets so hot-rebinds
+   * complete without waiting for HTTP keep-alive timeouts.
+   */
+  async stopStandalone(): Promise<void> {
+    if (this.standaloneServer === null) return
+    const serverToClose = this.standaloneServer
+    this.standaloneServer = null
+    this.standaloneBoundPort = 0
+    await new Promise<void>((resolveHttp) => {
+      serverToClose.close(() => resolveHttp())
+      serverToClose.closeIdleConnections()
+    })
+  }
+
+  /** Close all WebGL viewer sockets and shut down any standalone HTTP/WS server cleanly. */
   async close(): Promise<void> {
     for (const client of [...this.clients]) {
       try {
@@ -523,12 +602,7 @@ export class Live2dWebglHub {
     this.sharedRateBuckets.clear()
 
     await new Promise<void>((resolveWs) => this.wsServer.close(() => resolveWs()))
-    if (this.standaloneServer !== null) {
-      const serverToClose = this.standaloneServer
-      this.standaloneServer = null
-      this.standaloneBoundPort = 0
-      await new Promise<void>((resolveHttp) => serverToClose.close(() => resolveHttp()))
-    }
+    await this.stopStandalone()
   }
 
   private resolveMaxTrackedRateBuckets(): number {
@@ -572,7 +646,7 @@ export class Live2dWebglHub {
       }
     }
 
-    const key = buildRateBucketKey(this.options.token, remoteAddress)
+    const key = buildRateBucketKey(this.token, remoteAddress)
     const existing = this.sharedRateBuckets.get(key)
     if (existing !== undefined) {
       this.touchRateBucket(existing, nowMs)
@@ -715,8 +789,21 @@ export class Live2dWebglHub {
     }
   }
 
-  private async handleFetchRequest(request: Request, basePath: string): Promise<Response> {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
+  private isAuthorizedRequest(
+    url: URL,
+    headers: Readonly<Record<string, string | readonly string[] | undefined>> | Headers,
+    isStandaloneRequest: boolean,
+  ): boolean {
+    if (isStandaloneRequest && this.isStandaloneUnauthenticatedAllowed) return true
+    const candidateToken = extractTokenFromRequest(url, headers)
+    return isTokenEqualTimingSafe(candidateToken, this.token)
+  }
+
+  private async handleFetchRequest(
+    request: Request,
+    options: { readonly basePath: string; readonly isStandaloneRequest: boolean },
+  ): Promise<Response> {
+    if (request.method !== HTTP_METHOD_GET && request.method !== HTTP_METHOD_HEAD) {
       return buildTextResponse(
         HTTP_STATUS_METHOD_NOT_ALLOWED,
         'Method Not Allowed',
@@ -731,13 +818,12 @@ export class Live2dWebglHub {
       return this.serveAssetByRoutePath(pathname)
     }
 
-    const candidateToken = extractTokenFromRequest(url, request.headers)
-    if (!isTokenEqualTimingSafe(candidateToken, this.options.token)) {
+    if (!this.isAuthorizedRequest(url, request.headers, options.isStandaloneRequest)) {
       return buildTextResponse(HTTP_STATUS_UNAUTHORIZED, 'Unauthorized', CONTENT_TYPE_TEXT_PLAIN)
     }
 
     if (pathname === '/' || pathname === '' || pathname === INDEX_HTML_ROUTE) {
-      const normalizedBase = basePath.replace(/\/+$/, '')
+      const normalizedBase = options.basePath.replace(/\/+$/, '')
       const scriptHref =
         normalizedBase.length > 0
           ? `${normalizedBase}${RENDERER_SCRIPT_ROUTE}`
@@ -799,21 +885,28 @@ export class Live2dWebglHub {
   ): Promise<void> {
     try {
       const rawRequestUrl = request.url ?? '/'
+      // Reject traversal segments before URL normalization collapses `/../`.
       if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(rawRequestUrl)) {
         response.statusCode = HTTP_STATUS_FORBIDDEN
         response.setHeader('Content-Type', CONTENT_TYPE_TEXT_PLAIN)
         response.end('Forbidden')
         return
       }
-      const requestUrl = new URL(rawRequestUrl, DUMMY_LOOPBACK_ORIGIN)
+      const requestUrl = parseLocalRequestUrl(rawRequestUrl)
+      if (requestUrl === null) {
+        response.statusCode = HTTP_STATUS_BAD_REQUEST
+        response.setHeader('Content-Type', CONTENT_TYPE_TEXT_PLAIN)
+        response.end('Bad Request')
+        return
+      }
       const headers = new Headers()
       for (const [key, value] of Object.entries(request.headers)) {
         if (typeof value === 'string') headers.set(key, value)
         else if (Array.isArray(value) && value[0] !== undefined) headers.set(key, value[0])
       }
       const fetchResponse = await this.handleFetchRequest(
-        new Request(requestUrl.href, { method: request.method ?? 'GET', headers }),
-        '/',
+        new Request(requestUrl.href, { method: request.method ?? HTTP_METHOD_GET, headers }),
+        { basePath: '/', isStandaloneRequest: true },
       )
       response.statusCode = fetchResponse.status
       fetchResponse.headers.forEach((value, key) => {

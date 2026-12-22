@@ -16,10 +16,10 @@ export const LIVE2D_SERVICE_KEY = 'live2d' as const
 /** Public base path registered on `ctx.webui.registerPublicApp` for the WebGL Live2D renderer. */
 export const LIVE2D_PUBLIC_BASE_PATH = '/public/plugin-live2d' as const
 
-/** Default loopback host bound by the standalone WebGL Live2D fallback server. */
+/** Default loopback host bound by the standalone WebGL Live2D server. */
 export const DEFAULT_LIVE2D_HOST = '127.0.0.1'
 
-/** Default loopback TCP port bound by the standalone WebGL Live2D fallback server (`0` for ephemeral). */
+/** Default loopback TCP port bound by the standalone WebGL Live2D server (`0` for ephemeral). */
 export const DEFAULT_LIVE2D_PORT = 19_276
 
 /** Dynamic loopback TCP port (`0`) requesting an OS-assigned ephemeral port. */
@@ -312,13 +312,13 @@ function isAllowedHttpUrl(rawUrl: string): boolean {
  */
 export const Live2dPluginConfig = z
   .object({
-    /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
+    /** Whether to run the standalone local HTTP/WS WebGL server (independent of `ctx.webui`). */
     standaloneEnabled: z.boolean().default(true).meta({
       title: '启用独立 WebGL 服务',
-      description: '未挂载 WebUI 时自动启动本地渲染服务',
+      description: '启动独立本地 WebGL 渲染服务，可直接用于浏览器预览与 OBS 浏览器源',
       group: UI_GROUP_ID_SERVER,
     }),
-    /** Loopback host bound by the standalone WebGL fallback server when `ctx.webui` is absent. */
+    /** Host bound by the standalone WebGL server (loopback allows tokenless preview when no explicit token is set). */
     host: z
       .string()
       .default(DEFAULT_LIVE2D_HOST)
@@ -327,7 +327,7 @@ export const Live2dPluginConfig = z
         group: UI_GROUP_ID_SERVER,
         visibleWhen: { field: 'standaloneEnabled', eq: true },
       }),
-    /** Loopback TCP port for the standalone WebGL fallback server (`0` for ephemeral, default `19276`). */
+    /** TCP port for the standalone WebGL server (`0` for ephemeral, default `19276`). */
     port: z
       .union([
         z.literal(DYNAMIC_LIVE2D_PORT),
@@ -336,7 +336,7 @@ export const Live2dPluginConfig = z
       .default(DEFAULT_LIVE2D_PORT)
       .meta({
         title: '独立 WebGL 监听端口',
-        description: '未开启 WebUI 时作为独立 OBS 浏览器源端口使用',
+        description: '浏览器预览与 OBS 浏览器源访问端口（默认 19276）',
         widget: 'number',
         group: UI_GROUP_ID_SERVER,
         visibleWhen: { field: 'standaloneEnabled', eq: true },
@@ -646,7 +646,7 @@ export interface Live2dServiceApi {
   getParametersSnapshot(): Live2dParametersSnapshot
   /** Return the complete render-ready WebGL Live2D state payload (assets, mouth, stage, subtitle). */
   getWebglState(): Live2dWebglStatePayload
-  /** Return the active tokenized WebGL renderer URL, or `null` when offline. */
+  /** Return the active WebGL renderer URL (tokenized when authentication is required), or `null` when offline. */
   getRendererUrl(): string | null
   /** Serve a confined WebGL renderer script, model/background asset, or optional SDK file. */
   serveWebglAsset(routePath: string): Promise<Response>

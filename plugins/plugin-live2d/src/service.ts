@@ -89,12 +89,17 @@ const HTTP_URL_SCHEME = 'http://'
 const HTTPS_URL_SCHEME = 'https://'
 const ENTRIES_POINTER_ROOT = '/entries'
 const CONFIG_POINTER_SEGMENT = 'config'
-const INTERACTION_LOCKED_SECTION_KEY = 'interactionLocked'
-const STAGE_SECTION_KEY = 'stage'
-const TRANSFORM_SECTION_KEY = 'transform'
-const SDK_DIR_SECTION_KEY = 'sdkDir'
-const AUTO_DOWNLOAD_SDK_SECTION_KEY = 'autoDownloadSdk'
-const CUBISM_CORE_URL_SECTION_KEY = 'cubismCoreUrl'
+const INTERACTION_LOCKED_SECTION_KEY = 'interactionLocked' as const
+const STAGE_SECTION_KEY = 'stage' as const
+const TRANSFORM_SECTION_KEY = 'transform' as const
+const SDK_DIR_SECTION_KEY = 'sdkDir' as const
+const AUTO_DOWNLOAD_SDK_SECTION_KEY = 'autoDownloadSdk' as const
+const CUBISM_CORE_URL_SECTION_KEY = 'cubismCoreUrl' as const
+const STANDALONE_ENABLED_SECTION_KEY = 'standaloneEnabled' as const
+const HOST_SECTION_KEY = 'host' as const
+const PORT_SECTION_KEY = 'port' as const
+const TOKEN_SECTION_KEY = 'token' as const
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const DEFAULT_SUBTITLE_STYLE = 'default'
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const OFFLINE_RESPONSE_TEXT = 'Live2D WebGL renderer offline'
@@ -151,6 +156,18 @@ interface MutableLive2dModelState {
   subtitle: Live2dSubtitleState | null
 }
 
+function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase())
+}
+
+function generateRendererToken(): string {
+  return randomBytes(GENERATED_TOKEN_BYTES).toString('base64url')
+}
+
+function shouldAllowUnauthenticatedStandalone(explicitToken: string | null, host: string): boolean {
+  return explicitToken === null && isLoopbackHost(host)
+}
+
 function clampMouthOpenY(value: number): number {
   if (!Number.isFinite(value)) return MIN_MOUTH_OPEN_Y
   return Math.max(MIN_MOUTH_OPEN_Y, Math.min(MAX_MOUTH_OPEN_Y, value))
@@ -177,6 +194,19 @@ function hasPointerTargetingSection(
       pointer === configPrefix ||
       pointer === sectionPrefix ||
       pointer.startsWith(sectionSlashPrefix),
+  )
+}
+
+function hasConfigFieldChanged<TKey extends keyof Live2dPluginConfig>(
+  changedPointers: readonly string[],
+  entryIndex: number,
+  prevConfig: Live2dPluginConfig,
+  nextConfig: Live2dPluginConfig,
+  fieldKey: TKey,
+): boolean {
+  return (
+    hasPointerTargetingSection(changedPointers, entryIndex, fieldKey) &&
+    prevConfig[fieldKey] !== nextConfig[fieldKey]
   )
 }
 
@@ -267,6 +297,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private activeToken = ''
   private writebackCoordinator: Live2dConfigWritebackCoordinator | null = null
   private cachedResolvedEntryId: string | undefined = undefined
+  private configSyncQueue: Promise<void> = Promise.resolve()
   private isOnline = false
 
   constructor(
@@ -332,14 +363,19 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** Initialize SDK availability detection, start WebGL hub, mount addons, and load initial model. */
   async [Service.init](): Promise<void> {
     await this.serviceCtx.effect(async () => {
-      const token = this.resolveRendererToken()
+      const explicitToken = this.resolveExplicitRendererToken()
+      const token = explicitToken ?? generateRendererToken()
+      const shouldAllowUnauthStandalone = shouldAllowUnauthenticatedStandalone(
+        explicitToken,
+        this.config.host,
+      )
       this.activeToken = token
       const sdkAbortController = new AbortController()
       this.sdkAbortController = sdkAbortController
       await this.ensureOptionalCubismSdk()
 
       const writeback = this.createWritebackCoordinator()
-      const hub = this.createWebglHub(token)
+      const hub = this.createWebglHub(token, shouldAllowUnauthStandalone)
       this.writebackCoordinator = writeback
       this.webglHub = hub
       await this.startStandaloneIfNeeded(hub, writeback)
@@ -351,7 +387,11 @@ export class Live2dService extends Service implements Live2dServiceApi {
       )
 
       const detachConfigListener = this.serviceCtx.on(CONFIG_RECONCILED_EVENT, (event) => {
-        void this.reconcileExternalConfigChange(event)
+        // Serialize async config syncs so rapid port/host edits cannot interleave stop/start.
+        this.configSyncQueue = this.configSyncQueue.then(
+          () => this.reconcileExternalConfigChange(event),
+          () => this.reconcileExternalConfigChange(event),
+        )
       })
       this.mountOptionalAddons()
       await this.loadInitialModelIfConfigured()
@@ -432,14 +472,14 @@ export class Live2dService extends Service implements Live2dServiceApi {
     })
   }
 
-  /** Return the tokenized WebGL renderer URL (`/public/plugin-live2d` or standalone loopback). */
+  /** Return the active WebGL renderer URL (standalone server when bound, otherwise `/public/plugin-live2d`). */
   getRendererUrl(): string | null {
-    if (!this.connected) return null
+    if (!this.isOnline || this.webglHub === null) return null
+    const standaloneUrl = this.webglHub.standaloneUrl
+    if (standaloneUrl !== null) return standaloneUrl
     const webuiOrigin = resolveActiveWebuiOrigin(this.serviceCtx)
-    if (webuiOrigin !== null) {
-      return `${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/?token=${encodeURIComponent(this.activeToken)}`
-    }
-    return this.webglHub?.standaloneUrl ?? null
+    if (webuiOrigin === null) return null
+    return `${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/?token=${encodeURIComponent(this.activeToken)}`
   }
 
   /** Subscribe to in-process live WebGL state & 30Hz lip-sync frames; auto-disposes with caller `ctx.effect`. */
@@ -768,9 +808,10 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.applyRemoteStageChanged(event)
   }
 
-  private createWebglHub(token: string): Live2dWebglHub {
+  private createWebglHub(token: string, shouldAllowUnauthStandalone: boolean): Live2dWebglHub {
     return new Live2dWebglHub({
       token,
+      shouldAllowUnauthenticatedStandalone: shouldAllowUnauthStandalone,
       modelsDir: this.resolvedModelsDir,
       stageBackgroundDir: this.resolvedStageBgDir,
       sdkDir: this.resolvedSdkDir,
@@ -804,8 +845,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     hub: Live2dWebglHub,
     writeback: Live2dConfigWritebackCoordinator,
   ): Promise<void> {
-    const hasWebui = this.serviceCtx.get('webui', true) !== undefined
-    if (!this.config.standaloneEnabled || hasWebui) return
+    if (!this.config.standaloneEnabled) return
     try {
       await hub.startStandalone(this.config.host, this.config.port)
     } catch (error: unknown) {
@@ -909,17 +949,14 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
   }
 
-  private resolveRendererToken(): string {
+  private resolveExplicitRendererToken(): string | null {
     if (this.config.token !== undefined && this.config.token.length > 0) {
       return this.config.token
     }
     const secretToken =
       this.serviceCtx.config.getSecret(LIVE2D_TOKEN_SECRET_KEY) ??
       this.serviceCtx.config.getSecret(LEGACY_LIVE2D_TOKEN_SECRET_KEY)
-    if (secretToken !== undefined && secretToken.length > 0) {
-      return secretToken
-    }
-    return randomBytes(GENERATED_TOKEN_BYTES).toString('base64url')
+    return secretToken !== undefined && secretToken.length > 0 ? secretToken : null
   }
 
   private createWritebackCoordinator(): Live2dConfigWritebackCoordinator {
@@ -1066,14 +1103,64 @@ export class Live2dService extends Service implements Live2dServiceApi {
       writeback?.hasPendingTransformEdits !== true &&
       !isJsonValueEqual(this.transformState, nextConfig.transform)
     const shouldSyncSdk =
-      (hasPointerTargetingSection(changedPointers, entryIndex, SDK_DIR_SECTION_KEY) &&
-        prevConfig.sdkDir !== nextConfig.sdkDir) ||
-      (hasPointerTargetingSection(changedPointers, entryIndex, AUTO_DOWNLOAD_SDK_SECTION_KEY) &&
-        prevConfig.autoDownloadSdk !== nextConfig.autoDownloadSdk) ||
-      (hasPointerTargetingSection(changedPointers, entryIndex, CUBISM_CORE_URL_SECTION_KEY) &&
-        prevConfig.cubismCoreUrl !== nextConfig.cubismCoreUrl)
+      hasConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        SDK_DIR_SECTION_KEY,
+      ) ||
+      hasConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        AUTO_DOWNLOAD_SDK_SECTION_KEY,
+      ) ||
+      hasConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        CUBISM_CORE_URL_SECTION_KEY,
+      )
+
+    const shouldSyncToken = hasConfigFieldChanged(
+      changedPointers,
+      entryIndex,
+      prevConfig,
+      nextConfig,
+      TOKEN_SECTION_KEY,
+    )
+    const hasHostChanged = hasConfigFieldChanged(
+      changedPointers,
+      entryIndex,
+      prevConfig,
+      nextConfig,
+      HOST_SECTION_KEY,
+    )
+    const hasStandaloneEndpointChanged =
+      hasConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        STANDALONE_ENABLED_SECTION_KEY,
+      ) ||
+      hasHostChanged ||
+      hasConfigFieldChanged(changedPointers, entryIndex, prevConfig, nextConfig, PORT_SECTION_KEY)
+    const shouldRebindStandalone =
+      hasStandaloneEndpointChanged && (prevConfig.standaloneEnabled || nextConfig.standaloneEnabled)
 
     try {
+      if (shouldSyncToken || hasHostChanged || shouldRebindStandalone) {
+        await this.syncServerConfigChange(
+          prevConfig,
+          nextConfig,
+          shouldSyncToken,
+          shouldRebindStandalone,
+        )
+      }
       if (shouldSyncSdk) await this.syncSdkConfigChange(nextConfig.sdkDir)
       if (shouldSyncLocked) await this.setLocked(nextConfig.interactionLocked)
       if (shouldSyncStage) await this.applyStage(nextConfig.stage)
@@ -1082,6 +1169,67 @@ export class Live2dService extends Service implements Live2dServiceApi {
       this.serviceCtx
         .logger(LIVE2D_LOGGER_SCOPE)
         .warn({ err: error }, 'failed to apply external Live2D config changes')
+    }
+  }
+
+  private async syncServerConfigChange(
+    prevConfig: Live2dPluginConfig,
+    nextConfig: Live2dPluginConfig,
+    shouldSyncToken: boolean,
+    shouldRebindStandalone: boolean,
+  ): Promise<void> {
+    const hub = this.webglHub
+    if (hub === null) return
+
+    const explicitToken = this.resolveExplicitRendererToken()
+    if (shouldSyncToken) {
+      this.activeToken = explicitToken ?? generateRendererToken()
+      hub.setToken(this.activeToken)
+    }
+    hub.setAllowUnauthenticatedStandalone(
+      shouldAllowUnauthenticatedStandalone(explicitToken, nextConfig.host),
+    )
+
+    // Skip closing and re-listening the TCP socket when only auth/token changed.
+    if (!shouldRebindStandalone) return
+    await this.rebindStandaloneServer(hub, prevConfig, nextConfig, explicitToken)
+  }
+
+  private async rebindStandaloneServer(
+    hub: Live2dWebglHub,
+    prevConfig: Live2dPluginConfig,
+    nextConfig: Live2dPluginConfig,
+    explicitToken: string | null,
+  ): Promise<void> {
+    await hub.stopStandalone()
+    if (!nextConfig.standaloneEnabled) return
+
+    try {
+      await hub.startStandalone(nextConfig.host, nextConfig.port)
+    } catch (bindError: unknown) {
+      const logger = this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE)
+      logger.warn(
+        { err: bindError, host: nextConfig.host, port: nextConfig.port },
+        'failed to rebind standalone WebGL Live2D server; restoring previous listener',
+      )
+      this.config = {
+        ...this.config,
+        standaloneEnabled: prevConfig.standaloneEnabled,
+        host: prevConfig.host,
+        port: prevConfig.port,
+      }
+      hub.setAllowUnauthenticatedStandalone(
+        shouldAllowUnauthenticatedStandalone(explicitToken, prevConfig.host),
+      )
+      if (!prevConfig.standaloneEnabled) return
+      try {
+        await hub.startStandalone(prevConfig.host, prevConfig.port)
+      } catch (rollbackError: unknown) {
+        logger.warn(
+          { err: rollbackError, host: prevConfig.host, port: prevConfig.port },
+          'failed to restore previous standalone WebGL Live2D listener after rebind error',
+        )
+      }
     }
   }
 
