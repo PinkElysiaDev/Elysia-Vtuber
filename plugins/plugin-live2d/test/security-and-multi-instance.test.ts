@@ -1,4 +1,5 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -9,15 +10,18 @@ import {
   RootChildGroup,
   Service,
 } from '@elysia-ai/kernel'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
 import {
   CUBISM_CORE_JS_FILENAME,
   createLive2dPlugin,
+  DYNAMIC_LIVE2D_PORT,
   findLive2dEntryIndex,
   LIVE2D_PACKAGE_NAME,
+  LIVE2D_PUBLIC_BASE_PATH,
   Live2dConfigWritebackCoordinator,
   Live2dPluginConfig,
+  type Live2dPublicFetchApp,
   Live2dRenderBackend,
   type Live2dService,
 } from '../src/index.ts'
@@ -52,6 +56,14 @@ const PRIMARY_PORT_SECURITY = 19_301
 const SECONDARY_PORT_SECURITY = 19_302
 const PRIMARY_PORT_MULTI = 19_401
 const SECONDARY_PORT_MULTI = 19_402
+const HOT_REBIND_INITIAL_PORT = 19_501
+const HOT_REBIND_NEXT_PORT = 19_502
+const HOT_REBIND_OCCUPIED_PORT = 19_503
+const STUB_WEBUI_BASE_URL = 'http://127.0.0.1:19275'
+const LOOPBACK_HOST = '127.0.0.1'
+const WS_SUBPROTOCOL = 'elysia-live2d'
+const HARU_MODEL_REL_PATH = 'haru/haru.model3.json'
+const TEST_CONFIG_ACTOR = 'test:live2d-config-hot-rebind'
 const UNKNOWN_PORT = 60_999
 const PRIMARY_INITIAL_OFFSET_X = 10
 const PRIMARY_INITIAL_OFFSET_Y = 20
@@ -95,6 +107,39 @@ async function waitForCondition(
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
   }
   throw new Error(`Condition not met within ${String(timeoutMs)}ms`)
+}
+
+function buildLoopbackUrl(port: number, query?: string): string {
+  const baseUrl = `http://${LOOPBACK_HOST}:${String(port)}/`
+  return query === undefined ? baseUrl : `${baseUrl}?${query}`
+}
+
+async function patchPrimaryLive2dConfig(
+  configService: KernelHandle['root']['config'],
+  summary: string,
+  edits: readonly { readonly path: readonly (string | number)[]; readonly value: unknown }[],
+): Promise<void> {
+  const snapshot = configService.getSnapshot()
+  await configService.patch({
+    expectedRev: snapshot.rev,
+    actor: TEST_CONFIG_ACTOR,
+    summary,
+    edits: edits.map((edit) => ({ path: [...edit.path], value: edit.value })),
+  })
+}
+
+async function occupyLoopbackPort(port: number): Promise<() => Promise<void>> {
+  const blocker = createServer()
+  await new Promise<void>((resolve, reject) => {
+    blocker.once('error', reject)
+    blocker.listen(port, LOOPBACK_HOST, () => {
+      blocker.off('error', reject)
+      resolve()
+    })
+  })
+  return async () => {
+    await new Promise<void>((resolve) => blocker.close(() => resolve()))
+  }
 }
 
 async function createMultiInstanceWorkspace(
@@ -205,11 +250,11 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
       RootChildGroup.BUSINESS,
       createLive2dPlugin({ rootDir: workspace.rootDir }),
       {
-        port: 0,
+        port: DYNAMIC_LIVE2D_PORT,
         standaloneEnabled: true,
         autoDownloadSdk: false,
         token: AUTH_TOKEN,
-        activeModelPath: 'haru/haru.model3.json',
+        activeModelPath: HARU_MODEL_REL_PATH,
       },
     )
 
@@ -232,8 +277,8 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
 
     const badWsStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(`${origin.replace('http:', 'ws:')}/ws`, [
-        'elysia-live2d',
-        'elysia-live2d.wrong-token',
+        WS_SUBPROTOCOL,
+        `${WS_SUBPROTOCOL}.wrong-token`,
       ])
       ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0))
       ws.once('error', () => {})
@@ -378,5 +423,186 @@ describe('plugin-live2d WebGL hub security, honest backend detection & multi-ins
     expect(finalPrimaryTransform?.offsetY).toBe(PRIMARY_INITIAL_OFFSET_Y)
     expect(finalSecondaryTransform?.offsetX).toBe(FIBER_WRITE_OFFSET_X)
     expect(finalSecondaryTransform?.offsetY).toBe(FIBER_WRITE_OFFSET_Y)
+  })
+
+  it('binds standalone loopback server even when ctx.webui is mounted, allows tokenless loopback standalone access without explicit token, and keeps /public/plugin-live2d token-gated', async () => {
+    const workspace = await createMultiInstanceWorkspace(
+      PRIMARY_PORT_SECURITY,
+      SECONDARY_PORT_SECURITY,
+    )
+
+    const mountedPublicApp: { app: Live2dPublicFetchApp | null; basePath: string | null } = {
+      app: null,
+      basePath: null,
+    }
+
+    class StubWebuiService extends Service {
+      static readonly provide = 'webui' as const
+      readonly baseUrl = STUB_WEBUI_BASE_URL
+      constructor(ctx: Context) {
+        super(ctx, 'webui')
+      }
+      registerPublicApp(basePath: string, app: Live2dPublicFetchApp): () => void {
+        mountedPublicApp.basePath = basePath
+        mountedPublicApp.app = app
+        return () => {
+          if (mountedPublicApp.app === app) {
+            mountedPublicApp.app = null
+            mountedPublicApp.basePath = null
+          }
+        }
+      }
+    }
+    await workspace.kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubWebuiService)
+
+    await workspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLive2dPlugin({ rootDir: workspace.rootDir }),
+      {
+        host: LOOPBACK_HOST,
+        port: DYNAMIC_LIVE2D_PORT,
+        standaloneEnabled: true,
+        autoDownloadSdk: false,
+        activeModelPath: HARU_MODEL_REL_PATH,
+      },
+    )
+
+    const live2d = workspace.kernel.root.live2d as Live2dService
+    await waitForCondition(() => mountedPublicApp.app !== null)
+
+    // Both standalone port AND WebUI public route must be active simultaneously.
+    expect(mountedPublicApp.basePath).toBe(LIVE2D_PUBLIC_BASE_PATH)
+    const publicApp = mountedPublicApp.app
+    if (publicApp === null) {
+      throw new Error('Expected /public/plugin-live2d fetch app to be mounted')
+    }
+    const rendererUrl = live2d.getRendererUrl()
+    expect(rendererUrl).not.toBeNull()
+    const parsedUrl = new URL(rendererUrl as string)
+    expect(parsedUrl.hostname).toBe(LOOPBACK_HOST)
+    expect(parsedUrl.searchParams.has('token')).toBe(false)
+    const origin = parsedUrl.origin
+
+    // Direct loopback HTTP & WS requests succeed without ?token=.
+    expect((await fetch(`${origin}/`)).status).toBe(HTTP_STATUS_OK)
+    const snapshotResponse = await fetch(`${origin}/snapshot`)
+    expect(snapshotResponse.status).toBe(HTTP_STATUS_OK)
+    const snapshotJson = (await snapshotResponse.json()) as { readonly connected?: boolean }
+    expect(snapshotJson.connected).toBe(true)
+
+    const isWsConnected = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`${origin.replace('http:', 'ws:')}/ws`, [WS_SUBPROTOCOL])
+      ws.once('open', () => {
+        ws.close()
+        resolve(true)
+      })
+      ws.once('error', () => resolve(false))
+      ws.once('unexpected-response', () => resolve(false))
+    })
+    expect(isWsConnected).toBe(true)
+
+    // WebUI's /public/plugin-live2d route MUST continue rejecting unauthenticated requests with 401.
+    const webuiUnauthResponse = await publicApp.fetch(new Request(`${STUB_WEBUI_BASE_URL}/`))
+    expect(webuiUnauthResponse.status).toBe(HTTP_STATUS_UNAUTHORIZED)
+  })
+
+  it('dynamically rebinds port, preserves socket on token-only updates, rolls back failed port rebinds, and stops standalone server on live config updates', async () => {
+    const workspace = await createMultiInstanceWorkspace(
+      HOT_REBIND_INITIAL_PORT,
+      SECONDARY_PORT_MULTI,
+    )
+    const configService = workspace.kernel.root.config
+    await patchPrimaryLive2dConfig(configService, 'Enable standalone server on primary entry', [
+      { path: ['entries', 0, 'config', 'standaloneEnabled'], value: true },
+      { path: ['entries', 0, 'config', 'host'], value: LOOPBACK_HOST },
+      { path: ['entries', 0, 'config', 'port'], value: HOT_REBIND_INITIAL_PORT },
+    ])
+
+    await workspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLive2dPlugin({ rootDir: workspace.rootDir, entryId: PRIMARY_ENTRY_ID }),
+      {
+        host: LOOPBACK_HOST,
+        port: HOT_REBIND_INITIAL_PORT,
+        standaloneEnabled: true,
+        autoDownloadSdk: false,
+      },
+    )
+
+    const live2d = workspace.kernel.root.live2d as Live2dService
+    const initialUrl = buildLoopbackUrl(HOT_REBIND_INITIAL_PORT)
+    const nextUrl = buildLoopbackUrl(HOT_REBIND_NEXT_PORT)
+    expect(live2d.getRendererUrl()).toBe(initialUrl)
+    expect((await fetch(initialUrl)).status).toBe(HTTP_STATUS_OK)
+
+    // 1. Hot-rebind to a new port.
+    await patchPrimaryLive2dConfig(configService, 'Rebind standalone Live2D port', [
+      { path: ['entries', 0, 'config', 'port'], value: HOT_REBIND_NEXT_PORT },
+    ])
+    await waitForCondition(() => live2d.getRendererUrl() === nextUrl)
+    expect((await fetch(nextUrl)).status).toBe(HTTP_STATUS_OK)
+    await expect(fetch(initialUrl)).rejects.toThrow()
+
+    // 2. Hot-configure an explicit token -> standalone enforces 401 without closing/re-listening TCP socket.
+    const hub = live2d.getWebglHub()
+    if (hub === null) {
+      throw new Error('Expected active Live2dWebglHub instance')
+    }
+    const stopStandaloneSpy = vi.spyOn(hub, 'stopStandalone')
+    const startStandaloneSpy = vi.spyOn(hub, 'startStandalone')
+    const liveWs = new WebSocket(`ws://${LOOPBACK_HOST}:${String(HOT_REBIND_NEXT_PORT)}/ws`, [
+      WS_SUBPROTOCOL,
+    ])
+    cleanupCallbacks.push(async () => {
+      if (liveWs.readyState === WebSocket.OPEN || liveWs.readyState === WebSocket.CONNECTING) {
+        liveWs.terminate()
+      }
+    })
+    await new Promise<void>((resolve, reject) => {
+      liveWs.once('open', () => resolve())
+      liveWs.once('error', reject)
+    })
+
+    await patchPrimaryLive2dConfig(configService, 'Enable explicit Live2D token', [
+      { path: ['entries', 0, 'config', 'token'], value: AUTH_TOKEN },
+    ])
+    const tokenizedNextUrl = buildLoopbackUrl(
+      HOT_REBIND_NEXT_PORT,
+      `token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    await waitForCondition(() => live2d.getRendererUrl() === tokenizedNextUrl)
+    expect(stopStandaloneSpy).not.toHaveBeenCalled()
+    expect(startStandaloneSpy).not.toHaveBeenCalled()
+    expect(hub.boundPort).toBe(HOT_REBIND_NEXT_PORT)
+    expect(liveWs.readyState).toBe(WebSocket.OPEN)
+    expect((await fetch(nextUrl)).status).toBe(HTTP_STATUS_UNAUTHORIZED)
+    expect((await fetch(tokenizedNextUrl)).status).toBe(HTTP_STATUS_OK)
+    liveWs.close()
+
+    // 3. Rebind to an occupied port fails safely and rolls back to the previous working listener.
+    const releaseOccupiedPort = await occupyLoopbackPort(HOT_REBIND_OCCUPIED_PORT)
+    cleanupCallbacks.push(releaseOccupiedPort)
+    await patchPrimaryLive2dConfig(configService, 'Attempt rebind to occupied port', [
+      { path: ['entries', 0, 'config', 'port'], value: HOT_REBIND_OCCUPIED_PORT },
+    ])
+    await waitForCondition(
+      () =>
+        startStandaloneSpy.mock.calls.some(
+          ([host, port]) => host === LOOPBACK_HOST && port === HOT_REBIND_OCCUPIED_PORT,
+        ) &&
+        startStandaloneSpy.mock.calls.some(
+          ([host, port]) => host === LOOPBACK_HOST && port === HOT_REBIND_NEXT_PORT,
+        ) &&
+        hub.boundPort === HOT_REBIND_NEXT_PORT,
+    )
+    expect(live2d.getRendererUrl()).toBe(tokenizedNextUrl)
+    expect((await fetch(tokenizedNextUrl)).status).toBe(HTTP_STATUS_OK)
+
+    // 4. Hot-disable standaloneEnabled -> closes listener and clears standaloneUrl.
+    await patchPrimaryLive2dConfig(configService, 'Disable standalone Live2D server', [
+      { path: ['entries', 0, 'config', 'standaloneEnabled'], value: false },
+    ])
+    await waitForCondition(() => live2d.getRendererUrl() === null)
+    await expect(fetch(nextUrl)).rejects.toThrow()
   })
 })
