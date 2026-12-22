@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：彻底退役早期仅覆盖 Win32 的 C++ 渲染壳，由内置 **`Live2dWebglHub`** 提供**全平台（Windows / macOS / Linux）一致的 WebGL2 Live2D 渲染宿主**——支持挂载至控制平面公开端点 `/public/plugin-live2d`、无 WebUI 时的独立本地回环 HTTP/WS 回退服务，以及无缝接入 `plugin-live-studio` 的 OBS Browser Source 视图 **`/overlay/live2d`**；同时负责不可信第三方 `.model3.json` 模型包的 **`fstat` 同句柄防逃逸校验**、表情/动作/换装控制、舞台背景与 2D 仿射变换参数、**30Hz 音频驱动口型同步（Lip-Sync）**，并按需通过 5 个隔离子插件向 `ctx.permissions`、`ctx.commands`（`admin`）、`ctx.agent`（`live2d:read` / `live2d:express` 默认 `member`）与 `ctx.webui` 暴露标准互动能力。
+**一句话职责**：彻底退役早期仅覆盖 Win32 的 C++ 渲染壳，由内置 **`Live2dWebglHub`** 提供**全平台（Windows / macOS / Linux）一致的 WebGL2 Live2D 渲染宿主**——支持挂载至控制平面公开端点 `/public/plugin-live2d`、独立本地 HTTP/WS 渲染服务（只要 `standaloneEnabled: true` 无论是否挂载 WebUI 均绑定端口，默认 `http://127.0.0.1:19276/`；未显式配置 `token` 时回环地址支持浏览器/OBS 零配置直连），以及无缝接入 `plugin-live-studio` 的 OBS Browser Source 视图 **`/overlay/live2d`**；同时负责不可信第三方 `.model3.json` 模型包的 **`fstat` 同句柄防逃逸校验**、表情/动作/换装控制、舞台背景与 2D 仿射变换参数、**30Hz 音频驱动口型同步（Lip-Sync）**，并按需通过 5 个隔离子插件向 `ctx.permissions`、`ctx.commands`（`admin`）、`ctx.agent`（`live2d:read` / `live2d:express` 默认 `member`）与 `ctx.webui` 暴露标准互动能力。
 
 **通俗类比**：把它想象成**自带跨平台 WebGL 舞台幕布的“人偶操纵师”**：
 - **WebGL2 舞台幕布（浏览器 / OBS Browser Source）** 负责把模型、透明背景、实时口型与轻量字幕直接画在 OBS 或任意平台浏览器里，**零 C++ 编译、零平台显卡 API 碎片化**；
@@ -19,7 +19,7 @@
 | 维度 | 规范定义 |
 |---|---|
 | **npm 包与路径** | `@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`，L6） |
-| **渲染与托管载体** | 零 C++ 图形执行器；内置 `Live2dWebglHub`（`src/webgl-hub.ts`、`src/webgl-renderer-assets.ts`），优先经 `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)` 挂载，未装 WebUI 时可选启动独立 `127.0.0.1:<port>` 回环服务，同时向 `plugin-live-studio` 暴露 `serveWebglAsset(routePath)` 接缝供 OBS `/overlay/live2d` 令牌受控复用 |
+| **渲染与托管载体** | 零 C++ 图形执行器；内置 `Live2dWebglHub`（`src/webgl-hub.ts`、`src/webgl-renderer-assets.ts`），经 `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)` 挂载（始终强制令牌鉴权），同时只要 `standaloneEnabled: true` 即独立绑定 `host:port`（默认 `127.0.0.1:19276`，与是否挂载 WebUI 无关，支持热重绑与启停；未显式配置 `token` 且监听回环地址时允许无令牌直连预览与 OBS 浏览器源，显式配置 `token` 或监听非回环地址时严格返回 `401`），并向 `plugin-live-studio` 暴露 `serveWebglAsset(routePath)` 接缝供 OBS `/overlay/live2d` 令牌受控复用 |
 | **Cubism Core WebGL 运行时** | 默认由后端自动从官方地址拉取并原子校验缓存至本地 `sdkDir`（默认 `data/live2d_sdk/live2dcubismcore.min.js`）；`sdkDir`、`autoDownloadSdk`、`cubismCoreUrl` 均收拢在 WebUI「高级设置」中便于离线部署或内网镜像覆盖；离线/拉取失败时自动降级 `webgl-preview`；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
 | **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站、数据库或 LLM） |
@@ -32,7 +32,7 @@
 
 ### 3.1 `Live2dWebglHub` 公开端点与实时推流契约
 
-`Live2dWebglHub` 统一托管前端 WebGL2 渲染页、受控静态模型/背景/SDK 资产以及实时状态推送通道（严格执行编码路径穿越拦截 `..` / `..%2f` / `..%5c`、恒定时间只读令牌校验及只读上下文隔离）：
+`Live2dWebglHub` 统一托管前端 WebGL2 渲染页、受控静态模型/背景/SDK 资产以及实时状态推送通道（严格执行编码路径穿越拦截 `..` / `..%2f` / `..%5c`、恒定时间只读令牌校验及只读上下文隔离；仅当独立服务监听回环地址且未显式配置 `token` 时，独立端口直连可免 `?token=` 预览，`/public/plugin-live2d` 与显式 `token`/非回环监听始终强制鉴权并返回 `401`）：
 
 | 端点 / 通道 | 作用与安全边界 |
 |---|---|
