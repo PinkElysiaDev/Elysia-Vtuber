@@ -183,10 +183,18 @@ describe('Live2dPluginConfig schema defaults & WebUI metadata', () => {
         id: 'server',
         title: 'WebGL 服务与安全令牌',
         order: UI_GROUP_ORDER_SERVER,
-        collapsible: true,
-        defaultCollapsed: true,
       },
     ])
+
+    const propertyKeys = Object.keys(
+      (projected.jsonSchema as { properties: Record<string, unknown> }).properties,
+    )
+    const standaloneIndex = propertyKeys.indexOf('standaloneEnabled')
+    const hostIndex = propertyKeys.indexOf('host')
+    const portIndex = propertyKeys.indexOf('port')
+    expect(standaloneIndex).toBeGreaterThanOrEqual(0)
+    expect(standaloneIndex).toBeLessThan(hostIndex)
+    expect(standaloneIndex).toBeLessThan(portIndex)
   })
 })
 
