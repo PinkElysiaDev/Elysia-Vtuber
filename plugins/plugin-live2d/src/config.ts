@@ -37,11 +37,18 @@ export const DEFAULT_MODELS_DIR = 'data/models'
 /** Default workspace-relative whitelist directory for stage background images. */
 export const DEFAULT_STAGE_BG_DIR = 'data/live2d_bg'
 
-/** Default workspace-relative directory where users may optionally place `live2dcubismcore.min.js`. */
+/** Default workspace-relative directory where `live2dcubismcore.min.js` is cached or placed. */
 export const DEFAULT_LIVE2D_SDK_DIR = 'data/live2d_sdk'
 
-/** Canonical filename of the optional user-provided Cubism Core WebGL JS runtime. */
+/** Canonical filename of the Cubism Core WebGL JS runtime. */
 export const CUBISM_CORE_JS_FILENAME = 'live2dcubismcore.min.js' as const
+
+/** Default official Live2D Cubism Core WebGL runtime download URL. */
+export const DEFAULT_CUBISM_CORE_URL =
+  'https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js' as const
+
+/** Default timeout in milliseconds for auto-downloading `live2dcubismcore.min.js`. */
+export const DEFAULT_CUBISM_SDK_DOWNLOAD_TIMEOUT_MS = 15_000
 
 /** Minimum supported lip-sync gain multiplier (`0.2`). */
 export const MIN_LIP_SYNC_GAIN = 0.2
@@ -86,6 +93,12 @@ export const LIVE2D_EVENT_MODEL_LOADED = 'live2d/model-loaded' as const
 export const LIVE2D_EVENT_STAGE_CHANGED = 'live2d/stage-changed' as const
 
 const BG_COLOR_ERROR_MESSAGE = '背景颜色必须为 #RRGGBB 六位十六进制格式'
+const CUBISM_CORE_URL_PROTOCOL_ERROR = 'Cubism Core 下载地址必须使用 http:// 或 https:// 协议'
+const DEFAULT_VALIDATION_ERROR = 'validation failed'
+const ALLOWED_CUBISM_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
+const UI_GROUP_ORDER_MODEL = 10
+const UI_GROUP_ORDER_STAGE = 20
+const UI_GROUP_ORDER_SERVER = 30
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
@@ -172,6 +185,7 @@ export const Live2dStageConfig = z
     windX: z.number().finite().default(0).meta({
       title: '舞台水平风力 (windX)',
       description: '控制头发与饰品随风摆动的幅度',
+      widget: 'number',
     }),
     bgMode: z
       .enum([Live2dBgMode.TRANSPARENT, Live2dBgMode.COLOR, Live2dBgMode.IMAGE])
@@ -188,7 +202,7 @@ export const Live2dStageConfig = z
       .meta({
         title: '纯色背景色值',
         widget: 'color',
-        visibleWhen: { field: 'stage.bgMode', op: 'eq', value: Live2dBgMode.COLOR },
+        visibleWhen: { field: 'bgMode', eq: Live2dBgMode.COLOR },
       }),
     bgAlpha: z
       .number()
@@ -199,7 +213,7 @@ export const Live2dStageConfig = z
       .meta({
         title: '背景不透明度',
         widget: 'slider',
-        visibleWhen: { field: 'stage.bgMode', op: 'neq', value: Live2dBgMode.TRANSPARENT },
+        visibleWhen: { field: 'bgMode', in: [Live2dBgMode.COLOR, Live2dBgMode.IMAGE] },
       }),
     bgImage: z
       .string()
@@ -207,7 +221,7 @@ export const Live2dStageConfig = z
       .meta({
         title: '背景图片相对路径',
         description: '填写舞台背景图目录内的图片相对路径',
-        visibleWhen: { field: 'stage.bgMode', op: 'eq', value: Live2dBgMode.IMAGE },
+        visibleWhen: { field: 'bgMode', eq: Live2dBgMode.IMAGE },
       }),
     fpsOverlay: z.boolean().default(false).meta({
       title: '显示 FPS 调试浮层',
@@ -234,8 +248,14 @@ export const Live2dTransformConfig = z
         title: '模型缩放比例',
         widget: 'slider',
       }),
-    offsetX: z.number().finite().default(0).meta({ title: '水平偏移 (offsetX)' }),
-    offsetY: z.number().finite().default(0).meta({ title: '垂直偏移 (offsetY)' }),
+    offsetX: z.number().finite().default(0).meta({
+      title: '水平偏移 (offsetX)',
+      widget: 'number',
+    }),
+    offsetY: z.number().finite().default(0).meta({
+      title: '垂直偏移 (offsetY)',
+      widget: 'number',
+    }),
   })
   .strict()
   .meta({ title: '模型视口位置变换' })
@@ -273,6 +293,14 @@ export const Live2dExtraAssetConfigSchema = z
 /** Resolved extra Live2D model asset descriptor. */
 export type Live2dExtraAssetConfig = z.infer<typeof Live2dExtraAssetConfigSchema>
 
+function isAllowedHttpUrl(rawUrl: string): boolean {
+  try {
+    return ALLOWED_CUBISM_URL_PROTOCOLS.has(new URL(rawUrl).protocol)
+  } catch {
+    return false
+  }
+}
+
 /**
  * Synchronous Zod v4 configuration schema for `@elysia-ai/plugin-live2d`.
  *
@@ -288,7 +316,7 @@ export const Live2dPluginConfig = z
       .meta({
         title: '独立 WebGL 监听主机',
         group: 'server',
-        visibleWhen: { field: 'standaloneEnabled', op: 'eq', value: true },
+        visibleWhen: { field: 'standaloneEnabled', eq: true },
       }),
     /** Loopback TCP port for the standalone WebGL fallback server (`0` for ephemeral, default `19276`). */
     port: z
@@ -300,8 +328,9 @@ export const Live2dPluginConfig = z
       .meta({
         title: '独立 WebGL 监听端口',
         description: '未开启 WebUI 时作为独立 OBS 浏览器源端口使用',
+        widget: 'number',
         group: 'server',
-        visibleWhen: { field: 'standaloneEnabled', op: 'eq', value: true },
+        visibleWhen: { field: 'standaloneEnabled', eq: true },
       }),
     /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
     standaloneEnabled: z.boolean().default(true).meta({
@@ -329,12 +358,31 @@ export const Live2dPluginConfig = z
       group: 'model',
       advanced: true,
     }),
-    /** Optional user-provided directory containing `live2dcubismcore.min.js` (never committed to repo). */
+    /** Optional directory caching or storing `live2dcubismcore.min.js` (never committed to repo). */
     sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR).meta({
-      title: 'Cubism Core SDK 目录',
-      description: '放入自备的 live2dcubismcore.min.js 后启用完整 Live2D 渲染',
+      title: '自定义 Cubism Core SDK 目录',
+      description: '缓存或存放自备 live2dcubismcore.min.js 的本地目录',
       group: 'model',
+      advanced: true,
     }),
+    /** Whether the backend automatically downloads and caches `live2dcubismcore.min.js` when missing. */
+    autoDownloadSdk: z.boolean().default(true).meta({
+      title: '自动拉取 Cubism Core 运行时',
+      description: '本地目录缺少 live2dcubismcore.min.js 时由后端自动下载并缓存落盘',
+      group: 'model',
+      advanced: true,
+    }),
+    /** Mirror or intranet override URL for fetching `live2dcubismcore.min.js`. */
+    cubismCoreUrl: z
+      .url()
+      .refine(isAllowedHttpUrl, { message: CUBISM_CORE_URL_PROTOCOL_ERROR })
+      .default(DEFAULT_CUBISM_CORE_URL)
+      .meta({
+        title: 'Cubism Core 下载地址',
+        group: 'model',
+        advanced: true,
+        visibleWhen: { field: 'autoDownloadSdk', eq: true },
+      }),
     /** Relative path to the active `.model3.json` under `modelsDir`. */
     activeModelPath: z.string().default('').meta({
       title: '当前激活模型路径',
@@ -365,7 +413,7 @@ export const Live2dPluginConfig = z
         title: '口型同步灵敏度增益',
         widget: 'slider',
         group: 'stage',
-        visibleWhen: { field: 'lipSyncEnabled', op: 'eq', value: true },
+        visibleWhen: { field: 'lipSyncEnabled', eq: true },
       }),
     /** Semantic emotion key to model expression/motion mapping shared by Agent and Studio rules. */
     emotionMap: z.record(z.string(), Live2dEmotionMappingSchema).prefault({}).meta({
@@ -394,16 +442,20 @@ export const Live2dPluginConfig = z
     uiGroups: [
       {
         id: 'model',
-        title: '模型与 SDK 目录',
+        title: '模型资源',
+        order: UI_GROUP_ORDER_MODEL,
       },
       {
         id: 'stage',
         title: '舞台、变换与口型同步',
+        order: UI_GROUP_ORDER_STAGE,
       },
       {
         id: 'server',
         title: 'WebGL 服务与安全令牌',
-        collapsed: true,
+        order: UI_GROUP_ORDER_SERVER,
+        collapsible: true,
+        defaultCollapsed: true,
       },
     ],
   })
@@ -706,6 +758,21 @@ export function createLive2dError(options: CreateLive2dErrorOptions): ElysiaErro
   })
 }
 
+function parsePatchWithSchema<TPatch>(
+  schema: z.ZodType<TPatch>,
+  patch: TPatch,
+  patchLabel: string,
+): TPatch {
+  const parsed = schema.safeParse(patch)
+  if (!parsed.success) {
+    throw createLive2dError({
+      code: Live2dErrorCode.INVALID_ARGUMENT,
+      message: `Invalid Live2D ${patchLabel} patch: ${parsed.error.issues[0]?.message ?? DEFAULT_VALIDATION_ERROR}`,
+    })
+  }
+  return parsed.data
+}
+
 /**
  * Validate a partial stage configuration patch using {@link Live2dStageConfig}.
  *
@@ -714,14 +781,7 @@ export function createLive2dError(options: CreateLive2dErrorOptions): ElysiaErro
  * @throws {ElysiaError} With `RUNTIME_LIVE2D_INVALID_ARGUMENT` if validation fails.
  */
 export function parseStagePatch(patch: Partial<Live2dStageConfig>): Partial<Live2dStageConfig> {
-  const parsed = PartialStagePatchSchema.safeParse(patch)
-  if (!parsed.success) {
-    throw createLive2dError({
-      code: Live2dErrorCode.INVALID_ARGUMENT,
-      message: `Invalid Live2D stage patch: ${parsed.error.issues[0]?.message ?? 'validation failed'}`,
-    })
-  }
-  return parsed.data
+  return parsePatchWithSchema(PartialStagePatchSchema, patch, 'stage')
 }
 
 /**
@@ -734,14 +794,7 @@ export function parseStagePatch(patch: Partial<Live2dStageConfig>): Partial<Live
 export function parseTransformPatch(
   patch: Partial<Live2dTransformConfig>,
 ): Partial<Live2dTransformConfig> {
-  const parsed = PartialTransformPatchSchema.safeParse(patch)
-  if (!parsed.success) {
-    throw createLive2dError({
-      code: Live2dErrorCode.INVALID_ARGUMENT,
-      message: `Invalid Live2D transform patch: ${parsed.error.issues[0]?.message ?? 'validation failed'}`,
-    })
-  }
-  return parsed.data
+  return parsePatchWithSchema(PartialTransformPatchSchema, patch, 'transform')
 }
 
 /**
