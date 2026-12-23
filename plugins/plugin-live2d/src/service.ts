@@ -378,9 +378,16 @@ export class Live2dService extends Service implements Live2dServiceApi {
       const hub = this.createWebglHub(token, shouldAllowUnauthStandalone)
       this.writebackCoordinator = writeback
       this.webglHub = hub
-      await this.startStandaloneIfNeeded(hub, writeback)
-
       this.isOnline = true
+      try {
+        // Load the configured model before opening listeners so first snapshots carry model.loaded=true.
+        await this.loadInitialModelIfConfigured()
+        await this.startStandaloneIfNeeded(hub)
+      } catch (error: unknown) {
+        await this.teardownHubResources(writeback, hub)
+        throw error
+      }
+
       this.serviceCtx.emit(
         LIVE2D_EVENT_EXECUTOR_STATE,
         Object.freeze({ state: Live2dExecutorState.ONLINE }),
@@ -394,7 +401,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
         )
       })
       this.mountOptionalAddons()
-      await this.loadInitialModelIfConfigured()
 
       this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).info(
         {
@@ -409,13 +415,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
         detachConfigListener()
         sdkAbortController.abort()
         this.sdkAbortController = null
-        writeback.dispose()
-        this.isOnline = false
-        this.stateSubscribers.clear()
-        await hub.close()
-        this.resetRuntimeState()
-        this.writebackCoordinator = null
-        this.webglHub = null
+        await this.teardownHubResources(writeback, hub)
         this.serviceCtx.emit(
           LIVE2D_EVENT_EXECUTOR_STATE,
           Object.freeze({ state: Live2dExecutorState.STOPPED }),
@@ -540,6 +540,9 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.activeCanonicalModelRoot = modelPackage.canonicalModelRoot
     this.activeCanonicalModelsRoot = canonicalModelsRoot
     this.modelState.isLoaded = true
+    this.modelState.backend = this.modelState.isSdkAvailable
+      ? Live2dRenderBackend.WEBGL_CUBISM
+      : Live2dRenderBackend.WEBGL_PREVIEW
     this.modelState.path = modelPackage.relativeModelPath
     this.modelState.expressions = modelPackage.expressions.map((expression) => expression.name)
     this.modelState.motions = modelPackage.motions.map((motion) => motion.name)
@@ -816,43 +819,38 @@ export class Live2dService extends Service implements Live2dServiceApi {
       stageBackgroundDir: this.resolvedStageBgDir,
       sdkDir: this.resolvedSdkDir,
       getState: () => this.getWebglState(),
-      onClientTelemetry: (fps, backend) => this.handleClientTelemetry(fps, backend),
+      onClientTelemetry: (fps, backend, reason) => this.handleClientTelemetry(fps, backend, reason),
       onClientStageChanged: (event) => this.applyRemoteStageChanged(event),
     })
   }
 
-  private handleClientTelemetry(fps: number, backend: Live2dRenderBackend): void {
+  private handleClientTelemetry(fps: number, backend: Live2dRenderBackend, reason?: string): void {
     this.modelState.fps = fps
     if (backend === Live2dRenderBackend.WEBGL_CUBISM && this.modelState.isSdkAvailable) {
       this.modelState.backend = Live2dRenderBackend.WEBGL_CUBISM
       return
     }
     if (
+      this.modelState.isLoaded &&
       backend === Live2dRenderBackend.WEBGL_PREVIEW &&
       this.modelState.backend !== Live2dRenderBackend.WEBGL_PREVIEW
     ) {
       this.modelState.backend = Live2dRenderBackend.WEBGL_PREVIEW
-      this.serviceCtx
-        .logger(LIVE2D_LOGGER_SCOPE)
-        .warn(
-          { sdkAvailable: this.modelState.isSdkAvailable },
-          'WebGL client downgraded Live2D backend to webgl-preview (Cubism SDK load or moc3 init failed)',
-        )
+      this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).warn(
+        {
+          sdkAvailable: this.modelState.isSdkAvailable,
+          ...(reason !== undefined && reason.length > 0 ? { reason } : {}),
+        },
+        'WebGL client downgraded Live2D backend to webgl-preview (Cubism SDK load or moc3 init failed)',
+      )
     }
   }
 
-  private async startStandaloneIfNeeded(
-    hub: Live2dWebglHub,
-    writeback: Live2dConfigWritebackCoordinator,
-  ): Promise<void> {
+  private async startStandaloneIfNeeded(hub: Live2dWebglHub): Promise<void> {
     if (!this.config.standaloneEnabled) return
     try {
       await hub.startStandalone(this.config.host, this.config.port)
     } catch (error: unknown) {
-      writeback.dispose()
-      await hub.close()
-      this.writebackCoordinator = null
-      this.webglHub = null
       throw createLive2dError({
         code: Live2dErrorCode.EXECUTOR_START_FAILED,
         message: `Failed to start standalone WebGL Live2D server on ${this.config.host}:${String(this.config.port)}`,
@@ -1245,6 +1243,19 @@ export class Live2dService extends Service implements Live2dServiceApi {
     ) {
       this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
     }
+  }
+
+  private async teardownHubResources(
+    writeback: Live2dConfigWritebackCoordinator,
+    hub: Live2dWebglHub,
+  ): Promise<void> {
+    this.isOnline = false
+    this.stateSubscribers.clear()
+    writeback.dispose()
+    await hub.close()
+    this.resetRuntimeState()
+    this.writebackCoordinator = null
+    this.webglHub = null
   }
 
   private resetRuntimeState(): void {

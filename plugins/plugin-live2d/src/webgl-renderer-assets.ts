@@ -186,10 +186,21 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     if (meter) meter.style.display = 'none';
   }
 
+  const BACKEND_WEBGL_CUBISM = 'webgl-cubism';
+  const BACKEND_WEBGL_PREVIEW = 'webgl-preview';
+  const BACKEND_AUTH_REVOKED = 'auth-revoked';
+  const MODEL_ASSET_URL_PREFIX = '/assets/model/';
+  const BG_ASSET_URL_PREFIX = '/assets/bg/';
+  const SDK_CORE_URL_PATH = '/sdk/live2dcubismcore.min.js';
+  const MODEL_LOAD_WARN_PREFIX = '[Elysia Live2D] model asset load failed:';
   const INITIAL_RECONNECT_DELAY_MS = 800;
   const MAX_RECONNECT_DELAY_MS = 10000;
   const WS_CLOSE_UNAUTHORIZED = 4001;
   const WS_CLOSE_ABNORMAL = 1006;
+  const HTTP_STATUS_UNAUTHORIZED = 401;
+  const HTTP_STATUS_FORBIDDEN = 403;
+  const MS_PER_SECOND = 1000;
+  const PERCENT_SCALE = 100;
   const FPS_WINDOW_MS = 1000;
   const FPS_REPORT_DELTA = 2;
   const MIN_ZOOM_SCALE = 0.2;
@@ -199,21 +210,49 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   const DEFAULT_FADE_SEC = 0.25;
   const MAX_CANVAS_DPR = 2;
   const MIN_OPACITY_THRESHOLD = 0.001;
+  const MIN_TIME_DELTA_EPSILON = 1e-4;
+  const MIN_CANVAS_ASPECT = 0.25;
+  const RETRY_BACKOFF_FACTOR = 2;
+  const QUAD_INDEX_COUNT = 6;
+  const STENCIL_MASK_ALL = 0xff;
+  const CUBISM_BREATH_FREQ = 1.8;
+  const CUBISM_WIND_ANGLE_GAIN = 8;
+  const CUBISM_SWAY_ANGLE_FREQ = 1.1;
+  const CUBISM_SWAY_ANGLE_AMP = 2;
+  const PREVIEW_BASE_SCALE_RATIO = 0.78;
+  const PREVIEW_BREATH_AMPLITUDE = 0.015;
+  const PREVIEW_BREATH_FREQ = 2.2;
+  const PREVIEW_MOUTH_PULSE_GAIN = 0.04;
+  const PREVIEW_SWAY_FREQ = 1.4;
+  const PREVIEW_SWAY_AMPLITUDE = 0.01;
+  const PREVIEW_WIND_GAIN = 0.04;
   const MOTION_SEG_BEZIER = 1;
   const MOTION_SEG_STEPPED = 2;
   const MOTION_SEG_INVERSE_STEPPED = 3;
   const CUBISM_FLAG_ADDITIVE = 0x01;
   const CUBISM_FLAG_MULTIPLICATIVE = 0x02;
   const CUBISM_FLAG_INVERTED_MASK = 0x08;
+  const CUBISM_WASM_READY_TIMEOUT_MS = 10000;
+  const CUBISM_WASM_POLL_INTERVAL_MS = 10;
+  const MAX_MODEL_LOAD_RETRIES = 3;
+  const INITIAL_MODEL_RETRY_MS = 600;
 
   let currentState = null;
-  let activeBackend = 'webgl-preview';
+  let activeBackend = BACKEND_WEBGL_PREVIEW;
   let ws = null;
   let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   let reconnectTimer = null;
   let isRevoked = false;
   let loadedModelKey = '';
+  let loadingModelKey = '';
+  let isModelLoading = false;
+  let hasSettledBackend = false;
+  let lastBackendFailureReason = '';
+  let modelLoadGeneration = 0;
+  let modelRetryTimer = null;
+  let modelRetryCount = 0;
   let cubismCorePromise = null;
+  let cubismMoc = null;
   let cubismModel = null;
   let cubismTextures = [];
   let previewTexture = null;
@@ -256,6 +295,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     return relPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
   }
 
+  function buildModelAssetUrl(relPath) {
+    return withToken(MODEL_ASSET_URL_PREFIX + encodeAssetRelPath(relPath));
+  }
+
+  function formatErrorMessage(err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   function sendWsJson(payload) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -264,7 +311,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   }
 
   function updateMouthMeterDom(mouthOpenY) {
-    const pct = Math.round(Math.max(0, Math.min(1, mouthOpenY || 0)) * 100);
+    const pct = Math.round(Math.max(0, Math.min(1, mouthOpenY || 0)) * PERCENT_SCALE);
     mouthValueEl.textContent = String(pct) + '%';
     mouthBarFillEl.style.width = String(pct) + '%';
   }
@@ -327,7 +374,16 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   }
 
   function sendTelemetryNow() {
-    sendWsJson({ type: 'client.telemetry', fps: lastReportedFps, backend: activeBackend });
+    const payload = { type: 'client.telemetry', fps: lastReportedFps, backend: activeBackend };
+    if (
+      activeBackend === BACKEND_WEBGL_PREVIEW &&
+      currentState &&
+      currentState.sdkAvailable &&
+      lastBackendFailureReason
+    ) {
+      payload.reason = lastBackendFailureReason;
+    }
+    sendWsJson(payload);
   }
 
   function parseMotion3Json(rawJson) {
@@ -369,7 +425,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         const endTime = segments[i + 5];
         const endVal = segments[i + 6];
         if (timeSec <= endTime) {
-          const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(1e-4, endTime - prevTime)));
+          const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(MIN_TIME_DELTA_EPSILON, endTime - prevTime)));
           const u = 1 - t;
           return u * u * u * prevVal + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * endVal;
         }
@@ -384,7 +440,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       if (timeSec <= endTime) {
         if (segType === MOTION_SEG_STEPPED) return prevVal;
         if (segType === MOTION_SEG_INVERSE_STEPPED) return endVal;
-        const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(1e-4, endTime - prevTime)));
+        const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(MIN_TIME_DELTA_EPSILON, endTime - prevTime)));
         return prevVal + (endVal - prevVal) * t;
       }
       prevTime = endTime;
@@ -415,7 +471,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
     loadedMotionKey = key;
     try {
-      const response = await fetch(withToken('/assets/model/' + encodeAssetRelPath(motionRel)));
+      const response = await fetch(buildModelAssetUrl(motionRel));
       if (!response.ok) return;
       activeMotionDoc = parseMotion3Json(await response.json());
       activeMotionStartMs = performance.now();
@@ -452,27 +508,84 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
-      img.onload = () => resolve(img);
+      img.onload = () => {
+        if (typeof img.decode === 'function') {
+          img.decode().then(() => resolve(img), () => resolve(img));
+          return;
+        }
+        resolve(img);
+      };
       img.onerror = () => reject(new Error('Failed to load texture image'));
       img.src = url;
     });
   }
 
-  function ensureCubismCoreLoaded() {
-    if (window.Live2DCubismCore) return Promise.resolve(window.Live2DCubismCore);
-    if (cubismCorePromise) return cubismCorePromise;
-    cubismCorePromise = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = withToken('/sdk/live2dcubismcore.min.js');
-      script.async = true;
-      script.onload = () => {
-        if (window.Live2DCubismCore) {
-          resolve(window.Live2DCubismCore);
+  function clearModelRetryTimer() {
+    if (modelRetryTimer !== null) {
+      clearTimeout(modelRetryTimer);
+      modelRetryTimer = null;
+    }
+  }
+
+  function scheduleModelLoadRetry() {
+    clearModelRetryTimer();
+    const delayMs = INITIAL_MODEL_RETRY_MS * Math.pow(RETRY_BACKOFF_FACTOR, modelRetryCount);
+    modelRetryCount += 1;
+    modelRetryTimer = setTimeout(() => {
+      modelRetryTimer = null;
+      void loadModelAssetsIfChanged();
+    }, delayMs);
+  }
+
+  function waitForCubismWasmReady(core) {
+    // Lightweight unit/E2E stubs omit Version.csmGetVersion and are synchronously ready.
+    if (!core || !core.Version || typeof core.Version.csmGetVersion !== 'function') {
+      return Promise.resolve(core);
+    }
+    const deadlineMs = performance.now() + CUBISM_WASM_READY_TIMEOUT_MS;
+    return new Promise((resolve, reject) => {
+      function probe() {
+        try {
+          if (core.Version.csmGetVersion() > 0) {
+            resolve(core);
+            return;
+          }
+        } catch {}
+        if (performance.now() >= deadlineMs) {
+          reject(new Error('Live2DCubismCore WASM initialization timed out'));
           return;
         }
+        setTimeout(probe, CUBISM_WASM_POLL_INTERVAL_MS);
+      }
+      probe();
+    });
+  }
+
+  function ensureCubismCoreLoaded() {
+    if (cubismCorePromise) return cubismCorePromise;
+    if (window.Live2DCubismCore) {
+      cubismCorePromise = waitForCubismWasmReady(window.Live2DCubismCore).catch((err) => {
         cubismCorePromise = null;
-        script.remove();
-        reject(new Error('live2dcubismcore.min.js loaded without Live2DCubismCore global'));
+        throw err;
+      });
+      return cubismCorePromise;
+    }
+    cubismCorePromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = withToken(SDK_CORE_URL_PATH);
+      script.async = true;
+      script.onload = () => {
+        if (!window.Live2DCubismCore) {
+          cubismCorePromise = null;
+          script.remove();
+          reject(new Error('live2dcubismcore.min.js loaded without Live2DCubismCore global'));
+          return;
+        }
+        waitForCubismWasmReady(window.Live2DCubismCore).then(resolve, (err) => {
+          cubismCorePromise = null;
+          script.remove();
+          reject(err);
+        });
       };
       script.onerror = () => {
         cubismCorePromise = null;
@@ -484,18 +597,33 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     return cubismCorePromise;
   }
 
-  function releaseActiveGpuTextures() {
+  function releaseTextureList(textures) {
     if (!gl) return;
-    for (const tex of cubismTextures) gl.deleteTexture(tex);
+    for (const tex of textures) gl.deleteTexture(tex);
+  }
+
+  function releaseCubismPair(model, moc) {
+    if (model && typeof model.release === 'function') {
+      try { model.release(); } catch {}
+    }
+    // Release Moc WASM allocation after Model so fixed Cubism heap does not exhaust on reload.
+    if (moc && typeof moc._release === 'function') {
+      try { moc._release(); } catch {}
+    }
+  }
+
+  function releaseActiveGpuTextures() {
+    if (gl) {
+      releaseTextureList(cubismTextures);
+      if (previewTexture) {
+        gl.deleteTexture(previewTexture);
+        previewTexture = null;
+      }
+    }
     cubismTextures = [];
-    if (previewTexture) {
-      gl.deleteTexture(previewTexture);
-      previewTexture = null;
-    }
-    if (cubismModel && typeof cubismModel.release === 'function') {
-      try { cubismModel.release(); } catch {}
-    }
+    releaseCubismPair(cubismModel, cubismMoc);
     cubismModel = null;
+    cubismMoc = null;
   }
 
   async function syncExpressionAsset() {
@@ -510,7 +638,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     if (!exprRel || key === loadedExpressionKey) return;
     loadedExpressionKey = key;
     try {
-      const response = await fetch(withToken('/assets/model/' + encodeAssetRelPath(exprRel)));
+      const response = await fetch(buildModelAssetUrl(exprRel));
       if (!response.ok) return;
       const json = await response.json();
       activeExpressionParams = Array.isArray(json.Parameters) ? json.Parameters : null;
@@ -519,56 +647,157 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
   }
 
-  async function loadModelAssetsIfChanged() {
-    if (!currentState || !currentState.assets || !currentState.model.loaded) {
-      if (loadedModelKey) {
-        releaseActiveGpuTextures();
-        loadedModelKey = '';
-      }
-      return;
+  function resetUnloadedModelState() {
+    modelLoadGeneration += 1;
+    clearModelRetryTimer();
+    isModelLoading = false;
+    loadingModelKey = '';
+    modelRetryCount = 0;
+    lastBackendFailureReason = '';
+    if (loadedModelKey || cubismModel || cubismMoc || cubismTextures.length > 0 || previewTexture) {
+      releaseActiveGpuTextures();
+      loadedModelKey = '';
     }
-    const nextKey = currentState.assets.relativeModelPath + '|' + String(currentState.sdkAvailable);
-    if (nextKey === loadedModelKey) return;
-    loadedModelKey = nextKey;
-    releaseActiveGpuTextures();
+    if (currentState) {
+      activeBackend = currentState.sdkAvailable ? BACKEND_WEBGL_CUBISM : BACKEND_WEBGL_PREVIEW;
+      hasSettledBackend = true;
+      updateDomFromState();
+    }
+  }
 
-    const texPaths = currentState.assets.textureRelPaths || [];
-    if (currentState.sdkAvailable) {
-      try {
-        const core = await ensureCubismCoreLoaded();
-        const mocResp = await fetch(withToken('/assets/model/' + encodeAssetRelPath(currentState.assets.moc3RelPath)));
-        if (!mocResp.ok) throw new Error('Failed to fetch moc3');
-        const mocBuf = await mocResp.arrayBuffer();
-        const moc = core.Moc.fromArrayBuffer(mocBuf);
-        if (!moc) throw new Error('Invalid moc3 binary');
-        cubismModel = core.Model.fromMoc(moc);
-        const imgs = await Promise.all(
-          texPaths.map((textureRelPath) => loadImageElement(withToken('/assets/model/' + encodeAssetRelPath(textureRelPath)))),
-        );
-        cubismTextures = imgs.map((img) => uploadImageToTexture(img)).filter(Boolean);
-        activeBackend = 'webgl-cubism';
-        updateDomFromState();
-        sendTelemetryNow();
-        return;
-      } catch {
-        activeBackend = 'webgl-preview';
-      }
-    }
-
-    if (texPaths.length > 0) {
-      try {
-        const firstImg = await loadImageElement(withToken('/assets/model/' + encodeAssetRelPath(texPaths[0])));
-        previewAspect = firstImg.naturalWidth > 0 && firstImg.naturalHeight > 0
-          ? firstImg.naturalWidth / firstImg.naturalHeight
-          : 1;
-        previewTexture = uploadImageToTexture(firstImg);
-      } catch {
-        previewTexture = null;
-      }
-    }
-    activeBackend = 'webgl-preview';
+  function settleLoadedBackend(nextBackend, nextLoadedKey, shouldResetRetry) {
+    if (nextLoadedKey !== null) loadedModelKey = nextLoadedKey;
+    if (shouldResetRetry) modelRetryCount = 0;
+    loadingModelKey = '';
+    isModelLoading = false;
+    hasSettledBackend = true;
+    activeBackend = nextBackend;
     updateDomFromState();
     sendTelemetryNow();
+  }
+
+  async function tryLoadCubismModelAssets(snapshotState, nextKey, generation, texturePaths) {
+    let pendingMoc = null;
+    let pendingModel = null;
+    let pendingTextures = [];
+    try {
+      const core = await ensureCubismCoreLoaded();
+      if (generation !== modelLoadGeneration) return 'stale';
+      const mocResponse = await fetch(buildModelAssetUrl(snapshotState.assets.moc3RelPath));
+      if (generation !== modelLoadGeneration) return 'stale';
+      if (!mocResponse.ok) throw new Error('Failed to fetch moc3 (HTTP ' + String(mocResponse.status) + ')');
+      const mocBuffer = await mocResponse.arrayBuffer();
+      if (generation !== modelLoadGeneration) return 'stale';
+      pendingMoc = core.Moc.fromArrayBuffer(mocBuffer);
+      if (!pendingMoc) throw new Error('Invalid moc3 binary');
+      pendingModel = core.Model.fromMoc(pendingMoc);
+      if (!pendingModel) throw new Error('Failed to instantiate Cubism model');
+      const images = await Promise.all(
+        texturePaths.map((textureRelPath) => loadImageElement(buildModelAssetUrl(textureRelPath))),
+      );
+      if (generation !== modelLoadGeneration) {
+        releaseCubismPair(pendingModel, pendingMoc);
+        return 'stale';
+      }
+      pendingTextures = images.map((image) => uploadImageToTexture(image)).filter(Boolean);
+      if (pendingTextures.length !== texturePaths.length) {
+        throw new Error(
+          'Incomplete texture upload (' + String(pendingTextures.length) + '/' + String(texturePaths.length) + ')',
+        );
+      }
+      releaseActiveGpuTextures();
+      cubismMoc = pendingMoc;
+      cubismModel = pendingModel;
+      cubismTextures = pendingTextures;
+      pendingMoc = null;
+      pendingModel = null;
+      pendingTextures = [];
+      lastBackendFailureReason = '';
+      settleLoadedBackend(BACKEND_WEBGL_CUBISM, nextKey, true);
+      return 'loaded';
+    } catch (err) {
+      releaseTextureList(pendingTextures);
+      releaseCubismPair(pendingModel, pendingMoc);
+      if (generation !== modelLoadGeneration) return 'stale';
+      lastBackendFailureReason = formatErrorMessage(err);
+      console.warn(MODEL_LOAD_WARN_PREFIX, lastBackendFailureReason);
+      loadingModelKey = '';
+      isModelLoading = false;
+      loadedModelKey = '';
+      if (modelRetryCount < MAX_MODEL_LOAD_RETRIES) {
+        scheduleModelLoadRetry();
+        return 'retrying';
+      }
+      return 'fallback';
+    }
+  }
+
+  async function loadPreviewModelAssets(snapshotState, nextKey, generation, texturePaths) {
+    let nextPreviewTexture = null;
+    let nextPreviewAspect = 1;
+    let previewError = null;
+    if (texturePaths.length > 0) {
+      try {
+        const firstImage = await loadImageElement(buildModelAssetUrl(texturePaths[0]));
+        if (generation !== modelLoadGeneration) return;
+        nextPreviewAspect = firstImage.naturalWidth > 0 && firstImage.naturalHeight > 0
+          ? firstImage.naturalWidth / firstImage.naturalHeight
+          : 1;
+        nextPreviewTexture = uploadImageToTexture(firstImage);
+        if (!nextPreviewTexture && gl) {
+          throw new Error('Failed to upload preview texture');
+        }
+      } catch (err) {
+        if (generation !== modelLoadGeneration) return;
+        previewError = err;
+      }
+    }
+    if (generation !== modelLoadGeneration) {
+      if (nextPreviewTexture && gl) gl.deleteTexture(nextPreviewTexture);
+      return;
+    }
+    if (previewError !== null) {
+      const previewReason = formatErrorMessage(previewError);
+      if (!lastBackendFailureReason) lastBackendFailureReason = previewReason;
+      console.warn(MODEL_LOAD_WARN_PREFIX, previewReason);
+      loadingModelKey = '';
+      isModelLoading = false;
+      loadedModelKey = '';
+      if (!snapshotState.sdkAvailable && modelRetryCount < MAX_MODEL_LOAD_RETRIES) {
+        scheduleModelLoadRetry();
+        return;
+      }
+    }
+    releaseActiveGpuTextures();
+    previewTexture = nextPreviewTexture;
+    previewAspect = nextPreviewAspect;
+    settleLoadedBackend(BACKEND_WEBGL_PREVIEW, previewError === null ? nextKey : null, previewError === null);
+  }
+
+  async function loadModelAssetsIfChanged() {
+    if (!currentState || !currentState.assets || !currentState.model.loaded) {
+      resetUnloadedModelState();
+      return;
+    }
+    const snapshotState = currentState;
+    const nextKey = snapshotState.assets.relativeModelPath + '|' + String(snapshotState.sdkAvailable);
+    if (nextKey === loadedModelKey || (isModelLoading && nextKey === loadingModelKey)) return;
+
+    clearModelRetryTimer();
+    const generation = ++modelLoadGeneration;
+    isModelLoading = true;
+    loadingModelKey = nextKey;
+    if (loadedModelKey && loadedModelKey !== nextKey) {
+      releaseActiveGpuTextures();
+      loadedModelKey = '';
+    }
+
+    const texturePaths = snapshotState.assets.textureRelPaths || [];
+    if (snapshotState.sdkAvailable) {
+      const cubismOutcome = await tryLoadCubismModelAssets(snapshotState, nextKey, generation, texturePaths);
+      if (cubismOutcome !== 'fallback') return;
+    }
+    await loadPreviewModelAssets(snapshotState, nextKey, generation, texturePaths);
   }
 
   function applyStageBackground() {
@@ -583,7 +812,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       stageEl.style.backgroundColor = 'rgba(' + r + ',' + g + ',' + b + ',' + String(stage.bgAlpha) + ')';
     } else if (stage.bgMode === 'image' && stage.bgImage) {
       stageEl.style.backgroundColor = 'transparent';
-      stageEl.style.backgroundImage = 'url("' + withToken('/assets/bg/' + encodeAssetRelPath(stage.bgImage)) + '")';
+      stageEl.style.backgroundImage = 'url("' + withToken(BG_ASSET_URL_PREFIX + encodeAssetRelPath(stage.bgImage)) + '")';
     } else {
       stageEl.style.backgroundColor = 'transparent';
       stageEl.style.backgroundImage = 'none';
@@ -622,7 +851,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
 
   function applyActiveMotionCurves(ids, values) {
     if (!activeMotionDoc || activeMotionDoc.curves.length === 0) return;
-    const elapsedSec = Math.max(0, (performance.now() - activeMotionStartMs) / 1000);
+    const elapsedSec = Math.max(0, (performance.now() - activeMotionStartMs) / MS_PER_SECOND);
     const dur = activeMotionDoc.duration;
     if (!activeMotionDoc.isLoop && dur > 0 && elapsedSec >= dur) return;
 
@@ -671,10 +900,11 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     const mouthIdx = ids.indexOf('ParamMouthOpenY');
     if (mouthIdx >= 0) values[mouthIdx] = currentState.mouthOpenY || 0;
     const breathIdx = ids.indexOf('ParamBreath');
-    if (breathIdx >= 0) values[breathIdx] = 0.5 + 0.5 * Math.sin(timeSec * 1.8);
+    if (breathIdx >= 0) values[breathIdx] = 0.5 + 0.5 * Math.sin(timeSec * CUBISM_BREATH_FREQ);
     const angleZIdx = ids.indexOf('ParamAngleZ');
     if (angleZIdx >= 0) {
-      values[angleZIdx] = (currentState.stage.windX || 0) * 8 + Math.sin(timeSec * 1.1) * 2;
+      values[angleZIdx] = (currentState.stage.windX || 0) * CUBISM_WIND_ANGLE_GAIN
+        + Math.sin(timeSec * CUBISM_SWAY_ANGLE_FREQ) * CUBISM_SWAY_ANGLE_AMP;
     }
     cubismModel.update();
   }
@@ -733,7 +963,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     gl.clearStencil(0);
     gl.clear(gl.STENCIL_BUFFER_BIT);
     gl.colorMask(false, false, false, false);
-    gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+    gl.stencilFunc(gl.ALWAYS, 1, STENCIL_MASK_ALL);
     gl.stencilOp(gl.REPLACE, gl.REPLACE, gl.REPLACE);
     for (let m = 0; m < maskCount; m += 1) {
       const maskIdx = masks[m];
@@ -749,7 +979,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
     gl.colorMask(true, true, true, true);
     const isInvertedMask = ((drawables.constantFlags ? drawables.constantFlags[idx] : 0) & CUBISM_FLAG_INVERTED_MASK) !== 0;
-    gl.stencilFunc(gl.EQUAL, isInvertedMask ? 0 : 1, 0xff);
+    gl.stencilFunc(gl.EQUAL, isInvertedMask ? 0 : 1, STENCIL_MASK_ALL);
     gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
   }
 
@@ -762,14 +992,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     order.sort((a, b) => drawables.renderOrders[a] - drawables.renderOrders[b]);
 
     const transform = currentState.transform;
-    const aspect = Math.max(0.25, canvas.width / Math.max(1, canvas.height));
+    const aspect = Math.max(MIN_CANVAS_ASPECT, canvas.width / Math.max(1, canvas.height));
     const canvasInfo = cubismModel.canvasinfo || {};
-    const ppu = Math.max(1e-4, Number(canvasInfo.PixelsPerUnit) || 1);
+    const ppu = Math.max(MIN_TIME_DELTA_EPSILON, Number(canvasInfo.PixelsPerUnit) || 1);
     const rawW = Number(canvasInfo.CanvasWidth) || 0;
     const rawH = Number(canvasInfo.CanvasHeight) || 0;
     const unitW = rawW > 0 ? rawW / ppu : 2;
     const unitH = rawH > 0 ? rawH / ppu : 2;
-    const fitScale = 2 / Math.max(unitW / aspect, unitH, 1e-4);
+    const fitScale = 2 / Math.max(unitW / aspect, unitH, MIN_TIME_DELTA_EPSILON);
     const userScale = transform.scale || 1;
     const sx = (fitScale * userScale) / aspect;
     const sy = fitScale * userScale;
@@ -820,12 +1050,13 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     if (!previewTexture || !currentState) return;
     const transform = currentState.transform;
     const canvasAspect = canvas.width / Math.max(1, canvas.height);
-    const breathScale = 1 + 0.015 * Math.sin(timeSec * 2.2);
-    const mouthPulse = 1 + (currentState.mouthOpenY || 0) * 0.04;
-    const baseScale = (transform.scale || 1) * 0.78 * breathScale * mouthPulse;
+    const breathScale = 1 + PREVIEW_BREATH_AMPLITUDE * Math.sin(timeSec * PREVIEW_BREATH_FREQ);
+    const mouthPulse = 1 + (currentState.mouthOpenY || 0) * PREVIEW_MOUTH_PULSE_GAIN;
+    const baseScale = (transform.scale || 1) * PREVIEW_BASE_SCALE_RATIO * breathScale * mouthPulse;
     const sx = (previewAspect >= canvasAspect ? baseScale : baseScale * (previewAspect / canvasAspect));
     const sy = (previewAspect >= canvasAspect ? baseScale * (canvasAspect / previewAspect) : baseScale);
-    const swayX = Math.sin(timeSec * 1.4) * 0.01 + (currentState.stage.windX || 0) * 0.04;
+    const swayX = Math.sin(timeSec * PREVIEW_SWAY_FREQ) * PREVIEW_SWAY_AMPLITUDE
+      + (currentState.stage.windX || 0) * PREVIEW_WIND_GAIN;
     const ox = ((transform.offsetX || 0) / Math.max(1, canvas.clientWidth)) + swayX;
     const oy = -(transform.offsetY || 0) / Math.max(1, canvas.clientHeight);
 
@@ -847,7 +1078,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     gl.bindTexture(gl.TEXTURE_2D, previewTexture);
 
     bindVertexBuffers(verts, uvs, indices, gl.STATIC_DRAW);
-    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+    gl.drawElements(gl.TRIANGLES, QUAD_INDEX_COUNT, gl.UNSIGNED_SHORT, 0);
   }
 
   function renderLoop(nowMs) {
@@ -856,9 +1087,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       if (cubismModel && cubismTextures.length > 0) {
-        drawCubismFrame(nowMs / 1000);
+        drawCubismFrame(nowMs / MS_PER_SECOND);
       } else if (previewTexture) {
-        drawPreviewQuadFrame(nowMs / 1000);
+        drawPreviewQuadFrame(nowMs / MS_PER_SECOND);
       }
     }
 
@@ -871,7 +1102,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       if (fpsBadge) fpsBadge.textContent = String(fps) + ' fps';
       if (Math.abs(fps - lastReportedFps) >= FPS_REPORT_DELTA) {
         lastReportedFps = fps;
-        sendTelemetryNow();
+        if (currentState !== null && !isModelLoading && hasSettledBackend) {
+          sendTelemetryNow();
+        }
       }
     }
 
@@ -886,7 +1119,11 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     if (!frame || typeof frame !== 'object') return;
     if (frame.type === 'snapshot' && frame.state) {
       currentState = frame.state;
-      activeBackend = frame.state.backend || 'webgl-preview';
+      if (!frame.state.model.loaded) {
+        activeBackend = frame.state.sdkAvailable ? BACKEND_WEBGL_CUBISM : BACKEND_WEBGL_PREVIEW;
+      } else if (!(cubismModel !== null && activeBackend === BACKEND_WEBGL_CUBISM && frame.state.sdkAvailable)) {
+        activeBackend = frame.state.backend || BACKEND_WEBGL_PREVIEW;
+      }
       updateDomFromState();
       void loadModelAssetsIfChanged();
       void syncExpressionAsset();
@@ -933,9 +1170,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   async function probeAuthOnClose() {
     try {
       const response = await fetch(withToken('/snapshot'));
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === HTTP_STATUS_UNAUTHORIZED || response.status === HTTP_STATUS_FORBIDDEN) {
         isRevoked = true;
-        backendBadge.textContent = 'auth-revoked';
+        backendBadge.textContent = BACKEND_AUTH_REVOKED;
       }
     } catch {}
   }
@@ -955,13 +1192,13 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     ws.onclose = async (event) => {
       if (event.code === WS_CLOSE_UNAUTHORIZED) {
         isRevoked = true;
-        backendBadge.textContent = 'auth-revoked';
+        backendBadge.textContent = BACKEND_AUTH_REVOKED;
         return;
       }
       if (event.code === WS_CLOSE_ABNORMAL) await probeAuthOnClose();
       if (isRevoked) return;
       reconnectTimer = setTimeout(() => {
-        reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+        reconnectDelayMs = Math.min(reconnectDelayMs * RETRY_BACKOFF_FACTOR, MAX_RECONNECT_DELAY_MS);
         connectWs();
       }, reconnectDelayMs);
     };
@@ -1005,10 +1242,33 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }, { passive: false });
   }
 
+  function bindWebglContextEvents() {
+    if (!canvas) return;
+    canvas.addEventListener('webglcontextlost', (event) => {
+      event.preventDefault();
+      modelLoadGeneration += 1;
+      clearModelRetryTimer();
+      isModelLoading = false;
+      loadingModelKey = '';
+      loadedModelKey = '';
+      cubismTextures = [];
+      previewTexture = null;
+      releaseCubismPair(cubismModel, cubismMoc);
+      cubismModel = null;
+      cubismMoc = null;
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      initWebgl();
+      void loadModelAssetsIfChanged();
+    });
+  }
+
   initWebgl();
+  bindWebglContextEvents();
   bindInteractiveTransform();
   requestAnimationFrame(renderLoop);
   window.addEventListener('beforeunload', () => {
+    clearModelRetryTimer();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (ws) ws.close();
   });

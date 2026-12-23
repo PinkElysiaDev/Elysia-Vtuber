@@ -78,6 +78,7 @@ export const MAX_LIVE2D_WS_BUFFERED_BYTES = 256 * 1_024
 export const MAX_CUBISM_CORE_JS_BYTES = 16 * 1_024 * 1_024
 
 const HTTP_STATUS_OK = 200
+const HTTP_STATUS_NOT_MODIFIED = 304
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_FORBIDDEN = 403
@@ -88,6 +89,19 @@ const HTTP_STATUS_INTERNAL_SERVER_ERROR = 500
 const HTTP_METHOD_GET = 'GET'
 const HTTP_METHOD_HEAD = 'HEAD'
 const MAX_CONSECUTIVE_SLOW_DROPS = 3
+const MAX_TELEMETRY_REASON_LENGTH = 256
+const ETAG_HASH_ALGORITHM = 'sha256'
+const ETAG_HEX_LENGTH = 16
+const WEAK_ETAG_PREFIX = 'W/'
+const WILDCARD_ETAG = '*'
+const CACHE_CONTROL_PRIVATE_NO_CACHE = 'private, no-cache'
+const CACHE_CONTROL_NO_STORE = 'no-store'
+const CACHE_CONTROL_NO_CACHE = 'no-cache'
+const CONTENT_TYPE_OPTIONS_NOSNIFF = 'nosniff'
+const HEADER_IF_NONE_MATCH = 'if-none-match'
+const JSON_EXTENSION = '.json'
+const MODEL3_JSON_SUFFIX = '.model3.json'
+const PATH_ESCAPE_ERROR_KIND = 'path_escape'
 const LIVE2D_TOKEN_HEADER = 'x-live2d-token'
 const TOKEN_QUERY_PARAM = 'token'
 const WS_PROTOCOL_NAME = 'elysia-live2d'
@@ -161,8 +175,8 @@ export interface Live2dWebglHubOptions {
   readonly sdkDir: string
   /** Getter returning the current authoritative render-ready state snapshot. */
   readonly getState: () => Live2dWebglStatePayload
-  /** Optional callback receiving browser-reported FPS & active backend telemetry. */
-  readonly onClientTelemetry?: (fps: number, backend: Live2dRenderBackend) => void
+  /** Optional callback receiving browser-reported FPS, active backend, and optional downgrade reason. */
+  readonly onClientTelemetry?: (fps: number, backend: Live2dRenderBackend, reason?: string) => void
   /** Optional callback invoked when an unlocked interactive client reports stage/transform edits. */
   readonly onClientStageChanged?: (event: Live2dStageChangedEvent) => void
   /** Optional steady-state inbound WS messages/sec ceiling per connection (defaults to `60`). */
@@ -312,20 +326,46 @@ function buildTextResponse(status: number, body: string, contentType: string): R
     status,
     headers: {
       'Content-Type': contentType,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': CACHE_CONTROL_NO_STORE,
+      'X-Content-Type-Options': CONTENT_TYPE_OPTIONS_NOSNIFF,
     },
   })
 }
 
-function buildBinaryResponse(bytes: Buffer, contentType: string): Response {
+function computeStrongEtag(bytes: Buffer): string {
+  const digest = createHash(ETAG_HASH_ALGORITHM)
+    .update(bytes)
+    .digest('hex')
+    .slice(0, ETAG_HEX_LENGTH)
+  return `"sha256-${digest}"`
+}
+
+function isIfNoneMatchSatisfied(ifNoneMatchHeader: string | undefined, etag: string): boolean {
+  if (ifNoneMatchHeader === undefined || ifNoneMatchHeader.trim().length === 0) return false
+  return ifNoneMatchHeader.split(',').some((candidate) => {
+    const trimmed = candidate.trim()
+    return trimmed === WILDCARD_ETAG || trimmed === etag || trimmed === `${WEAK_ETAG_PREFIX}${etag}`
+  })
+}
+
+function buildBinaryResponse(
+  bytes: Buffer,
+  contentType: string,
+  ifNoneMatchHeader?: string,
+): Response {
+  const etag = computeStrongEtag(bytes)
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': CACHE_CONTROL_PRIVATE_NO_CACHE,
+    ETag: etag,
+    'X-Content-Type-Options': CONTENT_TYPE_OPTIONS_NOSNIFF,
+  }
+  if (isIfNoneMatchSatisfied(ifNoneMatchHeader, etag)) {
+    return new Response(null, { status: HTTP_STATUS_NOT_MODIFIED, headers })
+  }
   return new Response(new Uint8Array(bytes), {
     status: HTTP_STATUS_OK,
-    headers: {
-      'Content-Type': contentType,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    },
+    headers,
   })
 }
 
@@ -428,9 +468,10 @@ export class Live2dWebglHub {
    * reads as direct `/public/plugin-live2d` requests.
    *
    * @param routePath - Sub-route path (`/renderer.js`, `/assets/model/*`, `/assets/bg/*`, `/sdk/*`).
+   * @param ifNoneMatchHeader - Optional `If-None-Match` header for conditional `304` revalidation.
    * @returns Fetch-standard {@link Response}.
    */
-  async serveAssetByRoutePath(routePath: string): Promise<Response> {
+  async serveAssetByRoutePath(routePath: string, ifNoneMatchHeader?: string): Promise<Response> {
     if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(routePath)) {
       return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', CONTENT_TYPE_TEXT_PLAIN)
     }
@@ -440,8 +481,8 @@ export class Live2dWebglHub {
         status: HTTP_STATUS_OK,
         headers: {
           'Content-Type': CONTENT_TYPE_JS,
-          'Cache-Control': 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': CACHE_CONTROL_NO_CACHE,
+          'X-Content-Type-Options': CONTENT_TYPE_OPTIONS_NOSNIFF,
         },
       })
     }
@@ -449,16 +490,18 @@ export class Live2dWebglHub {
       return this.serveConfinedStaticAsset(
         this.options.modelsDir,
         normalizedPath.slice(MODEL_ASSET_ROUTE_PREFIX.length),
+        ifNoneMatchHeader,
       )
     }
     if (normalizedPath.startsWith(BG_ASSET_ROUTE_PREFIX)) {
       return this.serveConfinedStaticAsset(
         this.options.stageBackgroundDir,
         normalizedPath.slice(BG_ASSET_ROUTE_PREFIX.length),
+        ifNoneMatchHeader,
       )
     }
     if (normalizedPath === SDK_CORE_ROUTE) {
-      return this.serveConfinedStaticAsset(this.sdkDir, CUBISM_CORE_JS_FILENAME)
+      return this.serveConfinedStaticAsset(this.sdkDir, CUBISM_CORE_JS_FILENAME, ifNoneMatchHeader)
     }
     return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', CONTENT_TYPE_TEXT_PLAIN)
   }
@@ -767,7 +810,11 @@ export class Live2dWebglHub {
         parsed.backend === Live2dRenderBackend.WEBGL_CUBISM
           ? Live2dRenderBackend.WEBGL_CUBISM
           : Live2dRenderBackend.WEBGL_PREVIEW
-      this.options.onClientTelemetry?.(Math.max(0, Math.round(fps)), backend)
+      const reason =
+        typeof parsed.reason === 'string' && parsed.reason.length > 0
+          ? parsed.reason.slice(0, MAX_TELEMETRY_REASON_LENGTH)
+          : undefined
+      this.options.onClientTelemetry?.(Math.max(0, Math.round(fps)), backend, reason)
       return
     }
 
@@ -833,8 +880,8 @@ export class Live2dWebglHub {
         headers: {
           'Content-Type': CONTENT_TYPE_HTML,
           'Content-Security-Policy': LIVE2D_WEBGL_CSP_HEADER,
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': CACHE_CONTROL_NO_STORE,
+          'X-Content-Type-Options': CONTENT_TYPE_OPTIONS_NOSNIFF,
         },
       })
     }
@@ -847,10 +894,17 @@ export class Live2dWebglHub {
       )
     }
 
-    return this.serveAssetByRoutePath(pathname)
+    return this.serveAssetByRoutePath(
+      pathname,
+      readHeaderString(request.headers, HEADER_IF_NONE_MATCH),
+    )
   }
 
-  private async serveConfinedStaticAsset(rootDir: string, rawSubpath: string): Promise<Response> {
+  private async serveConfinedStaticAsset(
+    rootDir: string,
+    rawSubpath: string,
+    ifNoneMatchHeader?: string,
+  ): Promise<Response> {
     const relativePath = decodeSafeSubpath(rawSubpath)
     if (relativePath === null) {
       return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', CONTENT_TYPE_TEXT_PLAIN)
@@ -867,16 +921,18 @@ export class Live2dWebglHub {
     }
 
     const maxBytes =
-      extension === '.json' && !relativePath.toLowerCase().endsWith('.model3.json')
+      extension === JSON_EXTENSION && !relativePath.toLowerCase().endsWith(MODEL3_JSON_SUFFIX)
         ? MAX_EXTRA_JSON_BYTES
         : mimeRule.maxBytes
     const fileReadResult = await readConfinedFileBounded(rootDir, relativePath, maxBytes)
     if (!fileReadResult.isOk) {
       const status =
-        fileReadResult.errorKind === 'path_escape' ? HTTP_STATUS_FORBIDDEN : HTTP_STATUS_NOT_FOUND
+        fileReadResult.errorKind === PATH_ESCAPE_ERROR_KIND
+          ? HTTP_STATUS_FORBIDDEN
+          : HTTP_STATUS_NOT_FOUND
       return buildTextResponse(status, fileReadResult.errorMessage, CONTENT_TYPE_TEXT_PLAIN)
     }
-    return buildBinaryResponse(fileReadResult.bytes, mimeRule.mime)
+    return buildBinaryResponse(fileReadResult.bytes, mimeRule.mime, ifNoneMatchHeader)
   }
 
   private async handleNodeHttpRequest(
