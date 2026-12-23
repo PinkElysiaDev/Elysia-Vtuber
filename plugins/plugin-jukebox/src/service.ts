@@ -667,12 +667,13 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
           'jukebox service initialized',
         )
 
-      return () => {
+      return async () => {
         this.unbindWebui()
         for (const dispose of disposers.reverse()) {
           dispose()
         }
-        queueEngine.dispose()
+        await queueEngine.drainAndDispose()
+        await this.sourceConfigMutex.runExclusive(async () => {})
         this.queueEngine = null
         this.playlistStore = null
         this.blacklistStore = null

@@ -673,6 +673,16 @@ export class JukeboxQueueEngine {
   }
 
   /**
+   * Stop scheduling new queue operations and wait for any in-flight queue transition and
+   * `now-playing` disk write to settle before completing fiber teardown.
+   */
+  async drainAndDispose(): Promise<void> {
+    this.dispose()
+    await this.serialMutex.runExclusive(async () => {})
+    await this.deps.nowPlayingWriter.drainAndDispose()
+  }
+
+  /**
    * Invalidate the cached idle-playlist shuffle round after any playlist mutation so the
    * next idle selection reflects updated playlists, tracks, or loop modes immediately.
    */

@@ -233,6 +233,15 @@ export class NowPlayingWriter {
     this.clearRetryTimer()
   }
 
+  /**
+   * Cancel pending retries and wait for any in-flight atomic `now-playing` write to finish
+   * so plugin teardown never races with concurrent directory cleanup or process exit.
+   */
+  async drainAndDispose(): Promise<void> {
+    this.dispose()
+    await this.writeMutex.runExclusive(async () => {})
+  }
+
   private async flushSnapshotSerialized(snapshot: DesiredNowPlayingState): Promise<void> {
     await this.writeMutex.runExclusive(async () => {
       if (this.isDisposed) return
