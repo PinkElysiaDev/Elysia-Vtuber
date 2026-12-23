@@ -53,15 +53,19 @@ const PIXEL_POLL_TIMEOUT_MS = 5_000
 const CUBISM_BADGE_TIMEOUT_MS = 10_000
 const TEST_LIP_SYNC_VALUE = 0.85
 const SUBTITLE_DURATION_MS = 10_000
-const MOCK_CUBISM_CORE_SCRIPT = `window.Live2DCubismCore = {
-  Moc: {
-    fromArrayBuffer(buf) {
-      return buf && buf.byteLength >= 4 ? { mock: true } : null;
-    },
-  },
-  Model: {
-    fromMoc() {
-      return {
+const DELAYED_WASM_READY_MS = 40
+const SLOW_TEXTURE_DELAY_MS = 1_300
+const CUBISM_VERSION_5_1_0 = 0x05010000
+const DEMO_MODEL_REL_PATH = 'demo/demo.model3.json'
+const BACKEND_WEBGL_CUBISM = 'webgl-cubism'
+const BACKEND_WEBGL_PREVIEW = 'webgl-preview'
+const LIVE2D_CONSOLE_WARN_TAG = '[Elysia Live2D]'
+const CLIENT_TELEMETRY_TYPE = 'client.telemetry'
+const EXPECTED_FULL_VISIBLE_POINTS = 5
+const EXPECTED_FULL_DISTINCT_COLORS = 4
+const EXPECTED_REAL_MODEL_VISIBLE_POINTS = 3
+const EXPECTED_REAL_MODEL_DISTINCT_COLORS = 2
+const MOCK_CUBISM_MODEL_FACTORY_BODY = `return {
         canvasinfo: {
           CanvasWidth: 2,
           CanvasHeight: 2,
@@ -92,7 +96,42 @@ const MOCK_CUBISM_CORE_SCRIPT = `window.Live2DCubismCore = {
         },
         update() {},
         release() {},
-      };
+      };`
+const DELAYED_WASM_CUBISM_CORE_SCRIPT = `(() => {
+  const readyAt = performance.now() + ${String(DELAYED_WASM_READY_MS)};
+  window.Live2DCubismCore = {
+    Version: {
+      csmGetVersion() {
+        if (performance.now() < readyAt) {
+          throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+        }
+        return ${String(CUBISM_VERSION_5_1_0)};
+      },
+    },
+    Moc: {
+      fromArrayBuffer(buf) {
+        if (performance.now() < readyAt) {
+          throw new TypeError("Cannot read properties of undefined (reading 'apply')");
+        }
+        return buf && buf.byteLength >= 4 ? { mock: true, _release() {} } : null;
+      },
+    },
+    Model: {
+      fromMoc() {
+        ${MOCK_CUBISM_MODEL_FACTORY_BODY}
+      },
+    },
+  };
+})();`
+const MOCK_CUBISM_CORE_SCRIPT = `window.Live2DCubismCore = {
+  Moc: {
+    fromArrayBuffer(buf) {
+      return buf && buf.byteLength >= 4 ? { mock: true } : null;
+    },
+  },
+  Model: {
+    fromMoc() {
+      ${MOCK_CUBISM_MODEL_FACTORY_BODY}
     },
   },
 };`
@@ -425,6 +464,78 @@ async function assertLive2dWebglRenderedPixels(
     .toMatchObject({ isSatisfied: true })
 }
 
+async function mountStandaloneLive2dWithTelemetryProbe(
+  activeServer: ManagedServer,
+  page: Page,
+  cubismCoreScript: string,
+): Promise<{
+  readonly live2d: Live2dService
+  readonly standaloneUrl: string
+  readonly pageErrors: string[]
+  readonly consoleWarnings: string[]
+  readonly sentTelemetryFrames: Array<{ readonly backend?: string; readonly reason?: string }>
+}> {
+  const sdkDir = path.join(activeServer.workspace.rootDir, 'data', 'live2d_sdk')
+  await fs.mkdir(sdkDir, { recursive: true })
+  await fs.writeFile(path.join(sdkDir, CUBISM_CORE_JS_FILENAME), cubismCoreScript, 'utf8')
+  const modelDir = path.join(activeServer.workspace.rootDir, 'data', 'models', 'demo')
+  await writeStructuredLive2dModelFixture(modelDir)
+
+  await activeServer.runtime.kernel.mountRootChild(
+    RootChildGroup.BUSINESS,
+    createLive2dPlugin({ rootDir: activeServer.workspace.rootDir }),
+    {
+      host: LOOPBACK_HOST,
+      port: EPHEMERAL_PORT,
+      standaloneEnabled: true,
+      autoDownloadSdk: false,
+      activeModelPath: DEMO_MODEL_REL_PATH,
+    },
+  )
+  const live2d = activeServer.runtime.kernel.root.get('live2d', true) as Live2dService
+  const standaloneUrl = live2d.getRendererUrl()
+  if (standaloneUrl === null) {
+    throw new Error('Expected standalone Live2D renderer URL')
+  }
+
+  const pageErrors = attachPageErrorCollector(page)
+  const consoleWarnings: string[] = []
+  const sentTelemetryFrames: Array<{ readonly backend?: string; readonly reason?: string }> = []
+  page.on('console', (message) => {
+    if (message.type() === 'warning' && message.text().includes(LIVE2D_CONSOLE_WARN_TAG)) {
+      consoleWarnings.push(message.text())
+    }
+  })
+  page.on('websocket', (socket) => {
+    socket.on('framesent', (frame) => {
+      try {
+        const parsed = JSON.parse(String(frame.payload)) as {
+          readonly type?: string
+          readonly backend?: string
+          readonly reason?: string
+        }
+        if (parsed.type === CLIENT_TELEMETRY_TYPE) sentTelemetryFrames.push(parsed)
+      } catch {
+        // Ignore non-JSON frames.
+      }
+    })
+  })
+
+  return { live2d, standaloneUrl, pageErrors, consoleWarnings, sentTelemetryFrames }
+}
+
+function assertCleanCubismTelemetry(
+  live2d: Live2dService,
+  sentTelemetryFrames: readonly { readonly backend?: string; readonly reason?: string }[],
+  consoleWarnings: readonly string[],
+  pageErrors: readonly string[],
+): void {
+  expect(live2d.getStatus().backend).toBe(BACKEND_WEBGL_CUBISM)
+  expect(sentTelemetryFrames.some((frame) => frame.backend === BACKEND_WEBGL_PREVIEW)).toBe(false)
+  expect(consoleWarnings).toEqual([])
+  expect(pageErrors).toEqual([])
+}
+
 test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
   let server: ManagedServer | null = null
 
@@ -457,7 +568,7 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     const canvasBox = await canvas.boundingBox()
     expect(canvasBox?.width ?? 0).toBeGreaterThan(0)
     expect(canvasBox?.height ?? 0).toBeGreaterThan(0)
-    await expect(page.locator('#backend-badge')).toHaveText('webgl-preview')
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_PREVIEW)
 
     await expect
       .poll(() => liveStudio.getRuntimeStats().connectedOverlays, {
@@ -467,7 +578,7 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
 
     const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
     await writeStructuredLive2dModelFixture(modelDir)
-    const demoLoadOutcome = await live2d.loadModel('demo/demo.model3.json')
+    const demoLoadOutcome = await live2d.loadModel(DEMO_MODEL_REL_PATH)
     expect(demoLoadOutcome.ok).toBe(true)
 
     const loadedState = live2d.getWebglState()
@@ -477,8 +588,8 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     expect(loadedState.assets?.textureRelPaths).toEqual(['demo/textures/atlas_00.png'])
 
     await assertLive2dWebglRenderedPixels(page, {
-      minVisiblePoints: 5,
-      minDistinctRgbColors: 4,
+      minVisiblePoints: EXPECTED_FULL_VISIBLE_POINTS,
+      minDistinctRgbColors: EXPECTED_FULL_DISTINCT_COLORS,
     })
 
     await live2d.setExpression('happy')
@@ -528,12 +639,12 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     const pageErrors = attachPageErrorCollector(page)
 
     await page.goto(overlayUrl, { waitUntil: 'domcontentloaded' })
-    await expect(page.locator('#backend-badge')).toHaveText('webgl-cubism', {
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_CUBISM, {
       timeout: CUBISM_BADGE_TIMEOUT_MS,
     })
     await assertLive2dWebglRenderedPixels(page, {
-      minVisiblePoints: 3,
-      minDistinctRgbColors: 2,
+      minVisiblePoints: EXPECTED_REAL_MODEL_VISIBLE_POINTS,
+      minDistinctRgbColors: EXPECTED_REAL_MODEL_DISTINCT_COLORS,
     })
 
     const state = live2d.getWebglState()
@@ -601,7 +712,7 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
 
       const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
       await writeStructuredLive2dModelFixture(modelDir)
-      const loadOutcome = await live2d.loadModel('demo/demo.model3.json')
+      const loadOutcome = await live2d.loadModel(DEMO_MODEL_REL_PATH)
       expect(loadOutcome.ok).toBe(true)
       // Second check hits local disk cache without refetching.
       expect(sdkRequestCount).toBe(1)
@@ -613,16 +724,59 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
 
       const pageErrors = attachPageErrorCollector(page)
       await page.goto(overlayUrl, { waitUntil: 'domcontentloaded' })
-      await expect(page.locator('#backend-badge')).toHaveText('webgl-cubism', {
+      await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_CUBISM, {
         timeout: CUBISM_BADGE_TIMEOUT_MS,
       })
       await assertLive2dWebglRenderedPixels(page, {
-        minVisiblePoints: 5,
-        minDistinctRgbColors: 4,
+        minVisiblePoints: EXPECTED_FULL_VISIBLE_POINTS,
+        minDistinctRgbColors: EXPECTED_FULL_DISTINCT_COLORS,
       })
       expect(pageErrors).toEqual([])
     } finally {
       await new Promise<void>((resolve) => sdkServer.close(() => resolve()))
     }
+  })
+
+  test('E2E-06d: waits for delayed Emscripten WASM init after script onload and succeeds in webgl-cubism with zero downgrade warnings', async ({
+    page,
+  }) => {
+    server = await startLiveServer()
+    const { live2d, standaloneUrl, pageErrors, consoleWarnings, sentTelemetryFrames } =
+      await mountStandaloneLive2dWithTelemetryProbe(server, page, DELAYED_WASM_CUBISM_CORE_SCRIPT)
+
+    await page.goto(standaloneUrl, { waitUntil: 'domcontentloaded' })
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_CUBISM, {
+      timeout: CUBISM_BADGE_TIMEOUT_MS,
+    })
+    await assertLive2dWebglRenderedPixels(page, {
+      minVisiblePoints: EXPECTED_FULL_VISIBLE_POINTS,
+      minDistinctRgbColors: EXPECTED_FULL_DISTINCT_COLORS,
+    })
+
+    assertCleanCubismTelemetry(live2d, sentTelemetryFrames, consoleWarnings, pageErrors)
+  })
+
+  test('E2E-06e: suppresses renderLoop downgrade telemetry during slow (>1.1s) texture downloads', async ({
+    page,
+  }) => {
+    server = await startLiveServer()
+    const { live2d, standaloneUrl, pageErrors, consoleWarnings, sentTelemetryFrames } =
+      await mountStandaloneLive2dWithTelemetryProbe(server, page, MOCK_CUBISM_CORE_SCRIPT)
+
+    await page.route('**/assets/model/demo/textures/atlas_00.png**', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_TEXTURE_DELAY_MS))
+      await route.continue()
+    })
+
+    await page.goto(standaloneUrl, { waitUntil: 'domcontentloaded' })
+    await assertLive2dWebglRenderedPixels(page, {
+      minVisiblePoints: EXPECTED_FULL_VISIBLE_POINTS,
+      minDistinctRgbColors: EXPECTED_FULL_DISTINCT_COLORS,
+    })
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_CUBISM, {
+      timeout: CUBISM_BADGE_TIMEOUT_MS,
+    })
+
+    assertCleanCubismTelemetry(live2d, sentTelemetryFrames, consoleWarnings, pageErrors)
   })
 })
