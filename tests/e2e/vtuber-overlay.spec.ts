@@ -35,10 +35,19 @@ const CRC32_POLY = 0xedb88320
 const BITS_PER_BYTE = 8
 const PNG_UINT32_BYTES = 4
 const PNG_IHDR_BYTES = 13
+const PNG_IHDR_BIT_DEPTH_OFFSET = 8
+const PNG_IHDR_COLOR_TYPE_OFFSET = 9
 const PNG_BIT_DEPTH = 8
 const PNG_COLOR_RGBA = 6
+const PNG_FILTER_NONE = 0
 const PNG_RGBA_CHANNELS = 4
 const PNG_ALPHA_OPAQUE = 255
+const LIVE2D_CANVAS_ID = 'live2d-canvas'
+const MIN_CANVAS_ASPECT = 0.25
+const MIN_SCALE_EPSILON = 1e-4
+const CUBISM_NDC_SPAN = 2
+const NDC_TO_UV_HALF = 0.5
+const RGB_QUANTIZE_SHIFT = 4
 const ATLAS_RED_LEFT = 244
 const ATLAS_RED_RIGHT = 64
 const ATLAS_GREEN_TOP = 114
@@ -65,8 +74,104 @@ const EXPECTED_FULL_VISIBLE_POINTS = 5
 const EXPECTED_FULL_DISTINCT_COLORS = 4
 const EXPECTED_REAL_MODEL_VISIBLE_POINTS = 3
 const EXPECTED_REAL_MODEL_DISTINCT_COLORS = 2
-const MOCK_CUBISM_MODEL_FACTORY_BODY = `return {
-        canvasinfo: {
+const PREMULTIPLIED_TEST_MODEL_REL_PATH = 'pm_alpha/pm_alpha.model3.json'
+const PREVIEW_PM_MODEL_REL_PATH = 'pm_preview/pm_preview.model3.json'
+const CUBISM_DYNAMIC_FLAG_VISIBLE = 1
+const FEATHER_SEAM_RGBA = [220, 210, 240, 255] as const
+const FEATHER_TOP_RGBA = [220, 210, 240, 128] as const
+const FRINGE_BASE_RGBA = [55, 58, 98, 255] as const
+const FRINGE_TOP_RGBA = [55, 58, 98, 0] as const
+const SEMI_STRAIGHT_RGBA = [200, 120, 160, 128] as const
+const SEMI_PREMULTIPLIED_RGBA = [100, 60, 80, 128] as const
+const MASK_VISIBLE_RGBA = [255, 255, 255, 255] as const
+const MASK_TRANSPARENT_WITH_RGB_RGBA = [255, 255, 255, 0] as const
+const MASK_TARGET_RGBA = [40, 210, 140, 255] as const
+const ZERO_RGBA = [0, 0, 0, 0] as const
+const FEATHER_TOLERANCE = 3
+const FRINGE_TOLERANCE = 2
+const SEMI_TOLERANCE = 4
+const MASK_LEFT_TOLERANCE = 3
+const MASK_RIGHT_TOLERANCE = 0
+const QUAD_Y_MIN = -0.6
+const QUAD_Y_MAX = 0.6
+const QUAD_REGION_BOUNDS = {
+  feather: [-0.9, -0.5] as const,
+  fringe: [-0.4, 0.0] as const,
+  semi: [0.1, 0.45] as const,
+  mask: [0.55, 0.95] as const,
+}
+type RgbaTuple = readonly [number, number, number, number]
+
+interface CanvasSamplePoint {
+  readonly coordSpace: 'cubism' | 'canvasRatio'
+  readonly x: number
+  readonly y: number
+}
+
+interface RgbaProbePoint extends CanvasSamplePoint {
+  readonly name: string
+  readonly expected: RgbaTuple
+  readonly tolerance: number
+}
+
+const FIVE_POINT_GRID_SAMPLES: readonly CanvasSamplePoint[] = [
+  { coordSpace: 'canvasRatio', x: 0.5, y: 0.5 },
+  { coordSpace: 'canvasRatio', x: 0.44, y: 0.44 },
+  { coordSpace: 'canvasRatio', x: 0.56, y: 0.44 },
+  { coordSpace: 'canvasRatio', x: 0.44, y: 0.56 },
+  { coordSpace: 'canvasRatio', x: 0.56, y: 0.56 },
+]
+const PREMULTIPLIED_PROBE_POINTS: readonly RgbaProbePoint[] = [
+  {
+    name: 'feather-seam',
+    coordSpace: 'cubism',
+    x: -0.7,
+    y: 0,
+    expected: FEATHER_SEAM_RGBA,
+    tolerance: FEATHER_TOLERANCE,
+  },
+  {
+    name: 'alpha-zero-fringe',
+    coordSpace: 'cubism',
+    x: -0.2,
+    y: 0,
+    expected: FRINGE_BASE_RGBA,
+    tolerance: FRINGE_TOLERANCE,
+  },
+  {
+    name: 'semi-transparent-cubism',
+    coordSpace: 'cubism',
+    x: 0.275,
+    y: 0,
+    expected: SEMI_PREMULTIPLIED_RGBA,
+    tolerance: SEMI_TOLERANCE,
+  },
+  {
+    name: 'mask-left-visible',
+    coordSpace: 'cubism',
+    x: 0.65,
+    y: 0,
+    expected: MASK_TARGET_RGBA,
+    tolerance: MASK_LEFT_TOLERANCE,
+  },
+  {
+    name: 'mask-right-clipped',
+    coordSpace: 'cubism',
+    x: 0.85,
+    y: 0,
+    expected: ZERO_RGBA,
+    tolerance: MASK_RIGHT_TOLERANCE,
+  },
+]
+const PREVIEW_CENTER_PROBE: RgbaProbePoint = {
+  name: 'preview-center',
+  coordSpace: 'canvasRatio',
+  x: 0.5,
+  y: 0.5,
+  expected: SEMI_PREMULTIPLIED_RGBA,
+  tolerance: SEMI_TOLERANCE,
+}
+const MOCK_CUBISM_COMMON_MODEL_FIELDS = `canvasinfo: {
           CanvasWidth: 2,
           CanvasHeight: 2,
           PixelsPerUnit: 1,
@@ -81,7 +186,62 @@ const MOCK_CUBISM_MODEL_FACTORY_BODY = `return {
         parts: {
           ids: [],
           opacities: new Float32Array(0),
+        },`
+const PREMULTIPLIED_CUBISM_CORE_SCRIPT = `window.Live2DCubismCore = {
+  Moc: {
+    fromArrayBuffer(mocBuffer) {
+      return mocBuffer && mocBuffer.byteLength >= 4 ? { mock: true, _release() {} } : null;
+    },
+  },
+  Model: {
+    fromMoc() {
+      const makeQuad = (x0, x1) => new Float32Array([
+        x0, ${String(QUAD_Y_MIN)},
+        x1, ${String(QUAD_Y_MIN)},
+        x0, ${String(QUAD_Y_MAX)},
+        x1, ${String(QUAD_Y_MAX)},
+      ]);
+      const quadUvs = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
+      const quadIndices = new Uint16Array([0, 1, 2, 2, 1, 3]);
+      return {
+        ${MOCK_CUBISM_COMMON_MODEL_FIELDS}
+        drawables: {
+          count: 7,
+          renderOrders: [0, 1, 2, 3, 4, 5, 6],
+          opacities: [1, 1, 1, 1, 1, 0, 1],
+          dynamicFlags: [
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+            0,
+            ${String(CUBISM_DYNAMIC_FLAG_VISIBLE)},
+          ],
+          textureIndices: [0, 1, 2, 3, 4, 5, 6],
+          maskCounts: [0, 0, 0, 0, 0, 0, 1],
+          masks: [[], [], [], [], [], [], [5]],
+          constantFlags: [0, 0, 0, 0, 0, 0, 0],
+          vertexPositions: [
+            makeQuad(${String(QUAD_REGION_BOUNDS.feather[0])}, ${String(QUAD_REGION_BOUNDS.feather[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.feather[0])}, ${String(QUAD_REGION_BOUNDS.feather[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.fringe[0])}, ${String(QUAD_REGION_BOUNDS.fringe[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.fringe[0])}, ${String(QUAD_REGION_BOUNDS.fringe[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.semi[0])}, ${String(QUAD_REGION_BOUNDS.semi[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.mask[0])}, ${String(QUAD_REGION_BOUNDS.mask[1])}),
+            makeQuad(${String(QUAD_REGION_BOUNDS.mask[0])}, ${String(QUAD_REGION_BOUNDS.mask[1])}),
+          ],
+          vertexUvs: [quadUvs, quadUvs, quadUvs, quadUvs, quadUvs, quadUvs, quadUvs],
+          indices: [quadIndices, quadIndices, quadIndices, quadIndices, quadIndices, quadIndices, quadIndices],
         },
+        update() {},
+        release() {},
+      };
+    },
+  },
+};`
+const MOCK_CUBISM_MODEL_FACTORY_BODY = `return {
+        ${MOCK_CUBISM_COMMON_MODEL_FIELDS}
         drawables: {
           count: 1,
           renderOrders: [1],
@@ -109,11 +269,11 @@ const DELAYED_WASM_CUBISM_CORE_SCRIPT = `(() => {
       },
     },
     Moc: {
-      fromArrayBuffer(buf) {
+      fromArrayBuffer(mocBuffer) {
         if (performance.now() < readyAt) {
           throw new TypeError("Cannot read properties of undefined (reading 'apply')");
         }
-        return buf && buf.byteLength >= 4 ? { mock: true, _release() {} } : null;
+        return mocBuffer && mocBuffer.byteLength >= 4 ? { mock: true, _release() {} } : null;
       },
     },
     Model: {
@@ -125,8 +285,8 @@ const DELAYED_WASM_CUBISM_CORE_SCRIPT = `(() => {
 })();`
 const MOCK_CUBISM_CORE_SCRIPT = `window.Live2DCubismCore = {
   Moc: {
-    fromArrayBuffer(buf) {
-      return buf && buf.byteLength >= 4 ? { mock: true } : null;
+    fromArrayBuffer(mocBuffer) {
+      return mocBuffer && mocBuffer.byteLength >= 4 ? { mock: true } : null;
     },
   },
   Model: {
@@ -167,39 +327,106 @@ function buildPngChunk(chunkType: string, payload: Buffer): Buffer {
   return Buffer.concat([lengthBuffer, typeBuffer, payload, crcBuffer])
 }
 
-/** Build a genuine 64x64 RGBA PNG texture atlas with distinct color quadrants for WebGL2 verification. */
-function buildStructuredAtlasPng(size = TEXTURE_ATLAS_SIZE): Buffer {
-  const ihdr = Buffer.alloc(PNG_IHDR_BYTES)
-  ihdr.writeUInt32BE(size, 0)
-  ihdr.writeUInt32BE(size, PNG_UINT32_BYTES)
-  ihdr[8] = PNG_BIT_DEPTH
-  ihdr[9] = PNG_COLOR_RGBA
-  ihdr[10] = 0
-  ihdr[11] = 0
-  ihdr[12] = 0
+/** Build a genuine RGBA PNG buffer of the given square size from a pixel generator callback. */
+function buildRgbaPng(size: number, getPixel: (x: number, y: number) => RgbaTuple): Buffer {
+  const ihdrPayload = Buffer.alloc(PNG_IHDR_BYTES)
+  ihdrPayload.writeUInt32BE(size, 0)
+  ihdrPayload.writeUInt32BE(size, PNG_UINT32_BYTES)
+  ihdrPayload[PNG_IHDR_BIT_DEPTH_OFFSET] = PNG_BIT_DEPTH
+  ihdrPayload[PNG_IHDR_COLOR_TYPE_OFFSET] = PNG_COLOR_RGBA
 
   const rowStride = 1 + size * PNG_RGBA_CHANNELS
-  const raw = Buffer.alloc(rowStride * size)
-  const half = Math.floor(size / 2)
+  const rawScanlines = Buffer.alloc(rowStride * size)
   for (let y = 0; y < size; y += 1) {
     const rowStart = y * rowStride
-    raw[rowStart] = 0 // Filter type None
+    rawScanlines[rowStart] = PNG_FILTER_NONE
     for (let x = 0; x < size; x += 1) {
       const pixelOffset = rowStart + 1 + x * PNG_RGBA_CHANNELS
-      const isRight = x >= half
-      const isBottom = y >= half
-      raw[pixelOffset] = isRight ? ATLAS_RED_RIGHT : ATLAS_RED_LEFT
-      raw[pixelOffset + 1] = isBottom ? ATLAS_GREEN_BOTTOM : ATLAS_GREEN_TOP
-      raw[pixelOffset + 2] = isRight && isBottom ? ATLAS_BLUE_BOTTOM_RIGHT : ATLAS_BLUE_DEFAULT
-      raw[pixelOffset + 3] = PNG_ALPHA_OPAQUE
+      const [r, g, b, a] = getPixel(x, y)
+      rawScanlines[pixelOffset] = r
+      rawScanlines[pixelOffset + 1] = g
+      rawScanlines[pixelOffset + 2] = b
+      rawScanlines[pixelOffset + 3] = a
     }
   }
 
   return Buffer.concat([
     PNG_SIGNATURE,
-    buildPngChunk('IHDR', ihdr),
-    buildPngChunk('IDAT', deflateSync(raw)),
+    buildPngChunk('IHDR', ihdrPayload),
+    buildPngChunk('IDAT', deflateSync(rawScanlines)),
     buildPngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+/** Build a genuine 64x64 RGBA PNG texture atlas with distinct color quadrants for WebGL2 verification. */
+function buildStructuredAtlasPng(size = TEXTURE_ATLAS_SIZE): Buffer {
+  const halfSize = Math.floor(size / 2)
+  return buildRgbaPng(size, (x, y) => {
+    const isRight = x >= halfSize
+    const isBottom = y >= halfSize
+    return [
+      isRight ? ATLAS_RED_RIGHT : ATLAS_RED_LEFT,
+      isBottom ? ATLAS_GREEN_BOTTOM : ATLAS_GREEN_TOP,
+      isRight && isBottom ? ATLAS_BLUE_BOTTOM_RIGHT : ATLAS_BLUE_DEFAULT,
+      PNG_ALPHA_OPAQUE,
+    ]
+  })
+}
+
+function buildMinimalMoc3Buffer(): Buffer {
+  const mocBytes = Buffer.alloc(MOC3_HEADER_BYTES, 0)
+  mocBytes.write('MOC3', 0, 'ascii')
+  mocBytes.writeUInt32LE(MOC3_FORMAT_VERSION, PNG_UINT32_BYTES)
+  return mocBytes
+}
+
+async function writeMinimalModelBundle(
+  modelDir: string,
+  baseName: string,
+  textureEntries: ReadonlyArray<readonly [string, Buffer]>,
+): Promise<void> {
+  const texturesDir = path.join(modelDir, 'textures')
+  await fs.mkdir(texturesDir, { recursive: true })
+  const mocFilename = `${baseName}.moc3`
+  await fs.writeFile(path.join(modelDir, mocFilename), buildMinimalMoc3Buffer())
+  for (const [filename, content] of textureEntries) {
+    await fs.writeFile(path.join(texturesDir, filename), content)
+  }
+  await fs.writeFile(
+    path.join(modelDir, `${baseName}.model3.json`),
+    JSON.stringify({
+      Version: MODEL3_VERSION,
+      FileReferences: {
+        Moc: mocFilename,
+        Textures: textureEntries.map(([filename]) => `textures/${filename}`),
+      },
+    }),
+  )
+}
+
+/** Write a multi-texture Live2D model fixture tailored to premultiplied-alpha and soft-alpha mask FBO assertions. */
+async function writePremultipliedAlphaModelFixture(modelDir: string): Promise<void> {
+  const halfSize = Math.floor(TEXTURE_ATLAS_SIZE / 2)
+  await writeMinimalModelBundle(modelDir, 'pm_alpha', [
+    ['feather_base.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => FEATHER_SEAM_RGBA)],
+    ['feather_top.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => FEATHER_TOP_RGBA)],
+    ['fringe_base.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => FRINGE_BASE_RGBA)],
+    ['fringe_top.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => FRINGE_TOP_RGBA)],
+    ['semi_transparent.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => SEMI_STRAIGHT_RGBA)],
+    [
+      'mask_split.png',
+      buildRgbaPng(TEXTURE_ATLAS_SIZE, (x) =>
+        x < halfSize ? MASK_VISIBLE_RGBA : MASK_TRANSPARENT_WITH_RGB_RGBA,
+      ),
+    ],
+    ['mask_target.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => MASK_TARGET_RGBA)],
+  ])
+}
+
+/** Write a single-texture preview model fixture with uniform Straight-Alpha color. */
+async function writePremultipliedPreviewModelFixture(modelDir: string): Promise<void> {
+  await writeMinimalModelBundle(modelDir, 'pm_preview', [
+    ['semi_transparent.png', buildRgbaPng(TEXTURE_ATLAS_SIZE, () => SEMI_STRAIGHT_RGBA)],
   ])
 }
 
@@ -209,10 +436,7 @@ async function writeStructuredLive2dModelFixture(modelDir: string): Promise<void
   await fs.mkdir(path.join(modelDir, 'expressions'), { recursive: true })
   await fs.mkdir(path.join(modelDir, 'motions'), { recursive: true })
 
-  const mocBytes = Buffer.alloc(MOC3_HEADER_BYTES, 0)
-  mocBytes.write('MOC3', 0, 'ascii')
-  mocBytes.writeUInt32LE(MOC3_FORMAT_VERSION, PNG_UINT32_BYTES)
-  await fs.writeFile(path.join(modelDir, 'demo.moc3'), mocBytes)
+  await fs.writeFile(path.join(modelDir, 'demo.moc3'), buildMinimalMoc3Buffer())
   await fs.writeFile(path.join(modelDir, 'textures', 'atlas_00.png'), buildStructuredAtlasPng())
   await fs.writeFile(
     path.join(modelDir, 'demo.physics3.json'),
@@ -283,7 +507,7 @@ async function writeStructuredLive2dModelFixture(modelDir: string): Promise<void
 }
 
 function buildConfigJson(): string {
-  const doc = {
+  const configDoc = {
     schemaVersion: 1,
     runtime: {
       prefixes: ['/'],
@@ -302,7 +526,7 @@ function buildConfigJson(): string {
     agent: { defaultModel: E2E_MOCK_MODEL_ID },
     entries: [],
   }
-  return `${JSON.stringify(doc, null, JSON_INDENT_SPACES)}\n`
+  return `${JSON.stringify(configDoc, null, JSON_INDENT_SPACES)}\n`
 }
 
 async function startLiveServer(): Promise<ManagedServer> {
@@ -386,6 +610,112 @@ interface WebglPixelProbeSummary {
   readonly distinctRgbCount: number
 }
 
+interface SampledRgbaProbe {
+  readonly name: string
+  readonly pixel: RgbaTuple
+  readonly expected: RgbaTuple
+  readonly tolerance: number
+  readonly isMatch: boolean
+}
+
+function isRgbaWithinTolerance(
+  sampled: RgbaTuple,
+  expected: RgbaTuple,
+  tolerance: number,
+): boolean {
+  return (
+    Math.abs(sampled[0] - expected[0]) <= tolerance &&
+    Math.abs(sampled[1] - expected[1]) <= tolerance &&
+    Math.abs(sampled[2] - expected[2]) <= tolerance &&
+    Math.abs(sampled[3] - expected[3]) <= tolerance
+  )
+}
+
+/** Read RGBA pixels from `#live2d-canvas` via WebGL `readPixels` in either canvas-ratio or Cubism model space. */
+async function readCanvasRgbaPoints(
+  page: Page,
+  samplePoints: readonly CanvasSamplePoint[],
+): Promise<{ readonly isReady: boolean; readonly pixels: readonly RgbaTuple[] }> {
+  return page.evaluate(
+    ({
+      points,
+      canvasId,
+      rgbaChannels,
+      minAspect,
+      minEpsilon,
+      ndcSpan,
+      ndcHalf,
+    }): { readonly isReady: boolean; readonly pixels: readonly RgbaTuple[] } => {
+      interface BrowserCanvasLike {
+        readonly width: number
+        readonly height: number
+        getContext(kind: string): {
+          readonly RGBA: number
+          readonly UNSIGNED_BYTE: number
+          readPixels(
+            x: number,
+            y: number,
+            w: number,
+            h: number,
+            format: number,
+            type: number,
+            pixels: Uint8Array,
+          ): void
+        } | null
+      }
+      const browserDoc = (
+        globalThis as unknown as {
+          readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
+        }
+      ).document
+      const canvasEl = browserDoc?.getElementById(canvasId) ?? null
+      const gl = canvasEl ? (canvasEl.getContext('webgl2') ?? canvasEl.getContext('webgl')) : null
+      if (!canvasEl || !gl || canvasEl.width === 0 || canvasEl.height === 0) {
+        return { isReady: false, pixels: [] }
+      }
+      const aspect = Math.max(minAspect, canvasEl.width / Math.max(1, canvasEl.height))
+      const fitScale = ndcSpan / Math.max(ndcSpan / aspect, ndcSpan, minEpsilon)
+      const scaleX = fitScale / aspect
+      const scaleY = fitScale
+      const pixelBuffer = new Uint8Array(rgbaChannels)
+      const pixels: RgbaTuple[] = points.map((point) => {
+        const sampleX =
+          point.coordSpace === 'cubism'
+            ? Math.max(
+                0,
+                Math.min(
+                  canvasEl.width - 1,
+                  Math.round((point.x * scaleX + 1) * ndcHalf * canvasEl.width),
+                ),
+              )
+            : Math.floor(canvasEl.width * point.x)
+        const sampleY =
+          point.coordSpace === 'cubism'
+            ? Math.max(
+                0,
+                Math.min(
+                  canvasEl.height - 1,
+                  Math.round((point.y * scaleY + 1) * ndcHalf * canvasEl.height),
+                ),
+              )
+            : Math.floor(canvasEl.height * point.y)
+        gl.readPixels(sampleX, sampleY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixelBuffer)
+        return [pixelBuffer[0] ?? 0, pixelBuffer[1] ?? 0, pixelBuffer[2] ?? 0, pixelBuffer[3] ?? 0]
+      })
+      return { isReady: true, pixels }
+    },
+    {
+      points: samplePoints,
+      canvasId: LIVE2D_CANVAS_ID,
+      rgbaChannels: PNG_RGBA_CHANNELS,
+      minAspect: MIN_CANVAS_ASPECT,
+      minEpsilon: MIN_SCALE_EPSILON,
+      ndcSpan: CUBISM_NDC_SPAN,
+      ndcHalf: NDC_TO_UV_HALF,
+    },
+  )
+}
+
 /**
  * Sample a 5-point center + four-quadrant grid on `#live2d-canvas` via WebGL `readPixels`
  * to verify non-empty alpha rendering and multi-color pixel fidelity.
@@ -396,72 +726,96 @@ async function assertLive2dWebglRenderedPixels(
 ): Promise<void> {
   await expect
     .poll(
-      async (): Promise<WebglPixelProbeSummary & { readonly isSatisfied: boolean }> =>
-        page
-          .evaluate(() => {
-            interface BrowserCanvasLike {
-              readonly width: number
-              readonly height: number
-              getContext(kind: string): {
-                readonly RGBA: number
-                readonly UNSIGNED_BYTE: number
-                readPixels(
-                  x: number,
-                  y: number,
-                  w: number,
-                  h: number,
-                  format: number,
-                  type: number,
-                  pixels: Uint8Array,
-                ): void
-              } | null
-            }
-            const doc = (
-              globalThis as unknown as {
-                readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
-              }
-            ).document
-            const canvasEl = doc?.getElementById('live2d-canvas') ?? null
-            if (!canvasEl || canvasEl.width === 0 || canvasEl.height === 0) {
-              return { visibleCount: 0, distinctRgbCount: 0 }
-            }
-            const gl = canvasEl.getContext('webgl2') ?? canvasEl.getContext('webgl')
-            if (!gl) {
-              return { visibleCount: 0, distinctRgbCount: 0 }
-            }
-            const samplePoints = [
-              [Math.floor(canvasEl.width * 0.5), Math.floor(canvasEl.height * 0.5)],
-              [Math.floor(canvasEl.width * 0.44), Math.floor(canvasEl.height * 0.44)],
-              [Math.floor(canvasEl.width * 0.56), Math.floor(canvasEl.height * 0.44)],
-              [Math.floor(canvasEl.width * 0.44), Math.floor(canvasEl.height * 0.56)],
-              [Math.floor(canvasEl.width * 0.56), Math.floor(canvasEl.height * 0.56)],
-            ] as const
-            let visibleCount = 0
-            const rgbBuckets = new Set<string>()
-            const pixel = new Uint8Array(4)
-            for (const [sampleX, sampleY] of samplePoints) {
-              gl.readPixels(sampleX, sampleY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel)
-              const r = pixel[0] ?? 0
-              const g = pixel[1] ?? 0
-              const b = pixel[2] ?? 0
-              const a = pixel[3] ?? 0
-              if (a > 0) {
-                visibleCount += 1
-                // Quantize to 16-unit buckets to stay resilient against minor GPU filtering differences.
-                rgbBuckets.add(`${r >> 4},${g >> 4},${b >> 4}`)
-              }
-            }
-            return { visibleCount, distinctRgbCount: rgbBuckets.size }
-          })
-          .then((summary) => ({
-            ...summary,
-            isSatisfied:
-              summary.visibleCount >= options.minVisiblePoints &&
-              summary.distinctRgbCount >= options.minDistinctRgbColors,
-          })),
+      async (): Promise<WebglPixelProbeSummary & { readonly isSatisfied: boolean }> => {
+        const snapshot = await readCanvasRgbaPoints(page, FIVE_POINT_GRID_SAMPLES)
+        if (!snapshot.isReady) {
+          return { visibleCount: 0, distinctRgbCount: 0, isSatisfied: false }
+        }
+        let visibleCount = 0
+        const rgbBuckets = new Set<string>()
+        for (const [r, g, b, a] of snapshot.pixels) {
+          if (a > 0) {
+            visibleCount += 1
+            // Quantize to 16-unit buckets to stay resilient against minor GPU filtering differences.
+            rgbBuckets.add(
+              `${r >> RGB_QUANTIZE_SHIFT},${g >> RGB_QUANTIZE_SHIFT},${b >> RGB_QUANTIZE_SHIFT}`,
+            )
+          }
+        }
+        return {
+          visibleCount,
+          distinctRgbCount: rgbBuckets.size,
+          isSatisfied:
+            visibleCount >= options.minVisiblePoints &&
+            rgbBuckets.size >= options.minDistinctRgbColors,
+        }
+      },
       { timeout: PIXEL_POLL_TIMEOUT_MS },
     )
     .toMatchObject({ isSatisfied: true })
+}
+
+/** Poll WebGL `readPixels` at one or more probe coordinates until every sampled RGBA matches within tolerance. */
+async function assertCanvasRgbaProbes(
+  page: Page,
+  probes: readonly RgbaProbePoint[],
+): Promise<void> {
+  await expect
+    .poll(
+      async (): Promise<{
+        readonly isAllMatched: boolean
+        readonly results: readonly SampledRgbaProbe[]
+      }> => {
+        const snapshot = await readCanvasRgbaPoints(page, probes)
+        if (!snapshot.isReady || snapshot.pixels.length !== probes.length) {
+          return { isAllMatched: false, results: [] }
+        }
+        const results = probes.map((probe, idx): SampledRgbaProbe => {
+          const sampled = snapshot.pixels[idx] ?? ZERO_RGBA
+          return {
+            name: probe.name,
+            pixel: sampled,
+            expected: probe.expected,
+            tolerance: probe.tolerance,
+            isMatch: isRgbaWithinTolerance(sampled, probe.expected, probe.tolerance),
+          }
+        })
+        return {
+          isAllMatched: results.every((probeResult) => probeResult.isMatch),
+          results,
+        }
+      },
+      { timeout: PIXEL_POLL_TIMEOUT_MS },
+    )
+    .toMatchObject({ isAllMatched: true })
+}
+
+async function mountStandaloneLive2dServer(
+  activeServer: ManagedServer,
+  options: { readonly activeModelPath: string; readonly cubismCoreScript?: string },
+): Promise<{ readonly live2d: Live2dService; readonly standaloneUrl: string }> {
+  if (options.cubismCoreScript !== undefined) {
+    const sdkDir = path.join(activeServer.workspace.rootDir, 'data', 'live2d_sdk')
+    await fs.mkdir(sdkDir, { recursive: true })
+    await fs.writeFile(path.join(sdkDir, CUBISM_CORE_JS_FILENAME), options.cubismCoreScript, 'utf8')
+  }
+  await activeServer.runtime.kernel.mountRootChild(
+    RootChildGroup.BUSINESS,
+    createLive2dPlugin({ rootDir: activeServer.workspace.rootDir }),
+    {
+      host: LOOPBACK_HOST,
+      port: EPHEMERAL_PORT,
+      standaloneEnabled: true,
+      autoDownloadSdk: false,
+      activeModelPath: options.activeModelPath,
+    },
+  )
+  const live2d = activeServer.runtime.kernel.root.get('live2d', true) as Live2dService
+  const standaloneUrl = live2d.getRendererUrl()
+  if (standaloneUrl === null) {
+    throw new Error('Expected standalone Live2D renderer URL')
+  }
+  return { live2d, standaloneUrl }
 }
 
 async function mountStandaloneLive2dWithTelemetryProbe(
@@ -475,28 +829,12 @@ async function mountStandaloneLive2dWithTelemetryProbe(
   readonly consoleWarnings: string[]
   readonly sentTelemetryFrames: Array<{ readonly backend?: string; readonly reason?: string }>
 }> {
-  const sdkDir = path.join(activeServer.workspace.rootDir, 'data', 'live2d_sdk')
-  await fs.mkdir(sdkDir, { recursive: true })
-  await fs.writeFile(path.join(sdkDir, CUBISM_CORE_JS_FILENAME), cubismCoreScript, 'utf8')
   const modelDir = path.join(activeServer.workspace.rootDir, 'data', 'models', 'demo')
   await writeStructuredLive2dModelFixture(modelDir)
-
-  await activeServer.runtime.kernel.mountRootChild(
-    RootChildGroup.BUSINESS,
-    createLive2dPlugin({ rootDir: activeServer.workspace.rootDir }),
-    {
-      host: LOOPBACK_HOST,
-      port: EPHEMERAL_PORT,
-      standaloneEnabled: true,
-      autoDownloadSdk: false,
-      activeModelPath: DEMO_MODEL_REL_PATH,
-    },
-  )
-  const live2d = activeServer.runtime.kernel.root.get('live2d', true) as Live2dService
-  const standaloneUrl = live2d.getRendererUrl()
-  if (standaloneUrl === null) {
-    throw new Error('Expected standalone Live2D renderer URL')
-  }
+  const { live2d, standaloneUrl } = await mountStandaloneLive2dServer(activeServer, {
+    activeModelPath: DEMO_MODEL_REL_PATH,
+    cubismCoreScript,
+  })
 
   const pageErrors = attachPageErrorCollector(page)
   const consoleWarnings: string[] = []
@@ -617,24 +955,26 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
       !cubismCorePath || !realModelDir,
       'Proprietary Live2D Cubism Core SDK is opt-in; set ELYSIA_CUBISM_CORE_PATH and ELYSIA_LIVE2D_MODEL_DIR to run full Cubism E2E',
     )
+    if (!cubismCorePath || !realModelDir) return
 
     server = await startLiveServer()
     const sdkDir = path.join(server.workspace.rootDir, 'data', 'live2d_sdk')
     await fs.mkdir(sdkDir, { recursive: true })
-    await fs.copyFile(cubismCorePath as string, path.join(sdkDir, CUBISM_CORE_JS_FILENAME))
+    await fs.copyFile(cubismCorePath, path.join(sdkDir, CUBISM_CORE_JS_FILENAME))
     const modelsDest = path.join(server.workspace.rootDir, 'data', 'models', 'real')
-    await fs.cp(realModelDir as string, modelsDest, { recursive: true })
+    await fs.cp(realModelDir, modelsDest, { recursive: true })
 
     const entries = await fs.readdir(modelsDest)
     const modelJson = entries.find((name) => name.endsWith('.model3.json'))
     expect(modelJson).toBeDefined()
+    if (modelJson === undefined) return
 
     const { live2d, overlayUrl } = await mountVtuberOverlayServices(
       server,
       { standaloneEnabled: false, token: 'e2e-live2d-cubism-token' },
       'E2E Cubism Live2D Overlay',
     )
-    const cubismLoadOutcome = await live2d.loadModel(`real/${modelJson as string}`)
+    const cubismLoadOutcome = await live2d.loadModel(`real/${modelJson}`)
     expect(cubismLoadOutcome.ok).toBe(true)
     const pageErrors = attachPageErrorCollector(page)
 
@@ -778,5 +1118,43 @@ test.describe('Elysia-Vtuber OBS Live2D WebGL2 Overlay Playwright E2E', () => {
     })
 
     assertCleanCubismTelemetry(live2d, sentTelemetryFrames, consoleWarnings, pageErrors)
+  })
+
+  test('E2E-06f: uploads Straight-Alpha PNGs with UNPACK_PREMULTIPLY_ALPHA_WEBGL, eliminates feather-seam overexposure and alpha=0 RGB bleed, prevents double-premultiply darkening, and clips masks by texture alpha', async ({
+    page,
+  }) => {
+    server = await startLiveServer()
+    await writePremultipliedAlphaModelFixture(
+      path.join(server.workspace.rootDir, 'data', 'models', 'pm_alpha'),
+    )
+    const { standaloneUrl: cubismUrl } = await mountStandaloneLive2dServer(server, {
+      activeModelPath: PREMULTIPLIED_TEST_MODEL_REL_PATH,
+      cubismCoreScript: PREMULTIPLIED_CUBISM_CORE_SCRIPT,
+    })
+
+    const cubismPageErrors = attachPageErrorCollector(page)
+    await page.goto(cubismUrl, { waitUntil: 'domcontentloaded' })
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_CUBISM, {
+      timeout: CUBISM_BADGE_TIMEOUT_MS,
+    })
+    await assertCanvasRgbaProbes(page, PREMULTIPLIED_PROBE_POINTS)
+    expect(cubismPageErrors).toEqual([])
+
+    await server.stop()
+    server = await startLiveServer()
+    await writePremultipliedPreviewModelFixture(
+      path.join(server.workspace.rootDir, 'data', 'models', 'pm_preview'),
+    )
+    const { standaloneUrl: previewUrl } = await mountStandaloneLive2dServer(server, {
+      activeModelPath: PREVIEW_PM_MODEL_REL_PATH,
+    })
+
+    const previewPageErrors = attachPageErrorCollector(page)
+    await page.goto(previewUrl, { waitUntil: 'domcontentloaded' })
+    await expect(page.locator('#backend-badge')).toHaveText(BACKEND_WEBGL_PREVIEW, {
+      timeout: CUBISM_BADGE_TIMEOUT_MS,
+    })
+    await assertCanvasRgbaProbes(page, [PREVIEW_CENTER_PROBE])
+    expect(previewPageErrors).toEqual([])
   })
 })
