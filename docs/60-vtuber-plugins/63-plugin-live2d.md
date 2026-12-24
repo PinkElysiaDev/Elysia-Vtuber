@@ -66,7 +66,7 @@
 
 | 渲染模式（`Live2dRenderBackend`） | 触发条件 | 实际渲染与交互行为 | `getStatus()` 能力回报 |
 |---|---|---|---|
-| **`webgl-cubism`** | 本地 `sdkDir/live2dcubismcore.min.js` 已就绪（由后端 `autoDownloadSdk` 自动拉取原子落盘，或用户放入自备文件）且可读，且浏览器成功初始化 Cubism Core WASM | 加载官方 Cubism WebGL2 WASM 核心，执行 `.moc3` 骨骼/网格渲染、`canvasinfo` 归一化投影、`.motion3.json` 曲线动作回放、Stencil 遮罩裁剪、加/乘混合模式、表情混合、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加；若浏览器初始化失败则经 `client.telemetry` 自动双向降级回 `webgl-preview` | `backend: "webgl-cubism"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "motion3", "stencil-mask", "cubism-core-js"]` |
+| **`webgl-cubism`** | 本地 `sdkDir/live2dcubismcore.min.js` 已就绪（由后端 `autoDownloadSdk` 自动拉取原子落盘，或用户放入自备文件）且可读，且浏览器成功初始化 Cubism Core WASM | 加载官方 Cubism WebGL2 WASM 核心，执行 Straight-Alpha 贴图上传预乘（`UNPACK_PREMULTIPLY_ALPHA_WEBGL` + 预乘后 Mipmap 生成）、`.moc3` 骨骼/网格渲染、`canvasinfo` 归一化投影、`.motion3.json` 曲线动作回放、离屏 FBO 软 Alpha 蒙版裁剪、预乘正常/加/乘混合模式、表情混合、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加；若浏览器初始化失败则经 `client.telemetry` 自动双向降级回 `webgl-preview` | `backend: "webgl-cubism"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "motion3", "stencil-mask", "cubism-core-js"]` |
 | **`webgl-preview`** | 离线或拉取失败、手动关闭 `autoDownloadSdk` 且本地无有效 SDK，或客户端遥测上报 SDK 降级 | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "texture-preview"]` |
 
 ---
