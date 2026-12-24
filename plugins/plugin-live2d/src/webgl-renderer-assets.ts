@@ -213,8 +213,71 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   const MIN_TIME_DELTA_EPSILON = 1e-4;
   const MIN_CANVAS_ASPECT = 0.25;
   const RETRY_BACKOFF_FACTOR = 2;
-  const QUAD_INDEX_COUNT = 6;
-  const STENCIL_MASK_ALL = 0xff;
+  const BASE_TEXTURE_UNIT = 0;
+  const MASK_TEXTURE_UNIT = 1;
+  const MASK_MODE_NONE = 0;
+  const MASK_MODE_NORMAL = 1;
+  const MASK_MODE_INVERTED = -1;
+  const RGBA_COMPONENTS = 4;
+  const VERTEX_COMPONENTS_2D = 2;
+  const CLIP_SPACE_SPAN = 2;
+  const DEFAULT_MODEL_UNIT_SIZE = 2;
+  const HALF_DIVISOR = 2;
+  const DEFAULT_OPACITY = 1.0;
+  const DEFAULT_MULTIPLY_COLOR = [1, 1, 1, 1];
+  const DEFAULT_SCREEN_COLOR = [0, 0, 0, 0];
+  const BREATH_CENTER_VALUE = 0.5;
+  const BREATH_AMPLITUDE = 0.5;
+  const HEX_RADIX = 16;
+  const DEFAULT_BG_HEX = '#000000';
+  const SCALE_DECIMAL_PLACES = 3;
+  const PARAM_MOUTH_OPEN_Y = 'ParamMouthOpenY';
+  const PARAM_BREATH = 'ParamBreath';
+  const PARAM_ANGLE_Z = 'ParamAngleZ';
+  const SHADER_COMPILE_WARN_PREFIX = '[Elysia Live2D] shader compile failed:';
+  const SHADER_LINK_WARN_PREFIX = '[Elysia Live2D] shader link failed:';
+  const WEBGL_CONTEXT_OPTIONS = {
+    alpha: true,
+    premultipliedAlpha: true,
+    antialias: true,
+    preserveDrawingBuffer: true,
+  };
+  const PREVIEW_QUAD_VERTICES = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+  const PREVIEW_QUAD_UVS = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
+  const PREVIEW_QUAD_INDICES = new Uint16Array([0, 1, 2, 2, 1, 3]);
+  const VERTEX_SHADER_SOURCE = [
+    'attribute vec2 aPos;',
+    'attribute vec2 aUv;',
+    'uniform vec2 uScale;',
+    'uniform vec2 uOffset;',
+    'varying vec2 vUv;',
+    'void main() {',
+    '  vUv = aUv;',
+    '  gl_Position = vec4(aPos * uScale + uOffset, 0.0, 1.0);',
+    '}',
+  ].join('\\n');
+  const FRAGMENT_SHADER_SOURCE = [
+    'precision mediump float;',
+    'varying vec2 vUv;',
+    'uniform sampler2D uTex;',
+    'uniform sampler2D uMaskTex;',
+    'uniform vec2 uViewportSize;',
+    'uniform int uMaskMode;',
+    'uniform float uOpacity;',
+    'uniform vec4 uMultiplyColor;',
+    'uniform vec4 uScreenColor;',
+    'void main() {',
+    '  vec4 texColor = texture2D(uTex, vUv);',
+    '  texColor.rgb = texColor.rgb * uMultiplyColor.rgb;',
+    '  texColor.rgb = (texColor.rgb + uScreenColor.rgb * texColor.a) - (texColor.rgb * uScreenColor.rgb);',
+    '  float maskWeight = 1.0;',
+    '  if (uMaskMode != 0) {',
+    '    float maskAlpha = texture2D(uMaskTex, gl_FragCoord.xy / uViewportSize).a;',
+    '    maskWeight = uMaskMode < 0 ? (1.0 - maskAlpha) : maskAlpha;',
+    '  }',
+    '  gl_FragColor = texColor * (uOpacity * maskWeight);',
+    '}',
+  ].join('\\n');
   const CUBISM_BREATH_FREQ = 1.8;
   const CUBISM_WIND_ANGLE_GAIN = 8;
   const CUBISM_SWAY_ANGLE_FREQ = 1.1;
@@ -226,12 +289,17 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   const PREVIEW_SWAY_FREQ = 1.4;
   const PREVIEW_SWAY_AMPLITUDE = 0.01;
   const PREVIEW_WIND_GAIN = 0.04;
+  const MOTION_MIN_SEGMENT_POINTS = 4;
+  const MOTION_BEZIER_STRIDE = 7;
+  const MOTION_LINEAR_STRIDE = 3;
   const MOTION_SEG_BEZIER = 1;
   const MOTION_SEG_STEPPED = 2;
   const MOTION_SEG_INVERSE_STEPPED = 3;
   const CUBISM_FLAG_ADDITIVE = 0x01;
   const CUBISM_FLAG_MULTIPLICATIVE = 0x02;
+  const CUBISM_FLAG_DOUBLE_SIDED = 0x04;
   const CUBISM_FLAG_INVERTED_MASK = 0x08;
+  const CUBISM_DYNAMIC_FLAG_VISIBLE = 0x01;
   const CUBISM_WASM_READY_TIMEOUT_MS = 10000;
   const CUBISM_WASM_POLL_INTERVAL_MS = 10;
   const MAX_MODEL_LOAD_RETRIES = 3;
@@ -266,10 +334,15 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   let fpsWindowStart = performance.now();
   let lastReportedFps = 0;
   let gl = null;
+  let isWebgl2Context = false;
   let shaderProgram = null;
   let posBuffer = null;
   let uvBuffer = null;
   let idxBuffer = null;
+  let maskFbo = null;
+  let maskColorTex = null;
+  let maskFboWidth = 0;
+  let maskFboHeight = 0;
   let aPosLoc = -1;
   let aUvLoc = -1;
   let uScaleLoc = null;
@@ -278,15 +351,18 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   let uMultiplyColorLoc = null;
   let uScreenColorLoc = null;
   let uTexLoc = null;
+  let uMaskTexLoc = null;
+  let uViewportSizeLoc = null;
+  let uMaskModeLoc = null;
   let isDraggingCanvas = false;
   let dragStartX = 0;
   let dragStartY = 0;
   let dragOriginOffsetX = 0;
   let dragOriginOffsetY = 0;
 
-  function withToken(relativePath) {
-    const clean = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
-    const url = new URL(basePath + clean, window.location.origin);
+  function appendAuthToken(relativePath) {
+    const normalizedPath = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
+    const url = new URL(basePath + normalizedPath, window.location.origin);
     if (authToken) url.searchParams.set('token', authToken);
     return url.toString();
   }
@@ -296,7 +372,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   }
 
   function buildModelAssetUrl(relPath) {
-    return withToken(MODEL_ASSET_URL_PREFIX + encodeAssetRelPath(relPath));
+    return appendAuthToken(MODEL_ASSET_URL_PREFIX + encodeAssetRelPath(relPath));
   }
 
   function formatErrorMessage(err) {
@@ -311,53 +387,80 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   }
 
   function updateMouthMeterDom(mouthOpenY) {
-    const pct = Math.round(Math.max(0, Math.min(1, mouthOpenY || 0)) * PERCENT_SCALE);
-    mouthValueEl.textContent = String(pct) + '%';
-    mouthBarFillEl.style.width = String(pct) + '%';
+    const mouthPercent = Math.round(Math.max(0, Math.min(1, mouthOpenY || 0)) * PERCENT_SCALE);
+    mouthValueEl.textContent = String(mouthPercent) + '%';
+    mouthBarFillEl.style.width = String(mouthPercent) + '%';
+  }
+
+  function compileShader(type, source) {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.warn(SHADER_COMPILE_WARN_PREFIX, gl.getShaderInfoLog(shader) || '');
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  function createLinkedProgram(vertexSource, fragmentSource) {
+    const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
+    if (!vertexShader) return null;
+    const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
+    if (!fragmentShader) {
+      gl.deleteShader(vertexShader);
+      return null;
+    }
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vertexShader);
+      gl.deleteShader(fragmentShader);
+      return null;
+    }
+    gl.attachShader(program, vertexShader);
+    gl.attachShader(program, fragmentShader);
+    gl.linkProgram(program);
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.warn(SHADER_LINK_WARN_PREFIX, gl.getProgramInfoLog(program) || '');
+      gl.deleteProgram(program);
+      return null;
+    }
+    return program;
+  }
+
+  function resetShaderLocations() {
+    aPosLoc = -1;
+    aUvLoc = -1;
+    uScaleLoc = null;
+    uOffsetLoc = null;
+    uOpacityLoc = null;
+    uMultiplyColorLoc = null;
+    uScreenColorLoc = null;
+    uTexLoc = null;
+    uMaskTexLoc = null;
+    uViewportSizeLoc = null;
+    uMaskModeLoc = null;
   }
 
   function initWebgl() {
-    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true, stencil: true, preserveDrawingBuffer: true })
-      || canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true, stencil: true, preserveDrawingBuffer: true });
-    if (!gl) return;
+    const webgl2Context = canvas.getContext('webgl2', WEBGL_CONTEXT_OPTIONS);
+    isWebgl2Context = Boolean(webgl2Context);
+    gl = webgl2Context || canvas.getContext('webgl', WEBGL_CONTEXT_OPTIONS);
+    if (!gl) {
+      shaderProgram = null;
+      resetShaderLocations();
+      return;
+    }
 
-    const vsSrc = [
-      'attribute vec2 aPos;',
-      'attribute vec2 aUv;',
-      'uniform vec2 uScale;',
-      'uniform vec2 uOffset;',
-      'varying vec2 vUv;',
-      'void main() {',
-      '  vUv = aUv;',
-      '  gl_Position = vec4(aPos * uScale + uOffset, 0.0, 1.0);',
-      '}',
-    ].join('\\n');
-
-    const fsSrc = [
-      'precision mediump float;',
-      'varying vec2 vUv;',
-      'uniform sampler2D uTex;',
-      'uniform float uOpacity;',
-      'uniform vec4 uMultiplyColor;',
-      'uniform vec4 uScreenColor;',
-      'void main() {',
-      '  vec4 texColor = texture2D(uTex, vUv);',
-      '  texColor.rgb = texColor.rgb * uMultiplyColor.rgb;',
-      '  texColor.rgb = (texColor.rgb + uScreenColor.rgb * texColor.a) - (texColor.rgb * uScreenColor.rgb);',
-      '  gl_FragColor = vec4(texColor.rgb * uOpacity, texColor.a * uOpacity);',
-      '}',
-    ].join('\\n');
-
-    const vs = gl.createShader(gl.VERTEX_SHADER);
-    gl.shaderSource(vs, vsSrc);
-    gl.compileShader(vs);
-    const fs = gl.createShader(gl.FRAGMENT_SHADER);
-    gl.shaderSource(fs, fsSrc);
-    gl.compileShader(fs);
-    shaderProgram = gl.createProgram();
-    gl.attachShader(shaderProgram, vs);
-    gl.attachShader(shaderProgram, fs);
-    gl.linkProgram(shaderProgram);
+    shaderProgram = createLinkedProgram(VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE);
+    if (!shaderProgram) {
+      resetShaderLocations();
+      return;
+    }
 
     aPosLoc = gl.getAttribLocation(shaderProgram, 'aPos');
     aUvLoc = gl.getAttribLocation(shaderProgram, 'aUv');
@@ -367,6 +470,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     uMultiplyColorLoc = gl.getUniformLocation(shaderProgram, 'uMultiplyColor');
     uScreenColorLoc = gl.getUniformLocation(shaderProgram, 'uScreenColor');
     uTexLoc = gl.getUniformLocation(shaderProgram, 'uTex');
+    uMaskTexLoc = gl.getUniformLocation(shaderProgram, 'uMaskTex');
+    uViewportSizeLoc = gl.getUniformLocation(shaderProgram, 'uViewportSize');
+    uMaskModeLoc = gl.getUniformLocation(shaderProgram, 'uMaskMode');
 
     posBuffer = gl.createBuffer();
     uvBuffer = gl.createBuffer();
@@ -412,14 +518,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   function evaluateMotionCurve(segments, timeSec) {
     const startTime = segments[0] || 0;
     const startVal = segments[1] || 0;
-    if (segments.length < 4 || timeSec <= startTime) return startVal;
+    if (segments.length < MOTION_MIN_SEGMENT_POINTS || timeSec <= startTime) return startVal;
     let prevTime = startTime;
     let prevVal = startVal;
     let i = 2;
     while (i < segments.length) {
       const segType = segments[i];
       if (segType === MOTION_SEG_BEZIER) {
-        if (i + 7 > segments.length) break;
+        if (i + MOTION_BEZIER_STRIDE > segments.length) break;
         const cy1 = segments[i + 2];
         const cy2 = segments[i + 4];
         const endTime = segments[i + 5];
@@ -431,10 +537,10 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         }
         prevTime = endTime;
         prevVal = endVal;
-        i += 7;
+        i += MOTION_BEZIER_STRIDE;
         continue;
       }
-      if (i + 3 > segments.length) break;
+      if (i + MOTION_LINEAR_STRIDE > segments.length) break;
       const endTime = segments[i + 1];
       const endVal = segments[i + 2];
       if (timeSec <= endTime) {
@@ -445,26 +551,22 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       }
       prevTime = endTime;
       prevVal = endVal;
-      i += 3;
+      i += MOTION_LINEAR_STRIDE;
     }
     return prevVal;
   }
 
   async function syncMotionAsset() {
-    if (!currentState || !currentState.assets || !currentState.activeMotion) {
-      activeMotionDoc = null;
-      loadedMotionKey = '';
-      return;
-    }
-    const motionName = currentState.activeMotion;
-    const motionFiles = currentState.assets.motionFiles || {};
-    const motionRel = motionFiles[motionName];
-    const key = currentState.assets.relativeModelPath + '::' + motionName;
+    const motionName = currentState && currentState.assets ? currentState.activeMotion : '';
+    const motionRel = motionName && currentState.assets.motionFiles
+      ? currentState.assets.motionFiles[motionName]
+      : '';
     if (!motionRel) {
       activeMotionDoc = null;
       loadedMotionKey = '';
       return;
     }
+    const key = currentState.assets.relativeModelPath + '::' + motionName;
     if (key === loadedMotionKey && activeMotionDoc) {
       activeMotionStartMs = performance.now();
       return;
@@ -491,32 +593,54 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
   }
 
-  function uploadImageToTexture(img) {
-    if (!gl) return null;
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  function isPowerOfTwoDimension(value) {
+    return value > 0 && (value & (value - 1)) === 0;
+  }
+
+  function configureClampedTexture(minFilter) {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-    return tex;
+  }
+
+  function uploadImageToTexture(image) {
+    if (!gl) return null;
+    const texture = gl.createTexture();
+    if (!texture) return null;
+    // Always bind base uploads on TEXTURE0 so asynchronous loads never clobber TEXTURE1 mask state.
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    // Premultiply Straight-Alpha PNGs before texImage2D and generateMipmap so mip levels do not bleed dark alpha=0 fringes.
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    const imageWidth = image.naturalWidth || image.width || 0;
+    const imageHeight = image.naturalHeight || image.height || 0;
+    if (isWebgl2Context || (isPowerOfTwoDimension(imageWidth) && isPowerOfTwoDimension(imageHeight))) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+      configureClampedTexture(gl.LINEAR_MIPMAP_LINEAR);
+    } else {
+      configureClampedTexture(gl.LINEAR);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return texture;
   }
 
   function loadImageElement(url) {
     return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        if (typeof img.decode === 'function') {
-          img.decode().then(() => resolve(img), () => resolve(img));
+      const image = new Image();
+      image.crossOrigin = 'anonymous';
+      image.onload = () => {
+        if (typeof image.decode === 'function') {
+          image.decode().then(() => resolve(image), () => resolve(image));
           return;
         }
-        resolve(img);
+        resolve(image);
       };
-      img.onerror = () => reject(new Error('Failed to load texture image'));
-      img.src = url;
+      image.onerror = () => reject(new Error('Failed to load texture image'));
+      image.src = url;
     });
   }
 
@@ -572,7 +696,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
     cubismCorePromise = new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = withToken(SDK_CORE_URL_PATH);
+      script.src = appendAuthToken(SDK_CORE_URL_PATH);
       script.async = true;
       script.onload = () => {
         if (!window.Live2DCubismCore) {
@@ -599,7 +723,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
 
   function releaseTextureList(textures) {
     if (!gl) return;
-    for (const tex of textures) gl.deleteTexture(tex);
+    for (const texture of textures) gl.deleteTexture(texture);
   }
 
   function releaseCubismPair(model, moc) {
@@ -612,15 +736,65 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
   }
 
+  function resetMaskFramebufferRefs() {
+    maskFbo = null;
+    maskColorTex = null;
+    maskFboWidth = 0;
+    maskFboHeight = 0;
+  }
+
+  function releaseMaskFramebuffer() {
+    if (gl) {
+      if (maskFbo) gl.deleteFramebuffer(maskFbo);
+      if (maskColorTex) gl.deleteTexture(maskColorTex);
+    }
+    resetMaskFramebufferRefs();
+  }
+
+  function ensureMaskFramebuffer(width, height) {
+    if (!gl || width <= 0 || height <= 0) return false;
+    if (maskFbo && maskColorTex && maskFboWidth === width && maskFboHeight === height) {
+      return true;
+    }
+    releaseMaskFramebuffer();
+    const nextTexture = gl.createTexture();
+    const nextFbo = gl.createFramebuffer();
+    if (!nextTexture || !nextFbo) {
+      if (nextTexture) gl.deleteTexture(nextTexture);
+      if (nextFbo) gl.deleteFramebuffer(nextFbo);
+      return false;
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, nextTexture);
+    // Allocating an empty FBO color attachment with null ignores UNPACK_* pixelStorei flags per WebGL spec.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    configureClampedTexture(gl.LINEAR);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, nextTexture, 0);
+    const isComplete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!isComplete) {
+      gl.deleteFramebuffer(nextFbo);
+      gl.deleteTexture(nextTexture);
+      return false;
+    }
+    maskFbo = nextFbo;
+    maskColorTex = nextTexture;
+    maskFboWidth = width;
+    maskFboHeight = height;
+    return true;
+  }
+
   function releaseActiveGpuTextures() {
     if (gl) {
       releaseTextureList(cubismTextures);
-      if (previewTexture) {
-        gl.deleteTexture(previewTexture);
-        previewTexture = null;
-      }
+      if (previewTexture) gl.deleteTexture(previewTexture);
     }
+    previewTexture = null;
     cubismTextures = [];
+    releaseMaskFramebuffer();
     releaseCubismPair(cubismModel, cubismMoc);
     cubismModel = null;
     cubismMoc = null;
@@ -640,8 +814,8 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     try {
       const response = await fetch(buildModelAssetUrl(exprRel));
       if (!response.ok) return;
-      const json = await response.json();
-      activeExpressionParams = Array.isArray(json.Parameters) ? json.Parameters : null;
+      const expressionDoc = await response.json();
+      activeExpressionParams = Array.isArray(expressionDoc.Parameters) ? expressionDoc.Parameters : null;
     } catch {
       activeExpressionParams = null;
     }
@@ -805,14 +979,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     const stage = currentState.stage;
     if (stage.bgMode === 'color') {
       stageEl.style.backgroundImage = 'none';
-      const hex = stage.bgColor || '#000000';
-      const r = parseInt(hex.slice(1, 3), 16) || 0;
-      const g = parseInt(hex.slice(3, 5), 16) || 0;
-      const b = parseInt(hex.slice(5, 7), 16) || 0;
-      stageEl.style.backgroundColor = 'rgba(' + r + ',' + g + ',' + b + ',' + String(stage.bgAlpha) + ')';
+      const hex = stage.bgColor || DEFAULT_BG_HEX;
+      const red = parseInt(hex.slice(1, 3), HEX_RADIX) || 0;
+      const green = parseInt(hex.slice(3, 5), HEX_RADIX) || 0;
+      const blue = parseInt(hex.slice(5, 7), HEX_RADIX) || 0;
+      stageEl.style.backgroundColor = 'rgba(' + red + ',' + green + ',' + blue + ',' + String(stage.bgAlpha) + ')';
     } else if (stage.bgMode === 'image' && stage.bgImage) {
       stageEl.style.backgroundColor = 'transparent';
-      stageEl.style.backgroundImage = 'url("' + withToken(BG_ASSET_URL_PREFIX + encodeAssetRelPath(stage.bgImage)) + '")';
+      stageEl.style.backgroundImage = 'url("' + appendAuthToken(BG_ASSET_URL_PREFIX + encodeAssetRelPath(stage.bgImage)) + '")';
     } else {
       stageEl.style.backgroundColor = 'transparent';
       stageEl.style.backgroundImage = 'none';
@@ -852,11 +1026,11 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   function applyActiveMotionCurves(ids, values) {
     if (!activeMotionDoc || activeMotionDoc.curves.length === 0) return;
     const elapsedSec = Math.max(0, (performance.now() - activeMotionStartMs) / MS_PER_SECOND);
-    const dur = activeMotionDoc.duration;
-    if (!activeMotionDoc.isLoop && dur > 0 && elapsedSec >= dur) return;
+    const durationSec = activeMotionDoc.duration;
+    if (!activeMotionDoc.isLoop && durationSec > 0 && elapsedSec >= durationSec) return;
 
-    const sampleTime = dur > 0
-      ? (activeMotionDoc.isLoop ? (elapsedSec % dur) : Math.min(elapsedSec, dur))
+    const sampleTime = durationSec > 0
+      ? (activeMotionDoc.isLoop ? (elapsedSec % durationSec) : Math.min(elapsedSec, durationSec))
       : elapsedSec;
     const partIds = cubismModel.parts ? cubismModel.parts.ids : null;
     const partOpacities = cubismModel.parts ? cubismModel.parts.opacities : null;
@@ -865,8 +1039,8 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       const fadeIn = curve.fadeInTime !== null ? curve.fadeInTime : activeMotionDoc.fadeInTime;
       const fadeOut = curve.fadeOutTime !== null ? curve.fadeOutTime : activeMotionDoc.fadeOutTime;
       let weight = fadeIn > 0 ? Math.max(0, Math.min(1, elapsedSec / fadeIn)) : 1;
-      if (!activeMotionDoc.isLoop && dur > 0 && fadeOut > 0) {
-        weight = Math.min(weight, Math.max(0, Math.min(1, (dur - elapsedSec) / fadeOut)));
+      if (!activeMotionDoc.isLoop && durationSec > 0 && fadeOut > 0) {
+        weight = Math.min(weight, Math.max(0, Math.min(1, (durationSec - elapsedSec) / fadeOut)));
       }
       if (curve.target === 'Parameter') {
         const paramIdx = ids.indexOf(curve.id);
@@ -897,11 +1071,11 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         else values[paramIdx] += expressionParam.Value;
       }
     }
-    const mouthIdx = ids.indexOf('ParamMouthOpenY');
+    const mouthIdx = ids.indexOf(PARAM_MOUTH_OPEN_Y);
     if (mouthIdx >= 0) values[mouthIdx] = currentState.mouthOpenY || 0;
-    const breathIdx = ids.indexOf('ParamBreath');
-    if (breathIdx >= 0) values[breathIdx] = 0.5 + 0.5 * Math.sin(timeSec * CUBISM_BREATH_FREQ);
-    const angleZIdx = ids.indexOf('ParamAngleZ');
+    const breathIdx = ids.indexOf(PARAM_BREATH);
+    if (breathIdx >= 0) values[breathIdx] = BREATH_CENTER_VALUE + BREATH_AMPLITUDE * Math.sin(timeSec * CUBISM_BREATH_FREQ);
+    const angleZIdx = ids.indexOf(PARAM_ANGLE_Z);
     if (angleZIdx >= 0) {
       values[angleZIdx] = (currentState.stage.windX || 0) * CUBISM_WIND_ANGLE_GAIN
         + Math.sin(timeSec * CUBISM_SWAY_ANGLE_FREQ) * CUBISM_SWAY_ANGLE_AMP;
@@ -913,12 +1087,12 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, positions, positionUsage);
     gl.enableVertexAttribArray(aPosLoc);
-    gl.vertexAttribPointer(aPosLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(aPosLoc, VERTEX_COMPONENTS_2D, gl.FLOAT, false, 0, 0);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(aUvLoc);
-    gl.vertexAttribPointer(aUvLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(aUvLoc, VERTEX_COMPONENTS_2D, gl.FLOAT, false, 0, 0);
 
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuffer);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
@@ -933,8 +1107,37 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     );
   }
 
-  function bindDrawableColorUniform(uniformLoc, colorArray, offset, fallbackR, fallbackG, fallbackB, fallbackA) {
-    if (colorArray && colorArray.length >= offset + 4) {
+  function beginRenderPass(scaleX, scaleY, offsetX, offsetY) {
+    gl.useProgram(shaderProgram);
+    gl.uniform2f(uScaleLoc, scaleX, scaleY);
+    gl.uniform2f(uOffsetLoc, offsetX, offsetY);
+    gl.uniform2f(uViewportSizeLoc, canvas.width, canvas.height);
+    gl.uniform1i(uTexLoc, BASE_TEXTURE_UNIT);
+    gl.uniform1i(uMaskTexLoc, MASK_TEXTURE_UNIT);
+    gl.uniform1i(uMaskModeLoc, MASK_MODE_NONE);
+    gl.enable(gl.BLEND);
+  }
+
+  function setNeutralColorUniforms() {
+    gl.uniform1f(uOpacityLoc, DEFAULT_OPACITY);
+    gl.uniform4f(
+      uMultiplyColorLoc,
+      DEFAULT_MULTIPLY_COLOR[0],
+      DEFAULT_MULTIPLY_COLOR[1],
+      DEFAULT_MULTIPLY_COLOR[2],
+      DEFAULT_MULTIPLY_COLOR[3],
+    );
+    gl.uniform4f(
+      uScreenColorLoc,
+      DEFAULT_SCREEN_COLOR[0],
+      DEFAULT_SCREEN_COLOR[1],
+      DEFAULT_SCREEN_COLOR[2],
+      DEFAULT_SCREEN_COLOR[3],
+    );
+  }
+
+  function bindDrawableColorUniform(uniformLoc, colorArray, offset, fallbackColor) {
+    if (colorArray && colorArray.length >= offset + RGBA_COMPONENTS) {
       gl.uniform4f(
         uniformLoc,
         colorArray[offset],
@@ -944,7 +1147,11 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       );
       return;
     }
-    gl.uniform4f(uniformLoc, fallbackR, fallbackG, fallbackB, fallbackA);
+    gl.uniform4f(uniformLoc, fallbackColor[0], fallbackColor[1], fallbackColor[2], fallbackColor[3]);
+  }
+
+  function applyPremultipliedAlphaBlend() {
+    gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
   function applyDrawableBlendMode(constantFlags) {
@@ -954,136 +1161,164 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     } else if ((flags & CUBISM_FLAG_MULTIPLICATIVE) !== 0) {
       gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     } else {
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      applyPremultipliedAlphaBlend();
     }
   }
 
-  function applyDrawableStencilMasks(drawables, idx, maskCount, masks) {
-    gl.enable(gl.STENCIL_TEST);
-    gl.clearStencil(0);
-    gl.clear(gl.STENCIL_BUFFER_BIT);
-    gl.colorMask(false, false, false, false);
-    gl.stencilFunc(gl.ALWAYS, 1, STENCIL_MASK_ALL);
-    gl.stencilOp(gl.REPLACE, gl.REPLACE, gl.REPLACE);
-    for (let m = 0; m < maskCount; m += 1) {
-      const maskIdx = masks[m];
-      const maskTex = cubismTextures[drawables.textureIndices[maskIdx]];
-      if (!maskTex || !drawables.indices[maskIdx]) continue;
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, maskTex);
-      gl.uniform1f(uOpacityLoc, 1.0);
-      gl.uniform4f(uMultiplyColorLoc, 1, 1, 1, 1);
-      gl.uniform4f(uScreenColorLoc, 0, 0, 0, 1);
-      bindDrawableGeometry(drawables, maskIdx);
-      gl.drawElements(gl.TRIANGLES, drawables.indices[maskIdx].length, gl.UNSIGNED_SHORT, 0);
+  function isDrawableVisible(drawables, idx) {
+    if (drawables.dynamicFlags && (drawables.dynamicFlags[idx] & CUBISM_DYNAMIC_FLAG_VISIBLE) === 0) {
+      return false;
     }
-    gl.colorMask(true, true, true, true);
-    const isInvertedMask = ((drawables.constantFlags ? drawables.constantFlags[idx] : 0) & CUBISM_FLAG_INVERTED_MASK) !== 0;
-    gl.stencilFunc(gl.EQUAL, isInvertedMask ? 0 : 1, STENCIL_MASK_ALL);
-    gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+    return drawables.opacities[idx] > MIN_OPACITY_THRESHOLD;
+  }
+
+  function applyDrawableFaceCulling(drawables, idx) {
+    gl.frontFace(gl.CCW);
+    const constantFlags = drawables.constantFlags ? drawables.constantFlags[idx] : 0;
+    if (drawables.dynamicFlags && (constantFlags & CUBISM_FLAG_DOUBLE_SIDED) === 0) {
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+      return;
+    }
+    gl.disable(gl.CULL_FACE);
+  }
+
+  function renderDrawableMaskFbo(drawables, maskCount, masks) {
+    if (!ensureMaskFramebuffer(canvas.width, canvas.height)) return false;
+    // Unbind maskColorTex from TEXTURE1 before attaching it as the FBO target to avoid WebGL2 feedback loops.
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, maskFbo);
+    gl.viewport(0, 0, maskFboWidth, maskFboHeight);
+    gl.disable(gl.CULL_FACE);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform1i(uMaskModeLoc, MASK_MODE_NONE);
+    setNeutralColorUniforms();
+    // Accumulate union coverage in alpha so soft edges clip by texture alpha rather than polygon bounds.
+    gl.blendFuncSeparate(gl.ZERO, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.activeTexture(gl.TEXTURE0);
+    const limit = Math.min(maskCount, masks.length);
+    for (let maskSlot = 0; maskSlot < limit; maskSlot += 1) {
+      const maskIdx = masks[maskSlot];
+      const maskTexture = cubismTextures[drawables.textureIndices[maskIdx]];
+      const maskIndices = drawables.indices[maskIdx];
+      if (!maskTexture || !maskIndices) continue;
+      gl.bindTexture(gl.TEXTURE_2D, maskTexture);
+      bindDrawableGeometry(drawables, maskIdx);
+      gl.drawElements(gl.TRIANGLES, maskIndices.length, gl.UNSIGNED_SHORT, 0);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    return true;
+  }
+
+  function bindDrawableMaskState(drawables, idx) {
+    const maskCount = drawables.maskCounts ? drawables.maskCounts[idx] : 0;
+    const masks = drawables.masks ? drawables.masks[idx] : null;
+    const hasMasks = maskCount > 0 && masks && masks.length > 0;
+    if (!hasMasks || !renderDrawableMaskFbo(drawables, maskCount, masks)) {
+      gl.uniform1i(uMaskModeLoc, MASK_MODE_NONE);
+      return;
+    }
+    const constantFlags = drawables.constantFlags ? drawables.constantFlags[idx] : 0;
+    const isInvertedMask = (constantFlags & CUBISM_FLAG_INVERTED_MASK) !== 0;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, maskColorTex);
+    gl.uniform1i(uMaskModeLoc, isInvertedMask ? MASK_MODE_INVERTED : MASK_MODE_NORMAL);
+  }
+
+  function computeCubismProjection(canvasInfo, transform) {
+    const aspect = Math.max(MIN_CANVAS_ASPECT, canvas.width / Math.max(1, canvas.height));
+    const pixelsPerUnit = Math.max(MIN_TIME_DELTA_EPSILON, Number(canvasInfo.PixelsPerUnit) || 1);
+    const canvasWidth = Number(canvasInfo.CanvasWidth) || 0;
+    const canvasHeight = Number(canvasInfo.CanvasHeight) || 0;
+    const unitWidth = canvasWidth > 0 ? canvasWidth / pixelsPerUnit : DEFAULT_MODEL_UNIT_SIZE;
+    const unitHeight = canvasHeight > 0 ? canvasHeight / pixelsPerUnit : DEFAULT_MODEL_UNIT_SIZE;
+    const fitScale = CLIP_SPACE_SPAN / Math.max(unitWidth / aspect, unitHeight, MIN_TIME_DELTA_EPSILON);
+    const userScale = transform.scale || 1;
+    const scaleX = (fitScale * userScale) / aspect;
+    const scaleY = fitScale * userScale;
+    const originX = canvasWidth > 0
+      ? (typeof canvasInfo.CanvasOriginX === 'number' ? canvasInfo.CanvasOriginX : canvasWidth / HALF_DIVISOR)
+      : 0;
+    const originY = canvasHeight > 0
+      ? (typeof canvasInfo.CanvasOriginY === 'number' ? canvasInfo.CanvasOriginY : canvasHeight / HALF_DIVISOR)
+      : 0;
+    const centerOffsetX = canvasWidth > 0 ? ((canvasWidth / HALF_DIVISOR - originX) / pixelsPerUnit) * scaleX : 0;
+    const centerOffsetY = canvasHeight > 0 ? ((originY - canvasHeight / HALF_DIVISOR) / pixelsPerUnit) * scaleY : 0;
+    const offsetX = centerOffsetX + (transform.offsetX || 0) / Math.max(1, canvas.clientWidth);
+    const offsetY = centerOffsetY - (transform.offsetY || 0) / Math.max(1, canvas.clientHeight);
+    return { scaleX, scaleY, offsetX, offsetY };
   }
 
   function drawCubismFrame(timeSec) {
+    if (!shaderProgram) return;
     applyCubismParameters(timeSec);
     const drawables = cubismModel.drawables;
-    const count = drawables.count;
-    const order = [];
-    for (let i = 0; i < count; i += 1) order.push(i);
-    order.sort((a, b) => drawables.renderOrders[a] - drawables.renderOrders[b]);
+    const drawOrder = [];
+    for (let i = 0; i < drawables.count; i += 1) drawOrder.push(i);
+    drawOrder.sort((a, b) => drawables.renderOrders[a] - drawables.renderOrders[b]);
 
-    const transform = currentState.transform;
-    const aspect = Math.max(MIN_CANVAS_ASPECT, canvas.width / Math.max(1, canvas.height));
-    const canvasInfo = cubismModel.canvasinfo || {};
-    const ppu = Math.max(MIN_TIME_DELTA_EPSILON, Number(canvasInfo.PixelsPerUnit) || 1);
-    const rawW = Number(canvasInfo.CanvasWidth) || 0;
-    const rawH = Number(canvasInfo.CanvasHeight) || 0;
-    const unitW = rawW > 0 ? rawW / ppu : 2;
-    const unitH = rawH > 0 ? rawH / ppu : 2;
-    const fitScale = 2 / Math.max(unitW / aspect, unitH, MIN_TIME_DELTA_EPSILON);
-    const userScale = transform.scale || 1;
-    const sx = (fitScale * userScale) / aspect;
-    const sy = fitScale * userScale;
-    const originX = rawW > 0 ? (typeof canvasInfo.CanvasOriginX === 'number' ? canvasInfo.CanvasOriginX : rawW / 2) : 0;
-    const originY = rawH > 0 ? (typeof canvasInfo.CanvasOriginY === 'number' ? canvasInfo.CanvasOriginY : rawH / 2) : 0;
-    const centerOx = rawW > 0 ? ((rawW / 2 - originX) / ppu) * sx : 0;
-    const centerOy = rawH > 0 ? ((originY - rawH / 2) / ppu) * sy : 0;
-    const ox = centerOx + (transform.offsetX || 0) / Math.max(1, canvas.clientWidth);
-    const oy = centerOy - (transform.offsetY || 0) / Math.max(1, canvas.clientHeight);
+    const projection = computeCubismProjection(cubismModel.canvasinfo || {}, currentState.transform);
+    beginRenderPass(projection.scaleX, projection.scaleY, projection.offsetX, projection.offsetY);
 
-    gl.useProgram(shaderProgram);
-    gl.uniform2f(uScaleLoc, sx, sy);
-    gl.uniform2f(uOffsetLoc, ox, oy);
-    gl.uniform1i(uTexLoc, 0);
-    gl.enable(gl.BLEND);
+    for (const idx of drawOrder) {
+      if (!isDrawableVisible(drawables, idx)) continue;
+      const texture = cubismTextures[drawables.textureIndices[idx]];
+      const indices = drawables.indices[idx];
+      if (!texture || !indices) continue;
 
-    for (const idx of order) {
-      const opacity = drawables.opacities[idx];
-      if (opacity <= MIN_OPACITY_THRESHOLD) continue;
-      const tex = cubismTextures[drawables.textureIndices[idx]];
-      if (!tex) continue;
-
-      const maskCount = drawables.maskCounts ? drawables.maskCounts[idx] : 0;
-      const masks = drawables.masks ? drawables.masks[idx] : null;
-      const hasMasks = maskCount > 0 && masks && masks.length > 0;
-      if (hasMasks) {
-        applyDrawableStencilMasks(drawables, idx, maskCount, masks);
-      }
-
+      bindDrawableMaskState(drawables, idx);
+      applyDrawableFaceCulling(drawables, idx);
       applyDrawableBlendMode(drawables.constantFlags ? drawables.constantFlags[idx] : 0);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.uniform1f(uOpacityLoc, opacity);
-      const colorOffset = idx * 4;
-      bindDrawableColorUniform(uMultiplyColorLoc, drawables.multiplyColors, colorOffset, 1, 1, 1, 1);
-      bindDrawableColorUniform(uScreenColorLoc, drawables.screenColors, colorOffset, 0, 0, 0, 1);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniform1f(uOpacityLoc, drawables.opacities[idx]);
+      const colorOffset = idx * RGBA_COMPONENTS;
+      bindDrawableColorUniform(uMultiplyColorLoc, drawables.multiplyColors, colorOffset, DEFAULT_MULTIPLY_COLOR);
+      bindDrawableColorUniform(uScreenColorLoc, drawables.screenColors, colorOffset, DEFAULT_SCREEN_COLOR);
 
       bindDrawableGeometry(drawables, idx);
-      gl.drawElements(gl.TRIANGLES, drawables.indices[idx].length, gl.UNSIGNED_SHORT, 0);
-
-      if (hasMasks) {
-        gl.disable(gl.STENCIL_TEST);
-      }
+      gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
     }
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.disable(gl.CULL_FACE);
+    gl.uniform1i(uMaskModeLoc, MASK_MODE_NONE);
   }
 
   function drawPreviewQuadFrame(timeSec) {
-    if (!previewTexture || !currentState) return;
+    if (!shaderProgram || !previewTexture || !currentState) return;
     const transform = currentState.transform;
     const canvasAspect = canvas.width / Math.max(1, canvas.height);
     const breathScale = 1 + PREVIEW_BREATH_AMPLITUDE * Math.sin(timeSec * PREVIEW_BREATH_FREQ);
     const mouthPulse = 1 + (currentState.mouthOpenY || 0) * PREVIEW_MOUTH_PULSE_GAIN;
     const baseScale = (transform.scale || 1) * PREVIEW_BASE_SCALE_RATIO * breathScale * mouthPulse;
-    const sx = (previewAspect >= canvasAspect ? baseScale : baseScale * (previewAspect / canvasAspect));
-    const sy = (previewAspect >= canvasAspect ? baseScale * (canvasAspect / previewAspect) : baseScale);
+    const scaleX = previewAspect >= canvasAspect ? baseScale : baseScale * (previewAspect / canvasAspect);
+    const scaleY = previewAspect >= canvasAspect ? baseScale * (canvasAspect / previewAspect) : baseScale;
     const swayX = Math.sin(timeSec * PREVIEW_SWAY_FREQ) * PREVIEW_SWAY_AMPLITUDE
       + (currentState.stage.windX || 0) * PREVIEW_WIND_GAIN;
-    const ox = ((transform.offsetX || 0) / Math.max(1, canvas.clientWidth)) + swayX;
-    const oy = -(transform.offsetY || 0) / Math.max(1, canvas.clientHeight);
+    const offsetX = ((transform.offsetX || 0) / Math.max(1, canvas.clientWidth)) + swayX;
+    const offsetY = -(transform.offsetY || 0) / Math.max(1, canvas.clientHeight);
 
-    const verts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
-    const uvs = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
-    const indices = new Uint16Array([0, 1, 2, 2, 1, 3]);
-
-    gl.useProgram(shaderProgram);
-    gl.uniform2f(uScaleLoc, sx, sy);
-    gl.uniform2f(uOffsetLoc, ox, oy);
-    gl.uniform1f(uOpacityLoc, 1.0);
-    gl.uniform4f(uMultiplyColorLoc, 1, 1, 1, 1);
-    gl.uniform4f(uScreenColorLoc, 0, 0, 0, 1);
-    gl.uniform1i(uTexLoc, 0);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    beginRenderPass(scaleX, scaleY, offsetX, offsetY);
+    setNeutralColorUniforms();
+    gl.disable(gl.CULL_FACE);
+    applyPremultipliedAlphaBlend();
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, previewTexture);
 
-    bindVertexBuffers(verts, uvs, indices, gl.STATIC_DRAW);
-    gl.drawElements(gl.TRIANGLES, QUAD_INDEX_COUNT, gl.UNSIGNED_SHORT, 0);
+    bindVertexBuffers(PREVIEW_QUAD_VERTICES, PREVIEW_QUAD_UVS, PREVIEW_QUAD_INDICES, gl.STATIC_DRAW);
+    gl.drawElements(gl.TRIANGLES, PREVIEW_QUAD_INDICES.length, gl.UNSIGNED_SHORT, 0);
   }
 
-  function renderLoop(nowMs) {
+  function renderAnimationFrame(nowMs) {
     resizeCanvas();
     if (gl) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       if (cubismModel && cubismTextures.length > 0) {
@@ -1112,7 +1347,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       subtitleEl.classList.remove('visible');
     }
 
-    requestAnimationFrame(renderLoop);
+    requestAnimationFrame(renderAnimationFrame);
   }
 
   function handlePushMessage(frame) {
@@ -1169,7 +1404,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
 
   async function probeAuthOnClose() {
     try {
-      const response = await fetch(withToken('/snapshot'));
+      const response = await fetch(appendAuthToken('/snapshot'));
       if (response.status === HTTP_STATUS_UNAUTHORIZED || response.status === HTTP_STATUS_FORBIDDEN) {
         isRevoked = true;
         backendBadge.textContent = BACKEND_AUTH_REVOKED;
@@ -1236,7 +1471,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         MIN_ZOOM_SCALE,
         Math.min(MAX_ZOOM_SCALE, baseScale * (event.deltaY < 0 ? ZOOM_IN_FACTOR : ZOOM_OUT_FACTOR)),
       );
-      const nextTransform = { ...currentState.transform, scale: Number(nextScale.toFixed(3)) };
+      const nextTransform = { ...currentState.transform, scale: Number(nextScale.toFixed(SCALE_DECIMAL_PLACES)) };
       currentState = { ...currentState, transform: nextTransform };
       sendWsJson({ type: 'stage.changed', transform: nextTransform });
     }, { passive: false });
@@ -1253,6 +1488,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       loadedModelKey = '';
       cubismTextures = [];
       previewTexture = null;
+      shaderProgram = null;
+      resetShaderLocations();
+      resetMaskFramebufferRefs();
       releaseCubismPair(cubismModel, cubismMoc);
       cubismModel = null;
       cubismMoc = null;
@@ -1266,9 +1504,10 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   initWebgl();
   bindWebglContextEvents();
   bindInteractiveTransform();
-  requestAnimationFrame(renderLoop);
+  requestAnimationFrame(renderAnimationFrame);
   window.addEventListener('beforeunload', () => {
     clearModelRetryTimer();
+    releaseMaskFramebuffer();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (ws) ws.close();
   });
