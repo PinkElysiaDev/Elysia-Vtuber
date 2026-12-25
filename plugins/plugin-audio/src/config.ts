@@ -88,6 +88,7 @@ const HTTP_PROTOCOL = 'http:'
 const HTTPS_PROTOCOL = 'https:'
 const FILE_PROTOCOL = 'file:'
 const LOCALHOST_HOSTNAME = 'localhost'
+const WINDOWS_PLATFORM = 'win32'
 const NULL_BYTE_CHAR = '\0'
 const ENCODED_NULL_BYTE_PATTERN = /%00/i
 const MANAGED_EXECUTABLE_REQUIRED_ERROR = '托管启动模式需要填写原生音频程序路径（executablePath）'
@@ -455,6 +456,8 @@ export interface AudioEndedEvent {
   readonly reason: AudioEndedReason
   /** Optional executor-assigned monotonic playback identifier correlating `play` and `ended`. */
   readonly playbackId?: number
+  /** Optional monotonic executor session generation incremented across executor restarts/reconnects. */
+  readonly executorGeneration?: number
   /** Optional diagnostic error string when `reason === 'error'`. */
   readonly error?: string
 }
@@ -671,7 +674,7 @@ export function resolveAllowedFileRoots(
     const trimmed = entry.trim()
     if (trimmed.length === 0) continue
     const absoluteDir = path.resolve(normalizedBase, trimmed)
-    const dedupKey = process.platform === 'win32' ? absoluteDir.toLowerCase() : absoluteDir
+    const dedupKey = process.platform === WINDOWS_PLATFORM ? absoluteDir.toLowerCase() : absoluteDir
     if (seenKeys.has(dedupKey)) continue
     seenKeys.add(dedupKey)
     resolvedList.push(absoluteDir)
@@ -701,7 +704,7 @@ async function resolveCanonicalPath(targetPath: string): Promise<string> {
   }
 }
 
-async function isFilePathWithinAllowedRoots(
+async function resolveAllowedFileContainment(
   candidatePath: string,
   allowedRoots: readonly string[],
 ): Promise<{ readonly isAllowed: boolean; readonly canonicalPath: string }> {
@@ -744,7 +747,7 @@ async function validateFileSourceUrl(
     })
   }
 
-  const containment = await isFilePathWithinAllowedRoots(filePath, allowedRoots)
+  const containment = await resolveAllowedFileContainment(filePath, allowedRoots)
   if (!containment.isAllowed) {
     throw createAudioError({
       code: AudioErrorCode.PATH_FORBIDDEN,

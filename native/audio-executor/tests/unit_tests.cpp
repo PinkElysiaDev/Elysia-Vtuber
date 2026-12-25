@@ -16,6 +16,7 @@
 #include "elysia/common/timing_safe.hpp"
 #include "elysia/common/ws_server.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,8 +62,17 @@ constexpr std::size_t WAV_RIFF_PREFIX_BYTES = 8;
 constexpr std::uint32_t WAV_FMT_CHUNK_BYTES = 16;
 constexpr std::uint16_t WAV_PCM_FORMAT = 1;
 constexpr std::uint16_t WAV_MONO_CHANNELS = 1;
+constexpr std::uint16_t WAV_STEREO_CHANNELS = 2;
 constexpr std::uint16_t WAV_PCM16_FRAME_BYTES = 2;
+constexpr std::uint16_t WAV_STEREO_PCM16_FRAME_BYTES = 4;
 constexpr std::uint16_t WAV_BITS_PER_SAMPLE = 16;
+constexpr std::uint64_t MILLIS_PER_SECOND = 1000;
+constexpr std::size_t LONG_WAV_DURATION_SEC = 360;
+constexpr std::size_t LONG_WAV_ZERO_CHUNK_BYTES = 64 * 1024;
+constexpr std::uint64_t LONG_WAV_EXPECTED_DURATION_MS = LONG_WAV_DURATION_SEC * MILLIS_PER_SECOND;
+constexpr std::array<char, 4> FAKE_MP3_ID3_HEADER{'I', 'D', '3', 0x04};
+constexpr std::array<char, 12> FAKE_RIFF_WAVE_HEADER{
+    'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
 constexpr std::size_t TEST_MIX_BLOCK_FRAMES = 960;
 constexpr float EXPECTED_SINE_RMS_MIN = 0.30f;
 constexpr float EXPECTED_SINE_RMS_MAX = 0.40f;
@@ -97,23 +108,34 @@ void appendUint32Le(std::vector<std::uint8_t>& out, std::uint32_t value) {
   out.push_back(static_cast<std::uint8_t>((value >> SHIFT_24) & BYTE_MASK));
 }
 
+std::vector<std::uint8_t> buildPcm16WavHeader(std::uint16_t channelCount,
+                                              std::uint32_t sampleRateHz,
+                                              std::uint32_t dataBytes) {
+  const auto frameBytes = static_cast<std::uint16_t>(WAV_PCM16_FRAME_BYTES * channelCount);
+  std::vector<std::uint8_t> header;
+  header.reserve(WAV_HEADER_BYTES);
+
+  header.insert(header.end(), {'R', 'I', 'F', 'F'});
+  appendUint32Le(header,
+                 static_cast<std::uint32_t>(WAV_HEADER_BYTES - WAV_RIFF_PREFIX_BYTES + dataBytes));
+  header.insert(header.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  appendUint32Le(header, WAV_FMT_CHUNK_BYTES);
+  appendUint16Le(header, WAV_PCM_FORMAT);
+  appendUint16Le(header, channelCount);
+  appendUint32Le(header, sampleRateHz);
+  appendUint32Le(header, sampleRateHz * frameBytes);
+  appendUint16Le(header, frameBytes);
+  appendUint16Le(header, WAV_BITS_PER_SAMPLE);
+  header.insert(header.end(), {'d', 'a', 't', 'a'});
+  appendUint32Le(header, dataBytes);
+  return header;
+}
+
 std::vector<std::uint8_t> synthesizeMonoSineWav(std::size_t frameCount, float amplitude) {
   const auto dataBytes = static_cast<std::uint32_t>(frameCount * sizeof(std::int16_t));
-  std::vector<std::uint8_t> wav;
+  std::vector<std::uint8_t> wav =
+      buildPcm16WavHeader(WAV_MONO_CHANNELS, TEST_WAV_SAMPLE_RATE, dataBytes);
   wav.reserve(WAV_HEADER_BYTES + dataBytes);
-
-  wav.insert(wav.end(), {'R', 'I', 'F', 'F'});
-  appendUint32Le(wav, static_cast<std::uint32_t>(WAV_HEADER_BYTES - WAV_RIFF_PREFIX_BYTES + dataBytes));
-  wav.insert(wav.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
-  appendUint32Le(wav, WAV_FMT_CHUNK_BYTES);
-  appendUint16Le(wav, WAV_PCM_FORMAT);
-  appendUint16Le(wav, WAV_MONO_CHANNELS);
-  appendUint32Le(wav, TEST_WAV_SAMPLE_RATE);
-  appendUint32Le(wav, TEST_WAV_SAMPLE_RATE * WAV_PCM16_FRAME_BYTES);
-  appendUint16Le(wav, WAV_PCM16_FRAME_BYTES);
-  appendUint16Le(wav, WAV_BITS_PER_SAMPLE);
-  wav.insert(wav.end(), {'d', 'a', 't', 'a'});
-  appendUint32Le(wav, dataBytes);
 
   for (std::size_t idx = 0; idx < frameCount; ++idx) {
     const double phase = (2.0 * PI_DOUBLE * TEST_TONE_HZ * static_cast<double>(idx)) /
@@ -125,9 +147,9 @@ std::vector<std::uint8_t> synthesizeMonoSineWav(std::size_t frameCount, float am
   return wav;
 }
 
-std::uint8_t computeFlacCrc8(const std::vector<std::uint8_t>& data) {
+std::uint8_t computeFlacCrc8(const std::vector<std::uint8_t>& bytes) {
   std::uint8_t crc = 0;
-  for (std::uint8_t byte : data) {
+  for (std::uint8_t byte : bytes) {
     crc ^= byte;
     for (int bit = 0; bit < 8; ++bit) {
       crc = (crc & 0x80U) != 0 ? static_cast<std::uint8_t>((crc << 1U) ^ 0x07U)
@@ -137,9 +159,9 @@ std::uint8_t computeFlacCrc8(const std::vector<std::uint8_t>& data) {
   return crc;
 }
 
-std::uint16_t computeFlacCrc16(const std::vector<std::uint8_t>& data) {
+std::uint16_t computeFlacCrc16(const std::vector<std::uint8_t>& bytes) {
   std::uint16_t crc = 0;
-  for (std::uint8_t byte : data) {
+  for (std::uint8_t byte : bytes) {
     crc ^= static_cast<std::uint16_t>(static_cast<std::uint16_t>(byte) << 8U);
     for (int bit = 0; bit < 8; ++bit) {
       crc = (crc & 0x8000U) != 0 ? static_cast<std::uint16_t>((crc << 1U) ^ 0x8005U)
@@ -245,9 +267,9 @@ struct WaveformStats {
 WaveformStats measureWaveform(const elysia::audio::DecodedAudioBuffer& audio) {
   double sumSq = 0.0;
   float peak = 0.0f;
-  for (float s : audio.stereoSamples) {
-    sumSq += static_cast<double>(s) * s;
-    peak = std::max(peak, std::abs(s));
+  for (float sample : audio.stereoSamples) {
+    sumSq += static_cast<double>(sample) * sample;
+    peak = std::max(peak, std::abs(sample));
   }
   const float rms = audio.stereoSamples.empty()
                         ? 0.0f
@@ -322,11 +344,11 @@ void testPathGuardTraversalAndPrefixSpoofing() {
   };
 
   const std::vector<std::filesystem::path> roots{allowedDir};
-  const auto allowedRes = elysia::common::resolveControlledFileUrl(toFileUrl(safeFile), roots);
-  assertCondition(allowedRes.hasResolvedPath(), "Controlled file:// inside root allowed");
+  const auto allowedResult = elysia::common::resolveControlledFileUrl(toFileUrl(safeFile), roots);
+  assertCondition(allowedResult.hasResolvedPath(), "Controlled file:// inside root allowed");
 
-  const auto spoofRes = elysia::common::resolveControlledFileUrl(toFileUrl(evilFile), roots);
-  assertCondition(!spoofRes.hasResolvedPath(), "Prefix-spoof sibling directory rejected");
+  const auto spoofResult = elysia::common::resolveControlledFileUrl(toFileUrl(evilFile), roots);
+  assertCondition(!spoofResult.hasResolvedPath(), "Prefix-spoof sibling directory rejected");
 
   const std::string traversalUrl = toFileUrl(allowedDir) + "/../music-evil/secret.wav";
   assertCondition(!elysia::common::resolveControlledFileUrl(traversalUrl, roots).hasResolvedPath(),
@@ -438,22 +460,23 @@ void testMultiFormatDecodersAndMalformedInputs() {
         std::lrint(std::sin(phase) * TEST_TONE_AMPLITUDE * INT16_SCALE_FLOAT));
     appendUint16Le(pcmBytes, static_cast<std::uint16_t>(sample));
   }
-  const auto pcmRes = elysia::audio::decodeAudioPayload(pcmBytes, "pcm", 24000, 1);
-  assertCondition(pcmRes.hasAudio() && pcmRes.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
-                      pcmRes.audio->getFrameCount() == 480 &&
-                      measureWaveform(*pcmRes.audio).rms > 0.2f,
+  const auto pcmResult = elysia::audio::decodeAudioPayload(pcmBytes, "pcm", 24000, 1);
+  assertCondition(pcmResult.hasAudio() &&
+                      pcmResult.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
+                      pcmResult.audio->getFrameCount() == 480 &&
+                      measureWaveform(*pcmResult.audio).rms > 0.2f,
                   "Raw PCM16 24kHz mono resamples to 48kHz stereo with non-zero energy");
 
 #ifdef ELYSIA_HAS_MINIAUDIO
   // 2. FLAC (24 kHz mono -> auto-resampled to 48 kHz stereo)
   const auto flacBytes = synthesizeMonoSineFlac24k();
-  const auto flacRes = elysia::audio::decodeAudioPayload(flacBytes, "flac", 48000, 2);
-  assertCondition(flacRes.hasAudio(), "FLAC memory decode succeeds");
-  if (flacRes.hasAudio()) {
-    const auto stats = measureWaveform(*flacRes.audio);
-    assertCondition(flacRes.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
-                        flacRes.audio->getFrameCount() == 512 &&
-                        flacRes.audio->stereoSamples.size() == 512 * elysia::audio::MIX_CHANNEL_COUNT &&
+  const auto flacResult = elysia::audio::decodeAudioPayload(flacBytes, "flac", 48000, 2);
+  assertCondition(flacResult.hasAudio(), "FLAC memory decode succeeds");
+  if (flacResult.hasAudio()) {
+    const auto stats = measureWaveform(*flacResult.audio);
+    assertCondition(flacResult.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
+                        flacResult.audio->getFrameCount() == 512 &&
+                        flacResult.audio->stereoSamples.size() == 512 * elysia::audio::MIX_CHANNEL_COUNT &&
                         stats.rms > 0.25f && stats.peak > 0.40f,
                     "FLAC decoded to 48kHz stereo with expected sine amplitude");
   }
@@ -463,13 +486,13 @@ void testMultiFormatDecodersAndMalformedInputs() {
 
   // 3. MP3 (MPEG-1 Layer III 48 kHz mono -> 48 kHz stereo)
   const auto mp3Bytes = synthesizeValidTestMp3();
-  const auto mp3Res = elysia::audio::decodeAudioPayload(mp3Bytes, "mp3", 48000, 2);
-  assertCondition(mp3Res.hasAudio(), "MP3 memory decode succeeds");
-  if (mp3Res.hasAudio()) {
-    const auto stats = measureWaveform(*mp3Res.audio);
-    assertCondition(mp3Res.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
-                        mp3Res.audio->getFrameCount() == 4608 &&
-                        mp3Res.audio->stereoSamples.size() == 4608 * elysia::audio::MIX_CHANNEL_COUNT &&
+  const auto mp3Result = elysia::audio::decodeAudioPayload(mp3Bytes, "mp3", 48000, 2);
+  assertCondition(mp3Result.hasAudio(), "MP3 memory decode succeeds");
+  if (mp3Result.hasAudio()) {
+    const auto stats = measureWaveform(*mp3Result.audio);
+    assertCondition(mp3Result.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
+                        mp3Result.audio->getFrameCount() == 4608 &&
+                        mp3Result.audio->stereoSamples.size() == 4608 * elysia::audio::MIX_CHANNEL_COUNT &&
                         stats.rms > 0.05f && stats.peak > 0.10f,
                     "MP3 decoded to 48kHz stereo with non-zero waveform");
   }
@@ -478,13 +501,13 @@ void testMultiFormatDecodersAndMalformedInputs() {
                   "MP3 auto-detect decode succeeds");
 
   // 4. OGG Vorbis (via stb_vorbis)
-  const auto oggRes = elysia::audio::decodeAudioPayload(VALID_TEST_OGG_VORBIS, "ogg", 48000, 2);
-  assertCondition(oggRes.hasAudio(), "OGG Vorbis memory decode succeeds");
-  if (oggRes.hasAudio()) {
-    const auto stats = measureWaveform(*oggRes.audio);
-    assertCondition(oggRes.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
-                        oggRes.audio->getFrameCount() == 640 &&
-                        oggRes.audio->stereoSamples.size() == 640 * elysia::audio::MIX_CHANNEL_COUNT &&
+  const auto oggResult = elysia::audio::decodeAudioPayload(VALID_TEST_OGG_VORBIS, "ogg", 48000, 2);
+  assertCondition(oggResult.hasAudio(), "OGG Vorbis memory decode succeeds");
+  if (oggResult.hasAudio()) {
+    const auto stats = measureWaveform(*oggResult.audio);
+    assertCondition(oggResult.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
+                        oggResult.audio->getFrameCount() == 640 &&
+                        oggResult.audio->stereoSamples.size() == 640 * elysia::audio::MIX_CHANNEL_COUNT &&
                         stats.rms > 0.05f && stats.peak > 0.10f,
                     "OGG Vorbis decoded to 48kHz stereo with non-zero waveform");
   }
@@ -689,22 +712,22 @@ void testWsServerConcurrencyLimitAndIdleTimeout() {
 
     std::vector<TestSocket> sockets;
     sockets.reserve(elysia::common::MAX_CONCURRENT_CLIENTS);
-    bool allAccepted = true;
+    bool isAllAccepted = true;
     for (std::size_t idx = 0; idx < elysia::common::MAX_CONCURRENT_CLIENTS; ++idx) {
       const TestSocket sock = connectLoopbackSocket(port);
       if (sock == INVALID_TEST_SOCKET) {
-        allAccepted = false;
+        isAllAccepted = false;
         break;
       }
       const std::string reply = performRawWsUpgrade(sock, TEST_TOKEN);
       if (reply.find("HTTP/1.1 101 ") != 0) {
-        allAccepted = false;
+        isAllAccepted = false;
         closeTestSocket(sock);
         break;
       }
       sockets.push_back(sock);
     }
-    assertCondition(allAccepted && sockets.size() == elysia::common::MAX_CONCURRENT_CLIENTS,
+    assertCondition(isAllAccepted && sockets.size() == elysia::common::MAX_CONCURRENT_CLIENTS,
                     "WsServer accepts up to MAX_CONCURRENT_CLIENTS (16) connections");
 
     for (int waitIdx = 0;
@@ -918,10 +941,10 @@ bool synthesizeRealAacM4aWithMediaFoundation(const std::filesystem::path& output
     for (std::size_t idx = 0; idx < AAC_TEST_FRAMES; ++idx) {
       const double phase = (2.0 * PI_DOUBLE * TEST_TONE_HZ * static_cast<double>(idx)) /
                            static_cast<double>(TEST_WAV_SAMPLE_RATE);
-      const auto val = static_cast<std::int16_t>(
+      const auto sampleValue = static_cast<std::int16_t>(
           std::lrint(std::sin(phase) * TEST_TONE_AMPLITUDE * INT16_SCALE_FLOAT));
-      pcmOut[idx * 2] = val;
-      pcmOut[(idx * 2) + 1] = val;
+      pcmOut[idx * 2] = sampleValue;
+      pcmOut[(idx * 2) + 1] = sampleValue;
     }
     mediaBuffer->Unlock();
     mediaBuffer->SetCurrentLength(pcmByteLength);
@@ -973,9 +996,9 @@ void testOsAacM4aAndDashM4sDecoding() {
   const auto m4sPath = tempDir / "bilibili_dash_audio.m4s";
   const auto chineseM4sPath = tempDir / std::filesystem::path(u8"B站音频测试.m4s");
 
-  const bool encoded = synthesizeRealAacM4aWithMediaFoundation(m4aPath);
-  assertCondition(encoded, "Windows Media Foundation encodes synthetic AAC-LC .m4a test fixture");
-  if (encoded) {
+  const bool isEncoded = synthesizeRealAacM4aWithMediaFoundation(m4aPath);
+  assertCondition(isEncoded, "Windows Media Foundation encodes synthetic AAC-LC .m4a test fixture");
+  if (isEncoded) {
     std::filesystem::copy_file(m4aPath, m4sPath, std::filesystem::copy_options::overwrite_existing,
                                ec);
     std::filesystem::copy_file(m4aPath, chineseM4sPath,
@@ -1023,6 +1046,83 @@ void testOsAacM4aAndDashM4sDecoding() {
 #endif
 }
 
+void writeSilentStereoWavFile(const std::filesystem::path& filePath, std::size_t durationSeconds) {
+  const std::uint64_t totalFrames =
+      static_cast<std::uint64_t>(TEST_WAV_SAMPLE_RATE) * durationSeconds;
+  const std::uint64_t totalDataBytes = totalFrames * WAV_STEREO_PCM16_FRAME_BYTES;
+  const std::vector<std::uint8_t> header = buildPcm16WavHeader(
+      WAV_STEREO_CHANNELS, TEST_WAV_SAMPLE_RATE, static_cast<std::uint32_t>(totalDataBytes));
+
+  std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+
+  const std::vector<char> zeroChunk(LONG_WAV_ZERO_CHUNK_BYTES, 0);
+  std::uint64_t remaining = totalDataBytes;
+  while (remaining > 0) {
+    const std::size_t chunkBytes =
+        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, zeroChunk.size()));
+    out.write(zeroChunk.data(), static_cast<std::streamsize>(chunkBytes));
+    remaining -= chunkBytes;
+  }
+}
+
+bool createOversizedHeaderFile(const std::filesystem::path& filePath,
+                               std::span<const char> headerBytes,
+                               std::uintmax_t targetSize) {
+  {
+    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    out.write(headerBytes.data(), static_cast<std::streamsize>(headerBytes.size()));
+    if (!out) {
+      return false;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::resize_file(filePath, targetSize, ec);
+  return !ec;
+}
+
+void testLargeWavFileSizeGate() {
+  const auto tempDir = std::filesystem::temp_directory_path() / "elysia_large_wav_gate_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tempDir, ec);
+  std::filesystem::create_directories(tempDir, ec);
+
+  const auto longWavPath = tempDir / "track_360s.wav";
+  writeSilentStereoWavFile(longWavPath, LONG_WAV_DURATION_SEC);
+  const std::uintmax_t longWavSize = std::filesystem::file_size(longWavPath, ec);
+  assertCondition(!ec && longWavSize > elysia::audio::MAX_AUDIO_FILE_BYTES &&
+                      longWavSize <= elysia::audio::MAX_UNCOMPRESSED_AUDIO_FILE_BYTES,
+                  "Synthetic 360s stereo PCM16 WAV exceeds 64 MiB and fits within 256 MiB");
+
+  const auto longWavDecoded = elysia::audio::decodeAudioFile(longWavPath, "", TEST_WAV_SAMPLE_RATE,
+                                                             WAV_STEREO_CHANNELS);
+  assertCondition(longWavDecoded.hasAudio() &&
+                      longWavDecoded.audio->durationMs == LONG_WAV_EXPECTED_DURATION_MS,
+                  "decodeAudioFile decodes 360s (>64 MiB) PCM16 WAV cleanly");
+
+  const auto compressedPath = tempDir / "oversized_compressed.mp3";
+  assertCondition(createOversizedHeaderFile(compressedPath, FAKE_MP3_ID3_HEADER,
+                                            elysia::audio::MAX_AUDIO_FILE_BYTES + 1),
+                  "Resize synthetic >64 MiB .mp3 file");
+  const auto compressedResult = elysia::audio::decodeAudioFile(
+      compressedPath, "", TEST_WAV_SAMPLE_RATE, WAV_STEREO_CHANNELS);
+  assertCondition(!compressedResult.hasAudio() &&
+                      compressedResult.errorMessage.find("64 MiB") != std::string::npos,
+                  "decodeAudioFile still rejects >64 MiB compressed .mp3 files");
+
+  const auto oversizedWavPath = tempDir / "oversized_256mib.wav";
+  assertCondition(createOversizedHeaderFile(oversizedWavPath, FAKE_RIFF_WAVE_HEADER,
+                                            elysia::audio::MAX_UNCOMPRESSED_AUDIO_FILE_BYTES + 1),
+                  "Resize synthetic >256 MiB .wav file");
+  const auto oversizedWavResult = elysia::audio::decodeAudioFile(
+      oversizedWavPath, "", TEST_WAV_SAMPLE_RATE, WAV_STEREO_CHANNELS);
+  assertCondition(!oversizedWavResult.hasAudio() &&
+                      oversizedWavResult.errorMessage.find("256 MiB") != std::string::npos,
+                  "decodeAudioFile rejects >256 MiB uncompressed .wav files");
+
+  std::filesystem::remove_all(tempDir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1033,6 +1133,7 @@ int main() {
   testThreadSafeQueue();
   testCliOptionParsing();
   testMultiFormatDecodersAndMalformedInputs();
+  testLargeWavFileSizeGate();
   testAudioBackendsAndNullAudio();
   testWsServerConcurrencyLimitAndIdleTimeout();
   testHelloDriverStatusAndMonotonicPlaybackIds();

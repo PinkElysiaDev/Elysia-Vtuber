@@ -17,8 +17,12 @@ inline constexpr std::uint32_t MIX_SAMPLE_RATE_HZ = 48000;
 /** Internal canonical mixing channel count (stereo interleaved L/R). */
 inline constexpr std::uint16_t MIX_CHANNEL_COUNT = 2;
 
-/** Maximum local audio file size permitted for reading (64 MiB). */
+/** Maximum local compressed audio file size permitted for reading (64 MiB). */
 inline constexpr std::size_t MAX_AUDIO_FILE_BYTES = 64 * 1024 * 1024;
+
+/** Maximum local uncompressed WAV/PCM audio file size permitted for reading (256 MiB). */
+inline constexpr std::uintmax_t MAX_UNCOMPRESSED_AUDIO_FILE_BYTES =
+    256ULL * 1024ULL * 1024ULL;
 
 /** Maximum decoded playback frames permitted per track (1 hour at 48 kHz). */
 inline constexpr std::size_t MAX_DECODED_TRACK_FRAMES =
@@ -81,7 +85,8 @@ AudioDecodeResult decodeAudioPayload(std::span<const std::uint8_t> payloadBytes,
 
 /**
  * Decodes a validated regular audio file (.wav/.mp3/.flac/.ogg/.pcm) while enforcing
- * MAX_AUDIO_FILE_BYTES and MAX_DECODED_TRACK_FRAMES bounds.
+ * MAX_UNCOMPRESSED_AUDIO_FILE_BYTES for uncompressed WAV/PCM files, MAX_AUDIO_FILE_BYTES
+ * for compressed formats, and MAX_DECODED_TRACK_FRAMES bounds.
  *
  * @param validatedPath Canonical regular file path already validated by path_guard.
  * @param formatHint Optional format override ("wav", "mp3", "flac", "ogg", "pcm", or empty).
@@ -95,13 +100,15 @@ AudioDecodeResult decodeAudioFile(const std::filesystem::path& validatedPath,
                                   std::uint16_t pcmChannels);
 
 /**
- * Reads raw bytes from a validated regular file while enforcing MAX_AUDIO_FILE_BYTES.
+ * Reads raw bytes from a validated regular file while enforcing a bounded byte ceiling.
  *
  * @param validatedPath Canonical regular file path.
  * @param errorOut Populated on I/O or size limit failure.
+ * @param maxBytes Maximum permitted file size in bytes (defaults to MAX_AUDIO_FILE_BYTES).
  * @return File contents on success, or std::nullopt on failure.
  */
 std::optional<std::vector<std::uint8_t>> readBoundedAudioFile(
-    const std::filesystem::path& validatedPath, std::string& errorOut);
+    const std::filesystem::path& validatedPath, std::string& errorOut,
+    std::uintmax_t maxBytes = MAX_AUDIO_FILE_BYTES);
 
 }  // namespace elysia::audio

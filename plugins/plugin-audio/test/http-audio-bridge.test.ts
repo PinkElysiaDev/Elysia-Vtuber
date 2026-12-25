@@ -500,6 +500,7 @@ describe('HttpAudioBridge DNS-pinning SSRF guard and AudioService HTTP(S) -> fil
       channel: AudioChannel.MUSIC,
       url: mp3HttpUrl,
       reason: AudioEndedReason.COMPLETED,
+      executorGeneration: 1,
     })
 
     // 3. Play WAV from local HTTP server -> audio.stop() cleans up the temporary file immediately.

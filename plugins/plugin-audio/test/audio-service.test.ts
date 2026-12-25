@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import os from 'node:os'
@@ -56,7 +56,11 @@ import {
 } from '../src/index.ts'
 
 const SECRET_TOKEN_VALUE = 'secret-managed-executor-token-42'
+const HTTP_STATUS_OK = 200
 const HTTP_STATUS_UNAUTHORIZED = 401
+const HTTP_STATUS_NOT_FOUND = 404
+const WAV_FORMAT = 'wav' as const
+const OPUS_FORMAT = 'opus' as const
 const TEST_MUSIC_VOLUME = 70
 const TEST_FULL_MUSIC_VOLUME = 100
 const TEST_VOICE_VOLUME = 100
@@ -68,6 +72,9 @@ const TEST_DUCKED_UPDATED_VOLUME = 15
 const TEST_RELEASE_DELAY_MS = 60
 const TEST_RACE_RELEASE_DELAY_MS = 40
 const TEST_EARLY_ENDED_RPC_DELAY_MS = 35
+const TEST_STALE_EVENT_SETTLE_MS = 30
+const TEST_LATE_STOP_SETTLE_MS = 40
+const TEST_MID_RPC_ERROR_DELAY_MS = 25
 const TEST_SEEK_POSITION_MS = 12_500
 const TEST_PROGRESS_DELTA_MS = 1_000
 const TEST_DURATION_MS = 180_000
@@ -332,16 +339,38 @@ async function createTestWorkspaceWithConfig(
 }
 
 async function waitUntil(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   timeoutMs: number = DEFAULT_WAIT_TIMEOUT_MS,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() > deadline) {
       throw new Error(`Condition did not become true within ${String(timeoutMs)}ms`)
     }
     await new Promise((resolveTick) => setTimeout(resolveTick, WAIT_POLL_INTERVAL_MS))
   }
+}
+
+function getMusicVolumeUpdates(
+  calls: readonly RecordedExecutorCall[],
+  fromIndex = 0,
+): readonly unknown[] {
+  return calls
+    .slice(fromIndex)
+    .filter(
+      (call) =>
+        call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+        call.params?.channel === AudioChannel.MUSIC,
+    )
+    .map((call) => call.params?.volume)
+}
+
+function hasMusicVolumeCall(
+  calls: readonly RecordedExecutorCall[],
+  expectedVolume: number,
+  fromIndex = 0,
+): boolean {
+  return getMusicVolumeUpdates(calls, fromIndex).includes(expectedVolume)
 }
 
 function extractRepeatedCliFlagValues(args: readonly string[], flag: string): readonly string[] {
@@ -461,17 +490,10 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     await audio.play({
       channel: AudioChannel.VOICE,
       audioBase64: Buffer.from('RIFFmockwav').toString('base64'),
-      format: 'wav',
+      format: WAV_FORMAT,
       title: 'Greeting',
     })
-    await waitUntil(() =>
-      executor.calls.some(
-        (call) =>
-          call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-          call.params?.channel === AudioChannel.MUSIC &&
-          call.params?.volume === TEST_DUCKED_INITIAL_VOLUME,
-      ),
-    )
+    await waitUntil(() => hasMusicVolumeCall(executor.calls, TEST_DUCKED_INITIAL_VOLUME))
 
     // Manual music volume change during active ducking recalculates immediately to 50 * 0.3 = 15.
     await audio.setVolume(AudioChannel.MUSIC, TEST_UPDATED_MUSIC_VOLUME)
@@ -486,14 +508,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     expect(audio.getState().voice.playing).toBe(false)
     expect(audio.getState().music.playing).toBe(true)
 
-    await waitUntil(() =>
-      executor.calls.some(
-        (call) =>
-          call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-          call.params?.channel === AudioChannel.MUSIC &&
-          call.params?.volume === TEST_UPDATED_MUSIC_VOLUME,
-      ),
-    )
+    await waitUntil(() => hasMusicVolumeCall(executor.calls, TEST_UPDATED_MUSIC_VOLUME))
 
     // Pause, resume, seek, progress, and ended events stay bus-isolated.
     await audio.pause(AudioChannel.MUSIC)
@@ -799,14 +814,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     })
     expect(kernel.root.audio.getState().music.playing).toBe(true)
     expect(kernel.root.audio.getState().voice.playing).toBe(true)
-    await waitUntil(() =>
-      executor.calls.some(
-        (call) =>
-          call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-          call.params?.channel === AudioChannel.MUSIC &&
-          call.params?.volume === TEST_DUCKED_FULL_VOLUME,
-      ),
-    )
+    await waitUntil(() => hasMusicVolumeCall(executor.calls, TEST_DUCKED_FULL_VOLUME))
 
     const musicUrlBeforeCrash = kernel.root.audio.getState().music.url
     const voiceUrlBeforeCrash = kernel.root.audio.getState().voice.url
@@ -861,7 +869,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
       if (req.headers.authorization !== undefined) {
         receivedAuthHeaders.push(req.headers.authorization)
       }
-      res.writeHead(404)
+      res.writeHead(HTTP_STATUS_NOT_FOUND)
       res.end()
     })
     rogueServer.on('upgrade', (req, socket) => {
@@ -1035,14 +1043,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
 
     // Music volume must duck to 30 and then recover back to 100 (never stuck at 30!).
     await waitUntil(() => {
-      const musicVolumeUpdates = executor.calls
-        .slice(callsBeforeVoice)
-        .filter(
-          (call) =>
-            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-            call.params?.channel === AudioChannel.MUSIC,
-        )
-        .map((call) => call.params?.volume)
+      const musicVolumeUpdates = getMusicVolumeUpdates(executor.calls, callsBeforeVoice)
       return (
         musicVolumeUpdates.includes(TEST_DUCKED_FULL_VOLUME) &&
         musicVolumeUpdates.at(-1) === TEST_FULL_MUSIC_VOLUME
@@ -1056,20 +1057,13 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
       audio.play({
         channel: AudioChannel.VOICE,
         audioBase64: Buffer.from('BROKEN').toString('base64'),
-        format: 'wav',
+        format: WAV_FORMAT,
       }),
     ).rejects.toMatchObject({ code: AudioErrorCode.RPC_REMOTE_ERROR })
 
     expect(audio.getState().voice.playing).toBe(false)
     await waitUntil(() => {
-      const musicVolumeUpdates = executor.calls
-        .slice(callsBeforeFailedVoice)
-        .filter(
-          (call) =>
-            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-            call.params?.channel === AudioChannel.MUSIC,
-        )
-        .map((call) => call.params?.volume)
+      const musicVolumeUpdates = getMusicVolumeUpdates(executor.calls, callsBeforeFailedVoice)
       return (
         musicVolumeUpdates.includes(TEST_DUCKED_FULL_VOLUME) &&
         musicVolumeUpdates.at(-1) === TEST_FULL_MUSIC_VOLUME
@@ -1120,21 +1114,15 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
       url: url1,
       reason: AudioEndedReason.COMPLETED,
     })
-    await new Promise((resolveWait) => setTimeout(resolveWait, 30))
+    await new Promise((resolveWait) => setTimeout(resolveWait, TEST_STALE_EVENT_SETTLE_MS))
 
     expect(audio.getState().voice.playing).toBe(true)
     expect(audio.getState().voice.url).toBe(url2)
     expect(endedEvents).toHaveLength(0)
     // Music must NOT have restored to 100 while utt2 is still playing.
-    expect(
-      executor.calls
-        .slice(callsBeforeStaleEnd)
-        .some(
-          (call) =>
-            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-            call.params?.volume === TEST_FULL_MUSIC_VOLUME,
-        ),
-    ).toBe(false)
+    expect(hasMusicVolumeCall(executor.calls, TEST_FULL_MUSIC_VOLUME, callsBeforeStaleEnd)).toBe(
+      false,
+    )
 
     // Matching player.ended for utt2 properly finishes voice and restores music to 100.
     executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
@@ -1145,14 +1133,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     await waitUntil(() => endedEvents.length === 1)
     expect(audio.getState().voice.playing).toBe(false)
     await waitUntil(() =>
-      executor.calls
-        .slice(callsBeforeStaleEnd)
-        .some(
-          (call) =>
-            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
-            call.params?.channel === AudioChannel.MUSIC &&
-            call.params?.volume === TEST_FULL_MUSIC_VOLUME,
-        ),
+      hasMusicVolumeCall(executor.calls, TEST_FULL_MUSIC_VOLUME, callsBeforeStaleEnd),
     )
   })
 
@@ -1329,7 +1310,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
       reason: AudioEndedReason.STOPPED,
       playbackId: 1,
     })
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await new Promise((resolve) => setTimeout(resolve, TEST_LATE_STOP_SETTLE_MS))
 
     // Playback #2 must remain active and un-ended!
     expect(kernel.root.audio.getState().voice.playing).toBe(true)
@@ -1402,5 +1383,446 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     await audioFiber.dispose()
     expect(reloadedWebui.registeredRpcs.size).toBe(0)
     await reloadedWebuiFiber.dispose()
+  })
+
+  it('VT-L6: stop() and newer play() cancel pending file, HTTP, and transcode play attempts without issuing stale player.play', async () => {
+    const executor = await startMockAudioExecutor({ token: SECRET_TOKEN_VALUE })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const musicDir = path.join(dir, 'data', 'music')
+    const cacheDir = path.join(dir, DEFAULT_HTTP_AUDIO_CACHE_DIR)
+    await mkdir(musicDir, { recursive: true })
+    await mkdir(cacheDir, { recursive: true })
+
+    const localWav = path.join(musicDir, 'local.wav')
+    const opusFileA = path.join(musicDir, 'track-a.opus')
+    const opusFileB = path.join(musicDir, 'track-b.opus')
+    await writeFile(localWav, Buffer.from('RIFFlocal'))
+    await writeFile(opusFileA, Buffer.from('OggS-opus-a'))
+    await writeFile(opusFileB, Buffer.from('OggS-opus-b'))
+
+    // Controlled HTTP server that delays response until released or aborted.
+    const httpRequestArrived = Promise.withResolvers<void>()
+    const httpResponseRelease = Promise.withResolvers<void>()
+    const delayedHttpServer = createServer((_req, res) => {
+      httpRequestArrived.resolve()
+      void httpResponseRelease.promise.then(() => {
+        if (!res.writableEnded) {
+          res.writeHead(HTTP_STATUS_OK, { 'content-type': 'audio/wav' })
+          res.end(Buffer.from('RIFFdelayedhttp'))
+        }
+      })
+    })
+    await new Promise<void>((resolveListen) => {
+      delayedHttpServer.listen(0, DEFAULT_EXECUTOR_HOST, () => resolveListen())
+    })
+    extraServers.push(delayedHttpServer)
+    const httpPort = (delayedHttpServer.address() as AddressInfo).port
+    const delayedHttpUrl = `http://${DEFAULT_EXECUTOR_HOST}:${String(httpPort)}/delayed.wav`
+
+    let notifyFirstTranscodeStarted: (() => void) | null = null
+    const firstTranscodeStarted = new Promise<void>((resolveStarted) => {
+      notifyFirstTranscodeStarted = resolveStarted
+    })
+    let transcodeAttempt = 0
+
+    const audioFiber = await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({
+        rootDir: dir,
+        allowHttpLoopback: true,
+        ffmpegExecFile: async (_file, args, options) => {
+          transcodeAttempt += 1
+          const outputPath = args.at(-1) as string
+          await writeFile(outputPath, Buffer.from('RIFFtranscoded'))
+          if (transcodeAttempt === 1) {
+            notifyFirstTranscodeStarted?.()
+            await new Promise<void>((_resolveDone, rejectDone) => {
+              options.signal?.addEventListener(
+                'abort',
+                () => rejectDone(new Error('ffmpeg aborted by test')),
+                { once: true },
+              )
+              if (options.signal?.aborted) rejectDone(new Error('ffmpeg aborted immediately'))
+            })
+          }
+        },
+      }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+        ffmpegPath: '/mock/ffmpeg',
+      },
+    )
+
+    const audio = kernel.root.audio
+
+    // 1. Local file play() immediately followed by stop() before async realpath resolves.
+    const callsBeforeLocalRace = executor.calls.length
+    const localPlayPromise = audio.play({
+      channel: AudioChannel.MUSIC,
+      url: pathToFileURL(localWav).href,
+      title: 'CancelledLocal',
+    })
+    const localStopPromise = audio.stop(AudioChannel.MUSIC)
+    await expect(localPlayPromise).rejects.toMatchObject({ code: AudioErrorCode.RPC_ABORTED })
+    await localStopPromise
+
+    const localRaceMethods = executor.calls.slice(callsBeforeLocalRace).map((call) => call.method)
+    expect(localRaceMethods).toContain(ExecutorRpcMethod.PLAYER_STOP)
+    expect(localRaceMethods).not.toContain(ExecutorRpcMethod.PLAYER_PLAY)
+    expect(audio.getState().music.playing).toBe(false)
+
+    // 2. HTTP download play() cancelled by stop() while response is in flight.
+    const callsBeforeHttpRace = executor.calls.length
+    const httpPlayPromise = audio.play({
+      channel: AudioChannel.MUSIC,
+      url: delayedHttpUrl,
+      format: WAV_FORMAT,
+      title: 'CancelledHttp',
+    })
+    const httpPlayRejection = expect(httpPlayPromise).rejects.toMatchObject({
+      code: AudioErrorCode.RPC_ABORTED,
+    })
+    await httpRequestArrived.promise
+    await audio.stop(AudioChannel.MUSIC)
+    httpResponseRelease.resolve()
+    await httpPlayRejection
+
+    const httpRaceMethods = executor.calls.slice(callsBeforeHttpRace).map((call) => call.method)
+    expect(httpRaceMethods).not.toContain(ExecutorRpcMethod.PLAYER_PLAY)
+    expect(audio.getState().music.playing).toBe(false)
+    expect(await readdir(cacheDir)).toEqual([])
+
+    // 3. Newer transcode play(B) supersedes preparing transcode play(A); only B plays and temp A is cleaned up.
+    const callsBeforeTranscodeRace = executor.calls.length
+    const transcodePlayA = audio.play({
+      channel: AudioChannel.MUSIC,
+      url: pathToFileURL(opusFileA).href,
+      format: OPUS_FORMAT,
+      title: 'SupersededOpusA',
+    })
+    const transcodePlayARejection = expect(transcodePlayA).rejects.toMatchObject({
+      code: AudioErrorCode.RPC_ABORTED,
+    })
+    await firstTranscodeStarted
+    await audio.play({
+      channel: AudioChannel.MUSIC,
+      url: pathToFileURL(opusFileB).href,
+      format: OPUS_FORMAT,
+      title: 'WinningOpusB',
+    })
+    await transcodePlayARejection
+
+    const playCallsAfterTranscode = executor.calls
+      .slice(callsBeforeTranscodeRace)
+      .filter((call) => call.method === ExecutorRpcMethod.PLAYER_PLAY)
+    expect(playCallsAfterTranscode).toHaveLength(1)
+    expect(playCallsAfterTranscode[0]?.params?.title).toBe('WinningOpusB')
+    expect(audio.getState().music.playing).toBe(true)
+    expect(audio.getState().music.title).toBe('WinningOpusB')
+
+    const remainingCacheFiles = await readdir(cacheDir)
+    expect(remainingCacheFiles).toHaveLength(1)
+
+    await audioFiber.dispose()
+  })
+
+  it('VT-L9: increments executorGeneration across reconnects, resets lastStoppedPlaybackId, and attaches executorGeneration to audio/ended', async () => {
+    let sessionPlaybackId = 0
+    const executor = await startMockAudioExecutor({
+      token: SECRET_TOKEN_VALUE,
+      onPlay: (ws, frame) => {
+        sessionPlaybackId += 1
+        sendMockRpcReply(ws, frame.id, {
+          ok: true,
+          channel: frame.params?.channel ?? AudioChannel.VOICE,
+          durationMs: TEST_DURATION_MS,
+          playbackId: sessionPlaybackId,
+        })
+        return true
+      },
+    })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const endedEvents: AudioEndedEvent[] = []
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => endedEvents.push(event))
+
+    const audioFiber = await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({
+        rootDir: dir,
+        reconnectBaseDelayMs: FAST_RECONNECT_BASE_MS,
+        reconnectMaxDelayMs: FAST_RECONNECT_MAX_MS,
+      }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+      },
+    )
+
+    // Session 1: play playbackId=1 -> stop (records lastStoppedPlaybackId=1) -> emit ended(stopped).
+    await kernel.root.audio.play({
+      channel: AudioChannel.VOICE,
+      audioBase64: Buffer.from('RIFFs1').toString('base64'),
+      format: 'wav',
+      title: 'Session1',
+    })
+    await kernel.root.audio.stop(AudioChannel.VOICE)
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: '',
+      reason: AudioEndedReason.STOPPED,
+      playbackId: 1,
+    })
+    await waitUntil(() => endedEvents.length === 1)
+    expect(endedEvents[0]).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.STOPPED,
+      playbackId: 1,
+      executorGeneration: 1,
+    })
+
+    // Start another active track in Session 1, then drop connection (simulating executor restart).
+    await kernel.root.audio.play({
+      channel: AudioChannel.VOICE,
+      audioBase64: Buffer.from('RIFFs1crash').toString('base64'),
+      format: 'wav',
+      title: 'Session1Interrupted',
+    })
+    const connectionsBeforeDrop = executor.getConnectionCount()
+    // Reset executor playbackId counter to simulate a brand new C++ process.
+    sessionPlaybackId = 0
+    executor.dropConnections()
+
+    await waitUntil(
+      () => executor.getConnectionCount() > connectionsBeforeDrop && kernel.root.audio.connected,
+    )
+    const interruptedEvent = endedEvents.find(
+      (event) => event.reason === AudioEndedReason.ERROR && event.channel === AudioChannel.VOICE,
+    )
+    expect(interruptedEvent?.executorGeneration).toBe(1)
+
+    // Session 2: new process numbers playbackId starting at 1 again; must NOT be dropped by Session 1's lastStoppedPlaybackId.
+    await kernel.root.audio.play({
+      channel: AudioChannel.VOICE,
+      audioBase64: Buffer.from('RIFFs2').toString('base64'),
+      format: 'wav',
+      title: 'Session2',
+    })
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: '',
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 1,
+    })
+    await waitUntil(() => endedEvents.some((event) => event.reason === AudioEndedReason.COMPLETED))
+    const completedEvent = endedEvents.find((event) => event.reason === AudioEndedReason.COMPLETED)
+    expect(completedEvent).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 1,
+      executorGeneration: 2,
+    })
+    expect(kernel.root.audio.getState().voice.playing).toBe(false)
+
+    await audioFiber.dispose()
+  })
+
+  it('VT-L10: preserves active track A, temp file, and auto-ducking when replacement play(B) fails, and transitions to idle if A ended mid-RPC', async () => {
+    let nextPlaybackId = 0
+    let playBehavior: 'ok' | 'fail' | 'end-active-then-fail' = 'ok'
+    let activePlaybackId = 0
+    let activeExecutorUrl = ''
+
+    const executor = await startMockAudioExecutor({
+      token: SECRET_TOKEN_VALUE,
+      onPlay: (ws, frame) => {
+        if (frame.params?.channel !== AudioChannel.VOICE) return false
+        if (playBehavior === 'fail') {
+          sendMockRpcError(ws, frame.id, REMOTE_DECODE_ERROR_CODE, 'Decode failed for B')
+          return true
+        }
+        if (playBehavior === 'end-active-then-fail') {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: JSONRPC_VERSION,
+              method: ExecutorNotificationMethod.PLAYER_ENDED,
+              params: {
+                channel: AudioChannel.VOICE,
+                url: activeExecutorUrl,
+                reason: AudioEndedReason.COMPLETED,
+                playbackId: activePlaybackId,
+              },
+            }),
+          )
+          setTimeout(() => {
+            sendMockRpcError(
+              ws,
+              frame.id,
+              REMOTE_DECODE_ERROR_CODE,
+              'Decode failed for C after A2 ended',
+            )
+          }, TEST_MID_RPC_ERROR_DELAY_MS)
+          return true
+        }
+        nextPlaybackId += 1
+        activePlaybackId = nextPlaybackId
+        activeExecutorUrl = typeof frame.params?.url === 'string' ? frame.params.url : ''
+        sendMockRpcReply(ws, frame.id, {
+          ok: true,
+          channel: AudioChannel.VOICE,
+          durationMs: TEST_DURATION_MS,
+          playbackId: nextPlaybackId,
+        })
+        return true
+      },
+    })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const musicDir = path.join(dir, 'data', 'music')
+    const cacheDir = path.join(dir, DEFAULT_HTTP_AUDIO_CACHE_DIR)
+    await mkdir(musicDir, { recursive: true })
+    await mkdir(cacheDir, { recursive: true })
+
+    const opusA = path.join(musicDir, 'voice-a.opus')
+    const opusA2 = path.join(musicDir, 'voice-a2.opus')
+    const opusB = path.join(musicDir, 'voice-b.opus')
+    const opusC = path.join(musicDir, 'voice-c.opus')
+    await writeFile(opusA, Buffer.from('OggS-A'))
+    await writeFile(opusA2, Buffer.from('OggS-A2'))
+    await writeFile(opusB, Buffer.from('OggS-B'))
+    await writeFile(opusC, Buffer.from('OggS-C'))
+
+    const endedEvents: AudioEndedEvent[] = []
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => endedEvents.push(event))
+
+    const audioFiber = await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({
+        rootDir: dir,
+        attackFadeMs: 0,
+        releaseFadeMs: 0,
+        ffmpegExecFile: async (_file, args) => {
+          const outputPath = args.at(-1) as string
+          await writeFile(outputPath, Buffer.from('RIFFtranscoded'))
+        },
+      }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+        ffmpegPath: '/mock/ffmpeg',
+        musicVolume: TEST_FULL_MUSIC_VOLUME,
+        ducking: { enabled: true, ratio: 0.3, releaseDelayMs: 0 },
+      },
+    )
+
+    const audio = kernel.root.audio
+
+    // Start music at 100%, then voice track A (transcoded temp file A, playbackId=1) -> ducks music to 30.
+    await audio.play({
+      channel: AudioChannel.MUSIC,
+      audioBase64: Buffer.from('RIFFbgm').toString('base64'),
+      format: WAV_FORMAT,
+      title: 'BGM',
+    })
+    await audio.play({
+      channel: AudioChannel.VOICE,
+      url: pathToFileURL(opusA).href,
+      format: OPUS_FORMAT,
+      title: 'VoiceA',
+    })
+    await waitUntil(() => hasMusicVolumeCall(executor.calls, TEST_DUCKED_FULL_VOLUME))
+    const filesWithA = await readdir(cacheDir)
+    expect(filesWithA).toHaveLength(1)
+    const tempFileA = filesWithA[0] as string
+    const urlA = activeExecutorUrl
+
+    // Sub-case 1: replacement play(B) fails -> A stays playing, ducking stays at 30, temp B deleted, temp A kept.
+    const callsBeforeFailedReplace = executor.calls.length
+    playBehavior = 'fail'
+    await expect(
+      audio.play({
+        channel: AudioChannel.VOICE,
+        url: pathToFileURL(opusB).href,
+        format: OPUS_FORMAT,
+        title: 'BrokenVoiceB',
+      }),
+    ).rejects.toMatchObject({ code: AudioErrorCode.RPC_REMOTE_ERROR })
+
+    expect(audio.getState().voice.playing).toBe(true)
+    expect(audio.getState().voice.title).toBe('VoiceA')
+    expect(
+      hasMusicVolumeCall(executor.calls, TEST_FULL_MUSIC_VOLUME, callsBeforeFailedReplace),
+    ).toBe(false)
+    await waitUntil(async () => (await readdir(cacheDir)).length === 1)
+    expect(await readdir(cacheDir)).toEqual([tempFileA])
+
+    // Subsequent natural completion of A fires audio/ended, deletes temp A, and releases ducking to 100.
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: urlA,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 1,
+    })
+    await waitUntil(() => endedEvents.length === 1)
+    expect(endedEvents[0]).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 1,
+    })
+    expect(audio.getState().voice.playing).toBe(false)
+    await waitUntil(async () => (await readdir(cacheDir)).length === 0)
+    await waitUntil(() =>
+      hasMusicVolumeCall(executor.calls, TEST_FULL_MUSIC_VOLUME, callsBeforeFailedReplace),
+    )
+
+    // Sub-case 2: while replacement play(C) is in flight, A2 ends naturally -> C fails -> bus transitions to idle cleanly.
+    playBehavior = 'ok'
+    await audio.play({
+      channel: AudioChannel.VOICE,
+      url: pathToFileURL(opusA2).href,
+      format: OPUS_FORMAT,
+      title: 'VoiceA2',
+    })
+    const callsBeforeEndMidRpc = executor.calls.length
+    playBehavior = 'end-active-then-fail'
+    await expect(
+      audio.play({
+        channel: AudioChannel.VOICE,
+        url: pathToFileURL(opusC).href,
+        format: OPUS_FORMAT,
+        title: 'BrokenVoiceC',
+      }),
+    ).rejects.toMatchObject({ code: AudioErrorCode.RPC_REMOTE_ERROR })
+
+    expect(audio.getState().voice.playing).toBe(false)
+    expect(endedEvents).toHaveLength(2)
+    expect(endedEvents[1]).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 2,
+    })
+    await waitUntil(async () => (await readdir(cacheDir)).length === 0)
+    await waitUntil(() =>
+      hasMusicVolumeCall(executor.calls, TEST_FULL_MUSIC_VOLUME, callsBeforeEndMidRpc),
+    )
+
+    await audioFiber.dispose()
   })
 })

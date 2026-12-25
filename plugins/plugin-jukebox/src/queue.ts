@@ -60,6 +60,18 @@ const REASON_PLAY_NOW = 'playNow'
 const REASON_MAX_DURATION = 'maxDuration'
 const REASON_BLOCKED = 'blocked'
 const REASON_AUDIO_ERROR = 'audioError'
+const REASON_STREAM_RESOLUTION_FAILED = 'stream-resolution-failed'
+const REASON_RECONNECT_STREAM_FAILED = 'reconnect-stream-failed'
+const AUDIO_REASON_STOPPED = 'stopped'
+const AUDIO_REASON_ERROR = 'error'
+const EXECUTOR_STATE_ONLINE = 'online'
+const EXECUTOR_STATE_RECONNECTING = 'reconnecting'
+const EXECUTOR_STATE_ERROR = 'error'
+const EXECUTOR_STATE_STOPPED = 'stopped'
+const BLOCK_STAGE_PRE_RESOLVE = 'pre-resolve' as const
+const BLOCK_STAGE_POST_RESOLVE = 'post-resolve' as const
+const SQLITE_BOOL_TRUE = 1
+const SQLITE_BOOL_FALSE = 0
 const MAX_CONSECUTIVE_PLAY_FAILURES = 5
 const MAX_TRACKED_COOLDOWN_USERS = 1_000
 const MAX_SUPPRESSED_STOP_URLS = 64
@@ -74,6 +86,35 @@ const GUARD_PRIORITY_BY_LEVEL: Readonly<Record<number, number>> = Object.freeze(
   [GUARD_ADMIRAL_LEVEL]: 200,
   [GUARD_CAPTAIN_LEVEL]: 100,
 })
+
+const PlaybackStartStatus = {
+  STARTED: 'started',
+  OFFLINE: 'offline',
+  FAILED: 'failed',
+} as const
+
+type PlaybackStartOutcome =
+  | { readonly status: typeof PlaybackStartStatus.STARTED }
+  | { readonly status: typeof PlaybackStartStatus.OFFLINE }
+  | { readonly status: typeof PlaybackStartStatus.FAILED; readonly reason: string }
+
+type ResolvedAudioStream = NonNullable<Awaited<ReturnType<MusicSourceAdapter['resolveStream']>>>
+
+function isQualifyingPaidCutIn(priceFen: number, paidCutInMinFen: number): boolean {
+  return priceFen > 0 && priceFen >= paidCutInMinFen
+}
+
+function isOfflineExecutorState(state: AudioExecutorStateEventLike['state']): boolean {
+  return (
+    state === EXECUTOR_STATE_RECONNECTING ||
+    state === EXECUTOR_STATE_ERROR ||
+    state === EXECUTOR_STATE_STOPPED
+  )
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 /**
  * Compute effective queue priority combining explicit priority, Bilibili guard rank bonus,
@@ -92,7 +133,7 @@ export function computeQueuePriority(
     priority += GUARD_PRIORITY_BY_LEVEL[params.guardLevel] ?? 0
   }
   const priceFen = params.priceFen ?? 0
-  if (priceFen > 0 && priceFen >= config.paidCutInMinFen) {
+  if (isQualifyingPaidCutIn(priceFen, config.paidCutInMinFen)) {
     priority += PAID_CUT_IN_BASE_PRIORITY + Math.min(priceFen, MAX_PAID_PRIORITY_BONUS)
   }
   return priority
@@ -174,7 +215,7 @@ function toQueueInsertRow(item: JukeboxQueueItem) {
     user_name: item.userName,
     requested_at: item.requestedAt,
     updated_at: item.requestedAt,
-    is_idle: item.isIdle ? 1 : 0,
+    is_idle: item.isIdle ? SQLITE_BOOL_TRUE : SQLITE_BOOL_FALSE,
     state: item.state,
   }
 }
@@ -191,7 +232,7 @@ export class JukeboxQueueEngine {
 
   private currentItem: JukeboxQueueItem | null = null
   private pendingItems: JukeboxQueueItem[] = []
-  private isPausedState = false
+  private isPaused = false
   private nextPosition = 1
   private activeHistoryId: string | null = null
   private activeStartedAt = 0
@@ -229,7 +270,7 @@ export class JukeboxQueueEngine {
     return Object.freeze({
       current: this.currentItem,
       queue: Object.freeze([...this.pendingItems]),
-      paused: this.isPausedState,
+      paused: this.isPaused,
     })
   }
 
@@ -362,13 +403,36 @@ export class JukeboxQueueEngine {
           details: { queueItemId },
         })
       }
-      const [selected] = this.pendingItems.splice(index, 1)
-      if (selected === undefined) return
+      const [selectedItem] = this.pendingItems.splice(index, 1)
+      if (selectedItem === undefined) return
 
       if (this.currentItem !== null) {
         await this.stopCurrentLocked(JukeboxPlayStatus.SKIPPED, REASON_PLAY_NOW)
       }
-      await this.startPlaybackLocked(selected, 0)
+      const outcome = await this.startPlaybackLocked(selectedItem, 0)
+      if (outcome.status === PlaybackStartStatus.STARTED) return
+
+      if (outcome.status === PlaybackStartStatus.OFFLINE) {
+        await this.syncNowPlayingSafely()
+        this.emitSnapshot()
+        throw createJukeboxError({
+          code: JukeboxErrorCode.AUDIO_UNAVAILABLE,
+          message: `Audio executor is unavailable while starting "${selectedItem.title}"`,
+          details: { queueItemId, songId: selectedItem.songId, title: selectedItem.title },
+        })
+      }
+
+      await this.advanceQueueLocked()
+      throw createJukeboxError({
+        code: JukeboxErrorCode.UPSTREAM_ERROR,
+        message: `Failed to play requested queue item "${selectedItem.title}" (${outcome.reason})`,
+        details: {
+          queueItemId,
+          songId: selectedItem.songId,
+          title: selectedItem.title,
+          reason: outcome.reason,
+        },
+      })
     })
   }
 
@@ -386,11 +450,11 @@ export class JukeboxQueueEngine {
       if (target === undefined) return false
 
       const highestPriority = this.pendingItems.reduce(
-        (maxVal, item) => Math.max(maxVal, item.priority),
+        (maxPriority, item) => Math.max(maxPriority, item.priority),
         target.priority,
       )
       const earliestPosition = this.pendingItems.reduce(
-        (minVal, item) => Math.min(minVal, item.position),
+        (minPosition, item) => Math.min(minPosition, item.position),
         target.position,
       )
       const promoted: JukeboxQueueItem = Object.freeze({
@@ -419,7 +483,7 @@ export class JukeboxQueueEngine {
     priceFen: number,
     guardLevel?: number,
   ): Promise<boolean> {
-    if (priceFen <= 0 || priceFen < this.deps.config.paidCutInMinFen) return false
+    if (!isQualifyingPaidCutIn(priceFen, this.deps.config.paidCutInMinFen)) return false
     return this.serialMutex.runExclusive(async () => {
       const targetIndex = this.pendingItems.findIndex(
         (item) => !item.isIdle && item.userId === userId,
@@ -530,9 +594,9 @@ export class JukeboxQueueEngine {
   /** Pause playback on the `music` audio bus. */
   async pause(): Promise<void> {
     await this.serialMutex.runExclusive(async () => {
-      if (this.currentItem === null || this.isPausedState) return
+      if (this.currentItem === null || this.isPaused) return
       await this.deps.audio.pause(MUSIC_CHANNEL)
-      this.isPausedState = true
+      this.isPaused = true
       this.clearMaxDurationTimer()
       await this.syncNowPlayingSafely()
       this.emitSnapshot()
@@ -542,9 +606,9 @@ export class JukeboxQueueEngine {
   /** Resume paused playback on the `music` audio bus. */
   async resume(): Promise<void> {
     await this.serialMutex.runExclusive(async () => {
-      if (this.currentItem === null || !this.isPausedState) return
+      if (this.currentItem === null || !this.isPaused) return
       await this.deps.audio.resume(MUSIC_CHANNEL)
-      this.isPausedState = false
+      this.isPaused = false
       this.armMaxDurationTimer(this.currentItem, this.lastKnownPositionMs)
       await this.syncNowPlayingSafely()
       this.emitSnapshot()
@@ -603,7 +667,7 @@ export class JukeboxQueueEngine {
     if (event.channel !== MUSIC_CHANNEL || this.isDisposed) return
     await this.serialMutex.runExclusive(async () => {
       if (
-        (event.reason === 'stopped' && this.shouldSuppressStoppedUrl(event.url)) ||
+        (event.reason === AUDIO_REASON_STOPPED && this.shouldSuppressStoppedUrl(event.url)) ||
         this.currentItem === null ||
         (event.url.length > 0 &&
           this.activeStreamUrl.length > 0 &&
@@ -620,9 +684,9 @@ export class JukeboxQueueEngine {
       }
 
       const status =
-        event.reason === 'error' ? JukeboxPlayStatus.FAILED : JukeboxPlayStatus.COMPLETED
+        event.reason === AUDIO_REASON_ERROR ? JukeboxPlayStatus.FAILED : JukeboxPlayStatus.COMPLETED
       const reason =
-        event.reason === 'error' ? (event.error ?? REASON_AUDIO_ERROR) : REASON_COMPLETED
+        event.reason === AUDIO_REASON_ERROR ? (event.error ?? REASON_AUDIO_ERROR) : REASON_COMPLETED
       await this.finalizeActiveTrackLocked(status, reason)
       await this.advanceQueueLocked()
     })
@@ -636,7 +700,7 @@ export class JukeboxQueueEngine {
   async handleExecutorStateChange(event: AudioExecutorStateEventLike): Promise<void> {
     if (this.isDisposed) return
     await this.serialMutex.runExclusive(async () => {
-      if (event.state === 'reconnecting' || event.state === 'error' || event.state === 'stopped') {
+      if (isOfflineExecutorState(event.state)) {
         this.isExecutorOffline = true
         this.clearMaxDurationTimer()
         if (this.currentItem !== null && this.interruptedState === null) {
@@ -648,7 +712,7 @@ export class JukeboxQueueEngine {
         return
       }
 
-      if (event.state !== 'online') return
+      if (event.state !== EXECUTOR_STATE_ONLINE) return
       this.isExecutorOffline = false
 
       if (this.interruptedState !== null) {
@@ -724,7 +788,7 @@ export class JukeboxQueueEngine {
     const enabledRules = await this.deps.blacklistStore.listEnabledRules()
     if (typeof params.queryOrTrack !== 'string') {
       const directMatch = findPostResolveBlockMatch(params.queryOrTrack, enabledRules)
-      if (directMatch !== null) throwBlockedTrackError(directMatch, 'post-resolve')
+      if (directMatch !== null) throwBlockedTrackError(directMatch, BLOCK_STAGE_POST_RESOLVE)
       return params.queryOrTrack
     }
 
@@ -748,7 +812,7 @@ export class JukeboxQueueEngine {
         : validatedUrlRef
 
     const preMatch = findPreResolveBlockMatch(rawQuery, enabledRules, preResolveRef)
-    if (preMatch !== null) throwBlockedTrackError(preMatch, 'pre-resolve')
+    if (preMatch !== null) throwBlockedTrackError(preMatch, BLOCK_STAGE_PRE_RESOLVE)
 
     const orderedSources = this.resolveOrderedSources(params.source)
     const resolvedTrack = await resolveTrackFromQuery(
@@ -761,7 +825,7 @@ export class JukeboxQueueEngine {
     )
 
     const postMatch = findPostResolveBlockMatch(resolvedTrack, enabledRules)
-    if (postMatch !== null) throwBlockedTrackError(postMatch, 'post-resolve')
+    if (postMatch !== null) throwBlockedTrackError(postMatch, BLOCK_STAGE_POST_RESOLVE)
     return resolvedTrack
   }
 
@@ -802,8 +866,10 @@ export class JukeboxQueueEngine {
       })
     }
 
-    const isPaidCutIn =
-      (params.priceFen ?? 0) > 0 && (params.priceFen ?? 0) >= this.deps.config.paidCutInMinFen
+    const isPaidCutIn = isQualifyingPaidCutIn(
+      params.priceFen ?? 0,
+      this.deps.config.paidCutInMinFen,
+    )
     if (params.isPrivileged === true || isPaidCutIn) return
 
     const userPendingCount = this.pendingItems.filter(
@@ -844,8 +910,13 @@ export class JukeboxQueueEngine {
         return
       }
 
-      const isStarted = await this.startPlaybackLocked(nextItem, 0)
-      if (isStarted || this.isExecutorOffline) return
+      const outcome = await this.startPlaybackLocked(nextItem, 0)
+      if (
+        outcome.status === PlaybackStartStatus.STARTED ||
+        outcome.status === PlaybackStartStatus.OFFLINE
+      ) {
+        return
+      }
       failureCount += 1
     }
     await this.syncNowPlayingSafely()
@@ -868,7 +939,7 @@ export class JukeboxQueueEngine {
       .selectFrom('jukebox__playlists')
       .selectAll()
       .where('kind', '=', JukeboxPlaylistKind.IDLE)
-      .where('enabled', '=', 1)
+      .where('enabled', '=', SQLITE_BOOL_TRUE)
       .orderBy('sort_order', 'asc')
       .orderBy('created_at', 'asc')
       .execute()
@@ -913,11 +984,11 @@ export class JukeboxQueueEngine {
     signature: string,
   ): IdleRotationRound {
     const roundTracks: JukeboxTrack[] = []
-    let firstSliceIsShuffle = false
+    let isFirstSliceShuffle = false
 
     for (const [sliceIndex, slice] of slices.entries()) {
       if (sliceIndex === 0 && slice.loopMode === JukeboxPlaylistLoopMode.SHUFFLE) {
-        firstSliceIsShuffle = true
+        isFirstSliceShuffle = true
       }
       const ordered =
         slice.loopMode === JukeboxPlaylistLoopMode.SHUFFLE
@@ -926,25 +997,8 @@ export class JukeboxQueueEngine {
       roundTracks.push(...ordered)
     }
 
-    // Avoid immediate back-to-back repeat across shuffle round boundaries when possible.
-    if (
-      firstSliceIsShuffle &&
-      roundTracks.length > 1 &&
-      this.lastIdleTrackKey !== null &&
-      roundTracks[0] !== undefined &&
-      buildTrackKey(roundTracks[0]) === this.lastIdleTrackKey
-    ) {
-      const swapIndex = roundTracks.findIndex(
-        (candidate, idx) => idx > 0 && buildTrackKey(candidate) !== this.lastIdleTrackKey,
-      )
-      if (swapIndex > 0) {
-        const firstTrack = roundTracks[0]
-        const swapTrack = roundTracks[swapIndex]
-        if (firstTrack !== undefined && swapTrack !== undefined) {
-          roundTracks[0] = swapTrack
-          roundTracks[swapIndex] = firstTrack
-        }
-      }
+    if (isFirstSliceShuffle) {
+      this.avoidBackToBackIdleRepeat(roundTracks)
     }
 
     return {
@@ -952,6 +1006,26 @@ export class JukeboxQueueEngine {
       tracks: Object.freeze(roundTracks),
       cursor: 0,
     }
+  }
+
+  private avoidBackToBackIdleRepeat(roundTracks: JukeboxTrack[]): void {
+    const firstTrack = roundTracks[0]
+    if (
+      roundTracks.length <= 1 ||
+      this.lastIdleTrackKey === null ||
+      firstTrack === undefined ||
+      buildTrackKey(firstTrack) !== this.lastIdleTrackKey
+    ) {
+      return
+    }
+    const swapIndex = roundTracks.findIndex(
+      (candidate, idx) => idx > 0 && buildTrackKey(candidate) !== this.lastIdleTrackKey,
+    )
+    if (swapIndex <= 0) return
+    const swapTrack = roundTracks[swapIndex]
+    if (swapTrack === undefined) return
+    roundTracks[0] = swapTrack
+    roundTracks[swapIndex] = firstTrack
   }
 
   private async selectNextIdleTrackLocked(): Promise<JukeboxQueueItem | null> {
@@ -997,7 +1071,10 @@ export class JukeboxQueueEngine {
     return idleItem
   }
 
-  private async startPlaybackLocked(item: JukeboxQueueItem, positionMs: number): Promise<boolean> {
+  private async startPlaybackLocked(
+    item: JukeboxQueueItem,
+    positionMs: number,
+  ): Promise<PlaybackStartOutcome> {
     const playingItem: JukeboxQueueItem = Object.freeze({
       ...item,
       state: JukeboxQueueItemState.PLAYING,
@@ -1005,17 +1082,24 @@ export class JukeboxQueueEngine {
     const startedAt = this.now()
     const stream = await this.resolvePlayableStreamSafe(playingItem)
     if (stream === null) {
-      await this.recordImmediateFailureLocked(playingItem, startedAt, 'stream-resolution-failed')
-      return false
+      await this.recordImmediateFailureLocked(
+        playingItem,
+        startedAt,
+        REASON_STREAM_RESOLUTION_FAILED,
+      )
+      return {
+        status: PlaybackStartStatus.FAILED,
+        reason: REASON_STREAM_RESOLUTION_FAILED,
+      }
     }
 
-    const isDispatched = await this.dispatchAudioPlayLocked(
+    const dispatchOutcome = await this.dispatchAudioPlayLocked(
       playingItem,
       stream,
       positionMs,
       startedAt,
     )
-    if (!isDispatched) return false
+    if (dispatchOutcome.status !== PlaybackStartStatus.STARTED) return dispatchOutcome
 
     const historyId = randomUUID()
     this.currentItem = playingItem
@@ -1027,32 +1111,18 @@ export class JukeboxQueueEngine {
     await this.syncNowPlayingSafely()
     this.deps.onTrackStarted(playingItem)
     this.emitSnapshot()
-    return true
+    return { status: PlaybackStartStatus.STARTED }
   }
 
   private async dispatchAudioPlayLocked(
     playingItem: JukeboxQueueItem,
-    stream: {
-      readonly url: string
-      readonly format?:
-        | 'mp3'
-        | 'wav'
-        | 'ogg'
-        | 'flac'
-        | 'pcm'
-        | 'm4a'
-        | 'm4s'
-        | 'mp4'
-        | 'aac'
-        | 'opus'
-      readonly headers?: Readonly<Record<string, string>>
-    },
+    stream: ResolvedAudioStream,
     positionMs: number,
     startedAt: number,
-  ): Promise<boolean> {
+  ): Promise<PlaybackStartOutcome> {
     this.playbackGeneration += 1
     this.voteSkipVoters.clear()
-    this.isPausedState = false
+    this.isPaused = false
     this.lastKnownPositionMs = positionMs
 
     try {
@@ -1064,19 +1134,19 @@ export class JukeboxQueueEngine {
         headers: stream.headers,
         positionMs: positionMs > 0 ? positionMs : undefined,
       })
-      return true
+      return { status: PlaybackStartStatus.STARTED }
     } catch (error: unknown) {
       if (!this.deps.audio.connected) {
         this.isExecutorOffline = true
         this.interruptedState = { item: playingItem, resumePositionMs: positionMs }
-        return false
+        return { status: PlaybackStartStatus.OFFLINE }
       }
       this.deps.onWarning('audio.play failed for jukebox track', {
         songId: playingItem.songId,
-        error: error instanceof Error ? error.message : String(error),
+        error: formatErrorMessage(error),
       })
       await this.recordImmediateFailureLocked(playingItem, startedAt, REASON_AUDIO_ERROR)
-      return false
+      return { status: PlaybackStartStatus.FAILED, reason: REASON_AUDIO_ERROR }
     }
   }
 
@@ -1088,7 +1158,7 @@ export class JukeboxQueueEngine {
 
     const stream = await this.resolvePlayableStreamSafe(state.item)
     if (stream === null) {
-      await this.finalizeActiveTrackLocked(JukeboxPlayStatus.FAILED, 'reconnect-stream-failed')
+      await this.finalizeActiveTrackLocked(JukeboxPlayStatus.FAILED, REASON_RECONNECT_STREAM_FAILED)
       await this.advanceQueueLocked()
       return
     }
@@ -1105,7 +1175,7 @@ export class JukeboxQueueEngine {
       })
       this.currentItem = state.item
       this.activeStreamUrl = stream.url
-      this.isPausedState = false
+      this.isPaused = false
       this.armMaxDurationTimer(state.item, state.resumePositionMs)
       await this.syncNowPlayingSafely()
       this.emitSnapshot()
@@ -1117,7 +1187,7 @@ export class JukeboxQueueEngine {
       }
       this.deps.onWarning('failed to resume interrupted jukebox track after reconnect', {
         songId: state.item.songId,
-        error: error instanceof Error ? error.message : String(error),
+        error: formatErrorMessage(error),
       })
       await this.finalizeActiveTrackLocked(JukeboxPlayStatus.FAILED, REASON_AUDIO_ERROR)
       await this.advanceQueueLocked()
@@ -1176,14 +1246,16 @@ export class JukeboxQueueEngine {
     return true
   }
 
-  private async resolvePlayableStreamSafe(item: JukeboxQueueItem) {
+  private async resolvePlayableStreamSafe(
+    item: JukeboxQueueItem,
+  ): Promise<ResolvedAudioStream | null> {
     try {
       return await this.deps.adapters[item.source].resolveStream(item, this.deps.getSourceContext())
     } catch (error: unknown) {
       this.deps.onWarning('failed to resolve playable audio stream', {
         source: item.source,
         songId: item.songId,
-        error: error instanceof Error ? error.message : String(error),
+        error: formatErrorMessage(error),
       })
       return null
     }
@@ -1215,7 +1287,7 @@ export class JukeboxQueueEngine {
     this.activeStartedAt = 0
     this.activeStreamUrl = ''
     this.lastKnownPositionMs = 0
-    this.isPausedState = false
+    this.isPaused = false
     this.voteSkipVoters.clear()
 
     if (finishedItem === null) return
@@ -1234,6 +1306,40 @@ export class JukeboxQueueEngine {
     }
   }
 
+  private buildPlayHistoryInsertRow(
+    item: JukeboxQueueItem,
+    fields: {
+      readonly id: string
+      readonly startedAt: number
+      readonly endedAt: number | null
+      readonly status: JukeboxPlayStatus
+      readonly reason: string
+    },
+  ) {
+    return {
+      id: fields.id,
+      queue_item_id: item.id,
+      live_session_id: this.deps.getActiveLiveSessionId(),
+      source: item.source,
+      song_id: item.songId,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      duration_ms: item.durationMs,
+      cover_url: item.coverUrl,
+      user_id: item.userId,
+      viewer_no: item.viewerNo,
+      user_name: item.userName,
+      is_idle: item.isIdle ? SQLITE_BOOL_TRUE : SQLITE_BOOL_FALSE,
+      requested_at: item.requestedAt,
+      started_at: fields.startedAt,
+      ended_at: fields.endedAt,
+      played_ms: 0,
+      status: fields.status,
+      reason: fields.reason,
+    }
+  }
+
   private async recordImmediateFailureLocked(
     item: JukeboxQueueItem,
     startedAt: number,
@@ -1242,28 +1348,15 @@ export class JukeboxQueueEngine {
     await this.deleteQueueRow(item.id)
     await asJukeboxDb(this.deps.db.kysely)
       .insertInto('jukebox__play_history')
-      .values({
-        id: randomUUID(),
-        queue_item_id: item.id,
-        live_session_id: this.deps.getActiveLiveSessionId(),
-        source: item.source,
-        song_id: item.songId,
-        title: item.title,
-        artist: item.artist,
-        album: item.album,
-        duration_ms: item.durationMs,
-        cover_url: item.coverUrl,
-        user_id: item.userId,
-        viewer_no: item.viewerNo,
-        user_name: item.userName,
-        is_idle: item.isIdle ? 1 : 0,
-        requested_at: item.requestedAt,
-        started_at: startedAt,
-        ended_at: this.now(),
-        played_ms: 0,
-        status: JukeboxPlayStatus.FAILED,
-        reason,
-      })
+      .values(
+        this.buildPlayHistoryInsertRow(item, {
+          id: randomUUID(),
+          startedAt,
+          endedAt: this.now(),
+          status: JukeboxPlayStatus.FAILED,
+          reason,
+        }),
+      )
       .execute()
   }
 
@@ -1283,28 +1376,15 @@ export class JukeboxQueueEngine {
       }
       await trx
         .insertInto('jukebox__play_history')
-        .values({
-          id: historyId,
-          queue_item_id: item.id,
-          live_session_id: this.deps.getActiveLiveSessionId(),
-          source: item.source,
-          song_id: item.songId,
-          title: item.title,
-          artist: item.artist,
-          album: item.album,
-          duration_ms: item.durationMs,
-          cover_url: item.coverUrl,
-          user_id: item.userId,
-          viewer_no: item.viewerNo,
-          user_name: item.userName,
-          is_idle: item.isIdle ? 1 : 0,
-          requested_at: item.requestedAt,
-          started_at: startedAt,
-          ended_at: null,
-          played_ms: 0,
-          status: JukeboxPlayStatus.PLAYING,
-          reason: '',
-        })
+        .values(
+          this.buildPlayHistoryInsertRow(item, {
+            id: historyId,
+            startedAt,
+            endedAt: null,
+            status: JukeboxPlayStatus.PLAYING,
+            reason: '',
+          }),
+        )
         .execute()
     })
   }
@@ -1347,11 +1427,16 @@ export class JukeboxQueueEngine {
     const generation = this.playbackGeneration
 
     this.maxDurationTimer = setTimeout(() => {
-      if (this.isDisposed || this.playbackGeneration !== generation) return
-      if (this.currentItem?.id !== item.id) return
+      if (
+        this.isDisposed ||
+        this.playbackGeneration !== generation ||
+        this.currentItem?.id !== item.id
+      ) {
+        return
+      }
       void this.skip(REASON_MAX_DURATION).catch((error: unknown) => {
         this.deps.onWarning('maxDuration auto-skip failed', {
-          error: error instanceof Error ? error.message : String(error),
+          error: formatErrorMessage(error),
         })
       })
     }, remainingMs)
@@ -1374,10 +1459,10 @@ export class JukeboxQueueEngine {
 
   private async syncNowPlayingSafely(): Promise<void> {
     try {
-      await this.deps.nowPlayingWriter.writeState(this.currentItem, this.isPausedState)
+      await this.deps.nowPlayingWriter.writeState(this.currentItem, this.isPaused)
     } catch (error: unknown) {
       this.deps.onWarning('failed to atomically write now-playing file', {
-        error: error instanceof Error ? error.message : String(error),
+        error: formatErrorMessage(error),
       })
     }
   }

@@ -76,6 +76,10 @@ const WEBUI_RPC_NAMESPACE = 'audio'
 const WEBUI_RPC_ACCESS_OWNER = 'owner' as const
 const WEBUI_RPC_ACCESS_OBSERVER = 'observer' as const
 const MAX_BRIDGED_URL_ALIASES = 64
+const ALL_AUDIO_CHANNELS: readonly AudioChannel[] = [AudioChannel.MUSIC, AudioChannel.VOICE]
+const FILE_URL_PREFIX = 'file:'
+const RPC_FIELD_PLAYBACK_ID = 'playbackId'
+const RPC_FIELD_DURATION_MS = 'durationMs'
 
 const AudioChannelParamSchema = z.enum([AudioChannel.MUSIC, AudioChannel.VOICE])
 
@@ -220,14 +224,24 @@ export interface AudioServiceRuntimeOptions {
   readonly now?: () => number
 }
 
+interface InFlightPlayState {
+  readonly generation: number
+  readonly logicalUrl: string
+  readonly executorUrl: string
+  readonly bridgedFilePath: string | null
+  hasPreviousEnded: boolean
+  hasNewPlayEndedEarly: boolean
+}
+
 interface MutableAudioChannelState {
   readonly channel: AudioChannel
   playGeneration: number
   pendingPlaySequence: number
   playbackId: number
   lastStoppedPlaybackId: number
-  playing: boolean
-  paused: boolean
+  inFlightPlay: InFlightPlayState | null
+  isPlaying: boolean
+  isPaused: boolean
   title: string
   url: string
   executorUrl: string
@@ -277,8 +291,9 @@ function createInitialChannelState(
     pendingPlaySequence: 0,
     playbackId: 0,
     lastStoppedPlaybackId: 0,
-    playing: false,
-    paused: false,
+    inFlightPlay: null,
+    isPlaying: false,
+    isPaused: false,
     title: '',
     url: '',
     executorUrl: '',
@@ -292,8 +307,8 @@ function createInitialChannelState(
 function freezeChannelState(state: MutableAudioChannelState): AudioChannelState {
   return Object.freeze({
     channel: state.channel,
-    playing: state.playing,
-    paused: state.paused,
+    playing: state.isPlaying,
+    paused: state.isPaused,
     title: state.title,
     url: state.url,
     volume: state.volume,
@@ -303,8 +318,9 @@ function freezeChannelState(state: MutableAudioChannelState): AudioChannelState 
 }
 
 function resetChannelPlayback(state: MutableAudioChannelState): void {
-  state.playing = false
-  state.paused = false
+  state.inFlightPlay = null
+  state.isPlaying = false
+  state.isPaused = false
   state.playbackId = 0
   state.title = ''
   state.url = ''
@@ -312,6 +328,78 @@ function resetChannelPlayback(state: MutableAudioChannelState): void {
   state.bridgedFilePath = null
   state.positionMs = 0
   state.durationMs = 0
+}
+
+function markActiveTrackEnded(state: MutableAudioChannelState): void {
+  state.isPlaying = false
+  state.isPaused = false
+  state.playbackId = 0
+  state.positionMs = 0
+  state.executorUrl = ''
+  state.bridgedFilePath = null
+}
+
+function readPositiveIntField(rawResult: unknown, fieldName: string): number | undefined {
+  if (!isPlainRecord(rawResult)) return undefined
+  const candidate = rawResult[fieldName]
+  return typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0
+    ? candidate
+    : undefined
+}
+
+function readPositiveRoundedField(rawResult: unknown, fieldName: string): number | undefined {
+  if (!isPlainRecord(rawResult)) return undefined
+  const candidate = rawResult[fieldName]
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
+    ? Math.round(candidate)
+    : undefined
+}
+
+function isUrlMatch(
+  candidateUrl: string,
+  resolvedEventUrl: string,
+  executorUrl: string,
+  logicalUrl: string,
+): boolean {
+  if (executorUrl.length === 0 && logicalUrl.length === 0) return false
+  return (
+    candidateUrl === executorUrl || candidateUrl === logicalUrl || resolvedEventUrl === logicalUrl
+  )
+}
+
+function isStaleStoppedPlaybackId(bus: MutableAudioChannelState, event: AudioEndedEvent): boolean {
+  return (
+    event.playbackId !== undefined &&
+    event.reason === AudioEndedReason.STOPPED &&
+    bus.lastStoppedPlaybackId > 0 &&
+    event.playbackId <= bus.lastStoppedPlaybackId
+  )
+}
+
+function isEndedEventForInFlightPlay(
+  bus: MutableAudioChannelState,
+  inFlight: InFlightPlayState,
+  event: AudioEndedEvent,
+  resolvedEventUrl: string,
+): boolean {
+  if (isStaleStoppedPlaybackId(bus, event)) return false
+
+  if (!bus.isPlaying) {
+    if (event.url.length === 0) return true
+    return isUrlMatch(event.url, resolvedEventUrl, inFlight.executorUrl, inFlight.logicalUrl)
+  }
+
+  // While previous track A stays on `bus`, only treat the event as B's early end when it
+  // unambiguously identifies a newer playbackId or B's distinct URL.
+  if (event.playbackId !== undefined && bus.playbackId > 0) {
+    return event.playbackId > bus.playbackId
+  }
+  const isMatchingNewUrl =
+    event.url.length > 0 &&
+    isUrlMatch(event.url, resolvedEventUrl, inFlight.executorUrl, inFlight.logicalUrl)
+  const isDistinctFromActive =
+    event.url !== bus.executorUrl && event.url !== bus.url && resolvedEventUrl !== bus.url
+  return isMatchingNewUrl && isDistinctFromActive
 }
 
 function parseDeviceListResult(rawResult: unknown): readonly AudioDeviceInfo[] {
@@ -329,15 +417,19 @@ function parseDeviceListResult(rawResult: unknown): readonly AudioDeviceInfo[] {
   }
 
   const parsed: AudioDeviceInfo[] = []
-  for (const item of rawList) {
-    if (!isPlainRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string') {
+  for (const rawDevice of rawList) {
+    if (
+      !isPlainRecord(rawDevice) ||
+      typeof rawDevice.id !== 'string' ||
+      typeof rawDevice.name !== 'string'
+    ) {
       continue
     }
     parsed.push(
       Object.freeze({
-        id: item.id,
-        name: item.name,
-        isDefault: Boolean(item.isDefault),
+        id: rawDevice.id,
+        name: rawDevice.name,
+        isDefault: Boolean(rawDevice.isDefault),
       }),
     )
   }
@@ -352,6 +444,14 @@ function isMethodNotFoundError(error: unknown): boolean {
   )
 }
 
+function isOfflineExecutorState(state: AudioExecutorState): boolean {
+  return (
+    state === AudioExecutorState.ERROR ||
+    state === AudioExecutorState.RECONNECTING ||
+    state === AudioExecutorState.STOPPED
+  )
+}
+
 function validateBase64Payload(rawBase64: string): string {
   const trimmed = rawBase64.trim()
   if (trimmed.length === 0) {
@@ -363,7 +463,7 @@ function validateBase64Payload(rawBase64: string): string {
   return trimmed
 }
 
-function doesEndedEventMatchActiveBus(
+function isEndedEventMatchingActiveBus(
   bus: MutableAudioChannelState,
   event: AudioEndedEvent,
   resolvedEventUrl: string,
@@ -372,17 +472,12 @@ function doesEndedEventMatchActiveBus(
     if (bus.playbackId > 0) {
       return event.playbackId === bus.playbackId
     }
-    if (
-      event.reason === AudioEndedReason.STOPPED &&
-      bus.lastStoppedPlaybackId > 0 &&
-      event.playbackId <= bus.lastStoppedPlaybackId
-    ) {
+    if (isStaleStoppedPlaybackId(bus, event)) {
       return false
     }
   }
   if (event.url.length === 0) return true
-  if (bus.executorUrl.length === 0 && bus.url.length === 0) return false
-  return event.url === bus.executorUrl || event.url === bus.url || resolvedEventUrl === bus.url
+  return isUrlMatch(event.url, resolvedEventUrl, bus.executorUrl, bus.url)
 }
 
 /**
@@ -415,6 +510,9 @@ export class AudioService extends Service implements AudioServiceApi {
   private readonly bridgedUrlAliases = new Map<string, BridgedUrlAlias>()
 
   private activeDeviceId: string
+  private executorGeneration = 1
+  private hasActiveExecutorSession = false
+  private isDisposed = false
   private rpcClient: AudioRpcClient | null = null
   private processManager: ExecutorProcessManager | null = null
   private boundWebui: WebuiAudioSeam | null = null
@@ -493,6 +591,7 @@ export class AudioService extends Service implements AudioServiceApi {
    * cleanup to `serviceCtx.effect`.
    */
   async [Service.init](): Promise<void> {
+    this.isDisposed = false
     await this.serviceCtx.effect(async () => {
       await this.httpBridge.ensureCacheDir()
       await this.httpBridge.sweepExpiredFiles()
@@ -521,6 +620,7 @@ export class AudioService extends Service implements AudioServiceApi {
         )
 
       return async () => {
+        this.isDisposed = true
         disposeWebuiListener()
         this.unbindWebui()
         this.cancelAllPendingHttpBridges()
@@ -540,91 +640,61 @@ export class AudioService extends Service implements AudioServiceApi {
   /**
    * Start audio playback on a single isolated bus (`music` or `voice`).
    *
-   * Bridges `http(s)://` URLs through the DNS-pinning SSRF guard into the controlled
-   * local cache directory as `file://`, preserves `file://` allowlist and `audioBase64`
-   * direct paths, and generation-fences bus state + Auto-Ducking before `player.play`
-   * RPC dispatch so early `player.ended` notifications never strand ducking at 30%.
+   * Reserves `bus.pendingPlaySequence` synchronously before the first `await` so a
+   * concurrent `stop()` or newer `play()` aborts validation, HTTP bridging, and FFmpeg
+   * transcoding without ever issuing a stale `player.play` RPC. Defers overwriting active
+   * bus metadata until `player.play` succeeds so a failed replacement preserves the
+   * currently playing track and active Auto-Ducking in sync with the native executor.
    *
    * @param req - Playback request specifying channel and audio source.
    */
   async play(req: AudioPlayRequest): Promise<void> {
     const channel = normalizeAudioChannel(req.channel)
-    const bus = this.busState[channel]
     const validatedPositionMs =
       req.positionMs !== undefined ? validatePositionMs(req.positionMs) : undefined
-    const prepared = await this.preparePlaySource(channel, bus, req)
+    const validatedBase64 = this.validatePlayRequestInputs(req)
+
+    const bus = this.busState[channel]
+    const playSequence = ++bus.pendingPlaySequence
+    this.cancelPendingHttpBridge(channel)
+    const pendingController = new AbortController()
+    this.pendingBridgeControllers[channel] = pendingController
+
+    let prepared: PreparedPlaySource
+    try {
+      prepared = await this.preparePlaySource(
+        bus,
+        playSequence,
+        req,
+        validatedBase64,
+        pendingController.signal,
+      )
+    } finally {
+      if (this.pendingBridgeControllers[channel] === pendingController) {
+        this.pendingBridgeControllers[channel] = null
+      }
+    }
 
     let rpcClient: AudioRpcClient
     try {
+      this.assertPlaySequenceCurrent(
+        bus,
+        playSequence,
+        pendingController.signal,
+        'Audio play request was superseded before RPC dispatch',
+      )
       rpcClient = this.requireRpcClient()
     } catch (error: unknown) {
-      if (prepared.bridgedFilePath !== null) {
-        await this.httpBridge.cleanupFile(prepared.bridgedFilePath)
-      }
+      await this.cleanupPreparedBridgedFile(prepared)
       throw error
     }
 
-    const previousBridgedFilePath = bus.bridgedFilePath
-    const generation = ++bus.playGeneration
-    bus.playing = true
-    bus.paused = false
-    bus.playbackId = 0
-    bus.title = req.title ?? ''
-    bus.url = prepared.logicalUrl
-    bus.executorUrl = prepared.executorUrl
-    bus.bridgedFilePath = prepared.bridgedFilePath
-    bus.positionMs = validatedPositionMs ?? 0
-    bus.durationMs = 0
-
-    // Arm ducking before awaiting player.play so an early player.ended notification
-    // cleanly invokes onVoiceEnd() without being overwritten by a late onVoiceStart().
-    if (channel === AudioChannel.VOICE) {
-      this.ducking.onVoiceStart()
-    }
-
-    const params = this.assemblePlayRpcParams(channel, req, prepared, validatedPositionMs)
-
-    try {
-      const rawResult = await rpcClient.call(ExecutorRpcMethod.PLAYER_PLAY, params)
-      if (bus.playGeneration === generation && bus.playing && isPlainRecord(rawResult)) {
-        if (
-          typeof rawResult.durationMs === 'number' &&
-          Number.isFinite(rawResult.durationMs) &&
-          rawResult.durationMs > 0
-        ) {
-          bus.durationMs = Math.round(rawResult.durationMs)
-        }
-        if (
-          typeof rawResult.playbackId === 'number' &&
-          Number.isInteger(rawResult.playbackId) &&
-          rawResult.playbackId > 0
-        ) {
-          bus.playbackId = rawResult.playbackId
-        }
-      }
-      if (
-        previousBridgedFilePath !== null &&
-        previousBridgedFilePath !== prepared.bridgedFilePath
-      ) {
-        void this.httpBridge.cleanupFile(previousBridgedFilePath)
-      }
-    } catch (error: unknown) {
-      if (bus.playGeneration === generation) {
-        resetChannelPlayback(bus)
-        if (channel === AudioChannel.VOICE) {
-          this.ducking.onVoiceEnd()
-        }
-      }
-      if (prepared.bridgedFilePath !== null && bus.bridgedFilePath !== prepared.bridgedFilePath) {
-        void this.httpBridge.cleanupFile(prepared.bridgedFilePath)
-      }
-      throw error
-    }
+    await this.executePlayRpc(channel, bus, req, prepared, validatedPositionMs, rpcClient)
   }
 
   /**
    * Stop playback on one bus without disturbing the sibling bus, cancelling any
-   * in-flight HTTP audio download and cleaning up bridged temporary files.
+   * in-flight source preparation or HTTP audio download and cleaning up bridged files.
    *
    * @param channel - Target bus (`music` or `voice`).
    */
@@ -634,6 +704,7 @@ export class AudioService extends Service implements AudioServiceApi {
     bus.pendingPlaySequence += 1
     this.cancelPendingHttpBridge(normalizedChannel)
     const stopGeneration = ++bus.playGeneration
+    bus.inFlightPlay = null
     const activeBridgedFilePath = bus.bridgedFilePath
     if (bus.playbackId > 0) {
       bus.lastStoppedPlaybackId = Math.max(bus.lastStoppedPlaybackId, bus.playbackId)
@@ -664,8 +735,8 @@ export class AudioService extends Service implements AudioServiceApi {
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_PAUSE, {
       channel: normalizedChannel,
     })
-    if (this.busState[normalizedChannel].playing) {
-      this.busState[normalizedChannel].paused = true
+    if (this.busState[normalizedChannel].isPlaying) {
+      this.busState[normalizedChannel].isPaused = true
     }
     if (normalizedChannel === AudioChannel.VOICE) {
       this.ducking.onVoiceEnd()
@@ -682,8 +753,8 @@ export class AudioService extends Service implements AudioServiceApi {
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_RESUME, {
       channel: normalizedChannel,
     })
-    this.busState[normalizedChannel].paused = false
-    if (normalizedChannel === AudioChannel.VOICE && this.busState[normalizedChannel].playing) {
+    this.busState[normalizedChannel].isPaused = false
+    if (normalizedChannel === AudioChannel.VOICE && this.busState[normalizedChannel].isPlaying) {
       this.ducking.onVoiceStart()
     }
   }
@@ -879,11 +950,7 @@ export class AudioService extends Service implements AudioServiceApi {
     }
   }
 
-  private async preparePlaySource(
-    channel: AudioChannel,
-    bus: MutableAudioChannelState,
-    req: AudioPlayRequest,
-  ): Promise<PreparedPlaySource> {
+  private validatePlayRequestInputs(req: AudioPlayRequest): string | undefined {
     const hasUrl = req.url !== undefined
     const hasAudioBase64 = req.audioBase64 !== undefined
     if (!hasUrl && !hasAudioBase64) {
@@ -892,25 +959,188 @@ export class AudioService extends Service implements AudioServiceApi {
         message: 'Audio play request requires either url or audioBase64',
       })
     }
+    return req.audioBase64 !== undefined ? validateBase64Payload(req.audioBase64) : undefined
+  }
 
+  private assertPlaySequenceCurrent(
+    bus: MutableAudioChannelState,
+    playSequence: number,
+    signal: AbortSignal,
+    message: string,
+  ): void {
+    if (bus.pendingPlaySequence === playSequence && !signal.aborted && !this.isDisposed) return
+    throw createAudioError({
+      code: AudioErrorCode.RPC_ABORTED,
+      message,
+    })
+  }
+
+  private async cleanupPreparedBridgedFile(prepared: PreparedPlaySource): Promise<void> {
+    if (prepared.bridgedFilePath !== null) {
+      await this.httpBridge.cleanupFile(prepared.bridgedFilePath)
+    }
+  }
+
+  private async executePlayRpc(
+    channel: AudioChannel,
+    bus: MutableAudioChannelState,
+    req: AudioPlayRequest,
+    prepared: PreparedPlaySource,
+    validatedPositionMs: number | undefined,
+    rpcClient: AudioRpcClient,
+  ): Promise<void> {
+    const previousBridgedFilePath = bus.isPlaying ? bus.bridgedFilePath : null
+    const isPreviouslyPlaying = bus.isPlaying
+    const isPreviouslyPaused = bus.isPaused
+    const generation = ++bus.playGeneration
+    const inFlight: InFlightPlayState = {
+      generation,
+      logicalUrl: prepared.logicalUrl,
+      executorUrl: prepared.executorUrl,
+      bridgedFilePath: prepared.bridgedFilePath,
+      hasPreviousEnded: false,
+      hasNewPlayEndedEarly: false,
+    }
+    bus.inFlightPlay = inFlight
+
+    // Arm ducking before awaiting player.play when voice is not already actively ducking
+    // so an early player.ended notification cleanly invokes onVoiceEnd() without being
+    // overwritten by a late onVoiceStart().
+    if (channel === AudioChannel.VOICE && (!isPreviouslyPlaying || isPreviouslyPaused)) {
+      this.ducking.onVoiceStart()
+    }
+
+    const params = this.assemblePlayRpcParams(channel, req, prepared, validatedPositionMs)
+    try {
+      const rawResult = await rpcClient.call(ExecutorRpcMethod.PLAYER_PLAY, params)
+      this.commitPlayResult(
+        channel,
+        bus,
+        req,
+        prepared,
+        validatedPositionMs,
+        inFlight,
+        previousBridgedFilePath,
+        rawResult,
+      )
+    } catch (error: unknown) {
+      this.handlePlayRpcError(
+        channel,
+        bus,
+        prepared,
+        inFlight,
+        isPreviouslyPlaying,
+        isPreviouslyPaused,
+      )
+      throw error
+    }
+  }
+
+  private commitPlayResult(
+    channel: AudioChannel,
+    bus: MutableAudioChannelState,
+    req: AudioPlayRequest,
+    prepared: PreparedPlaySource,
+    validatedPositionMs: number | undefined,
+    inFlight: InFlightPlayState,
+    previousBridgedFilePath: string | null,
+    rawResult: unknown,
+  ): void {
+    if (bus.inFlightPlay === inFlight) {
+      bus.inFlightPlay = null
+    }
+    if (bus.playGeneration !== inFlight.generation) {
+      this.cleanupUnusedBridgedFile(prepared.bridgedFilePath, bus.bridgedFilePath)
+    } else if (inFlight.hasNewPlayEndedEarly) {
+      markActiveTrackEnded(bus)
+    } else {
+      bus.isPlaying = true
+      bus.isPaused = false
+      bus.playbackId = readPositiveIntField(rawResult, RPC_FIELD_PLAYBACK_ID) ?? 0
+      bus.title = req.title ?? ''
+      bus.url = prepared.logicalUrl
+      bus.executorUrl = prepared.executorUrl
+      bus.bridgedFilePath = prepared.bridgedFilePath
+      bus.positionMs = validatedPositionMs ?? 0
+      bus.durationMs = readPositiveRoundedField(rawResult, RPC_FIELD_DURATION_MS) ?? 0
+      if (channel === AudioChannel.VOICE && inFlight.hasPreviousEnded) {
+        this.ducking.onVoiceStart()
+      }
+    }
+
+    if (previousBridgedFilePath !== prepared.bridgedFilePath) {
+      this.cleanupUnusedBridgedFile(previousBridgedFilePath, bus.bridgedFilePath)
+    }
+  }
+
+  private cleanupUnusedBridgedFile(
+    candidateFilePath: string | null,
+    activeFilePath: string | null,
+  ): void {
+    if (candidateFilePath !== null && candidateFilePath !== activeFilePath) {
+      void this.httpBridge.cleanupFile(candidateFilePath)
+    }
+  }
+
+  private handlePlayRpcError(
+    channel: AudioChannel,
+    bus: MutableAudioChannelState,
+    prepared: PreparedPlaySource,
+    inFlight: InFlightPlayState,
+    isPreviouslyPlaying: boolean,
+    isPreviouslyPaused: boolean,
+  ): void {
+    if (bus.inFlightPlay === inFlight) {
+      bus.inFlightPlay = null
+    }
+    this.cleanupUnusedBridgedFile(prepared.bridgedFilePath, bus.bridgedFilePath)
+    if (bus.playGeneration !== inFlight.generation) return
+
+    // Native executor keeps the previous track playing when replacement decode fails;
+    // preserve its active state, temp file, and voice auto-ducking while online.
+    if (isPreviouslyPlaying && !inFlight.hasPreviousEnded && this.connected) {
+      if (channel === AudioChannel.VOICE && isPreviouslyPaused) {
+        this.ducking.onVoiceEnd()
+      }
+      return
+    }
+
+    if (inFlight.hasPreviousEnded) {
+      markActiveTrackEnded(bus)
+    } else {
+      resetChannelPlayback(bus)
+    }
+    if (channel === AudioChannel.VOICE) {
+      this.ducking.onVoiceEnd()
+    }
+  }
+
+  private async preparePlaySource(
+    bus: MutableAudioChannelState,
+    playSequence: number,
+    req: AudioPlayRequest,
+    validatedBase64: string | undefined,
+    signal: AbortSignal,
+  ): Promise<PreparedPlaySource> {
     const validatedUrl =
       req.url !== undefined
         ? await validateAudioSourceUrl(req.url, this.allowedFileRoots)
         : undefined
-    const validatedBase64 =
-      req.audioBase64 !== undefined ? validateBase64Payload(req.audioBase64) : undefined
+    this.assertPlaySequenceCurrent(
+      bus,
+      playSequence,
+      signal,
+      'Audio play request was superseded during source validation',
+    )
 
     this.requireRpcClient()
-
-    const playSequence = ++bus.pendingPlaySequence
-    this.cancelPendingHttpBridge(channel)
 
     if (
       validatedUrl !== undefined &&
       validatedBase64 === undefined &&
       isHttpAudioUrl(validatedUrl)
     ) {
-      return this.bridgeHttpSourceForChannel(channel, bus, playSequence, validatedUrl, req)
+      return this.bridgeHttpSourceForChannel(bus, playSequence, validatedUrl, req, signal)
     }
 
     const basePrepared: PreparedPlaySource = {
@@ -923,100 +1153,65 @@ export class AudioService extends Service implements AudioServiceApi {
         (validatedUrl !== undefined ? inferAudioFormatFromUrl(validatedUrl) : undefined),
       shouldForwardHeaders: req.headers !== undefined,
     }
-    return this.maybeTranscodeFileSource(channel, bus, playSequence, basePrepared)
+    return this.transcodeAndRecordAlias(bus, playSequence, basePrepared, signal)
   }
 
   private async bridgeHttpSourceForChannel(
-    channel: AudioChannel,
     bus: MutableAudioChannelState,
     playSequence: number,
     validatedUrl: string,
     req: AudioPlayRequest,
+    signal: AbortSignal,
   ): Promise<PreparedPlaySource> {
-    const bridgeController = new AbortController()
-    this.pendingBridgeControllers[channel] = bridgeController
+    const bridged = await this.httpBridge.bridgeUrl(validatedUrl, {
+      headers: req.headers,
+      formatHint: req.format,
+      signal,
+    })
 
     try {
-      const bridged = await this.httpBridge.bridgeUrl(validatedUrl, {
-        headers: req.headers,
-        formatHint: req.format,
-        signal: bridgeController.signal,
-      })
-
-      if (bus.pendingPlaySequence !== playSequence || bridgeController.signal.aborted) {
-        await this.httpBridge.cleanupFile(bridged.filePath)
-        throw createAudioError({
-          code: AudioErrorCode.RPC_ABORTED,
-          message: 'HTTP audio play request was superseded before playback started',
-        })
-      }
-
-      const initialPrepared: PreparedPlaySource = {
-        logicalUrl: validatedUrl,
-        executorUrl: bridged.fileUrl,
-        bridgedFilePath: bridged.filePath,
-        validatedBase64: undefined,
-        format: req.format ?? bridged.format,
-        shouldForwardHeaders: false,
-      }
-      const finalPrepared = await this.transcodeIfRequiredWithSignal(
+      this.assertPlaySequenceCurrent(
         bus,
         playSequence,
-        initialPrepared,
-        bridgeController.signal,
+        signal,
+        'HTTP audio play request was superseded before playback started',
       )
-      if (finalPrepared.bridgedFilePath !== null) {
-        this.recordBridgedUrlAlias(
-          finalPrepared.executorUrl,
-          validatedUrl,
-          finalPrepared.bridgedFilePath,
-        )
-      }
-      return finalPrepared
-    } finally {
-      if (this.pendingBridgeControllers[channel] === bridgeController) {
-        this.pendingBridgeControllers[channel] = null
-      }
+    } catch (error: unknown) {
+      await this.httpBridge.cleanupFile(bridged.filePath)
+      throw error
     }
+
+    const initialPrepared: PreparedPlaySource = {
+      logicalUrl: validatedUrl,
+      executorUrl: bridged.fileUrl,
+      bridgedFilePath: bridged.filePath,
+      validatedBase64: undefined,
+      format: req.format ?? bridged.format,
+      shouldForwardHeaders: false,
+    }
+    return this.transcodeAndRecordAlias(bus, playSequence, initialPrepared, signal)
   }
 
-  private async maybeTranscodeFileSource(
-    channel: AudioChannel,
+  private async transcodeAndRecordAlias(
     bus: MutableAudioChannelState,
     playSequence: number,
     prepared: PreparedPlaySource,
+    signal: AbortSignal,
   ): Promise<PreparedPlaySource> {
-    if (
-      prepared.validatedBase64 !== undefined ||
-      !prepared.executorUrl.startsWith('file:') ||
-      this.config.ffmpegPath.trim().length === 0 ||
-      !needsFfmpegTranscode(prepared.format, this.rpcClient?.helloInfo?.features)
-    ) {
-      return prepared
-    }
-
-    const controller = new AbortController()
-    this.pendingBridgeControllers[channel] = controller
-    try {
-      const transcoded = await this.transcodeIfRequiredWithSignal(
-        bus,
-        playSequence,
-        prepared,
-        controller.signal,
+    const finalPrepared = await this.transcodeIfRequiredWithSignal(
+      bus,
+      playSequence,
+      prepared,
+      signal,
+    )
+    if (finalPrepared.bridgedFilePath !== null) {
+      this.recordBridgedUrlAlias(
+        finalPrepared.executorUrl,
+        finalPrepared.logicalUrl,
+        finalPrepared.bridgedFilePath,
       )
-      if (transcoded.bridgedFilePath !== null) {
-        this.recordBridgedUrlAlias(
-          transcoded.executorUrl,
-          prepared.logicalUrl,
-          transcoded.bridgedFilePath,
-        )
-      }
-      return transcoded
-    } finally {
-      if (this.pendingBridgeControllers[channel] === controller) {
-        this.pendingBridgeControllers[channel] = null
-      }
     }
+    return finalPrepared
   }
 
   private async transcodeIfRequiredWithSignal(
@@ -1027,33 +1222,55 @@ export class AudioService extends Service implements AudioServiceApi {
   ): Promise<PreparedPlaySource> {
     const ffmpegBinary = this.config.ffmpegPath.trim()
     if (
+      prepared.validatedBase64 !== undefined ||
       ffmpegBinary.length === 0 ||
-      !prepared.executorUrl.startsWith('file:') ||
+      !prepared.executorUrl.startsWith(FILE_URL_PREFIX) ||
       !needsFfmpegTranscode(prepared.format, this.rpcClient?.helloInfo?.features)
     ) {
       return prepared
     }
 
-    const outputDir = await this.httpBridge.ensureCacheDir()
-    const inputPath = fileURLToPath(prepared.executorUrl)
-    const transcoded = await transcodeAudioFileToWav({
-      ffmpegPath: ffmpegBinary,
-      inputPath,
-      outputDir,
-      timeoutMs: this.runtimeOptions.ffmpegTranscodeTimeoutMs,
-      signal,
-      execFileFn: this.runtimeOptions.ffmpegExecFile,
-    })
-
-    if (prepared.bridgedFilePath !== null) {
-      await this.httpBridge.cleanupFile(prepared.bridgedFilePath)
+    let outputDir: string
+    try {
+      outputDir = await this.httpBridge.ensureCacheDir()
+      this.assertPlaySequenceCurrent(
+        bus,
+        playSequence,
+        signal,
+        'Audio transcode play request was superseded before transcoding started',
+      )
+    } catch (error: unknown) {
+      await this.cleanupPreparedBridgedFile(prepared)
+      throw error
     }
-    if (bus.pendingPlaySequence !== playSequence || signal.aborted) {
-      await this.httpBridge.cleanupFile(transcoded.filePath)
-      throw createAudioError({
-        code: AudioErrorCode.RPC_ABORTED,
-        message: 'Audio transcode play request was superseded before playback started',
+
+    const inputPath = fileURLToPath(prepared.executorUrl)
+    let transcoded: Awaited<ReturnType<typeof transcodeAudioFileToWav>>
+    try {
+      transcoded = await transcodeAudioFileToWav({
+        ffmpegPath: ffmpegBinary,
+        inputPath,
+        outputDir,
+        timeoutMs: this.runtimeOptions.ffmpegTranscodeTimeoutMs,
+        signal,
+        execFileFn: this.runtimeOptions.ffmpegExecFile,
       })
+    } catch (error: unknown) {
+      await this.cleanupPreparedBridgedFile(prepared)
+      throw error
+    }
+
+    await this.cleanupPreparedBridgedFile(prepared)
+    try {
+      this.assertPlaySequenceCurrent(
+        bus,
+        playSequence,
+        signal,
+        'Audio transcode play request was superseded before playback started',
+      )
+    } catch (error: unknown) {
+      await this.httpBridge.cleanupFile(transcoded.filePath)
+      throw error
     }
 
     return {
@@ -1129,69 +1346,123 @@ export class AudioService extends Service implements AudioServiceApi {
     })
   }
 
+  private emitEndedEvent(
+    channel: AudioChannel,
+    url: string,
+    reason: AudioEndedReason,
+    executorGeneration: number,
+    playbackId?: number,
+    error?: string,
+  ): void {
+    this.serviceCtx.emit(
+      AUDIO_EVENT_ENDED,
+      Object.freeze({
+        channel,
+        url,
+        reason,
+        executorGeneration,
+        ...(playbackId !== undefined ? { playbackId } : {}),
+        ...(error !== undefined ? { error } : {}),
+      }),
+    )
+  }
+
   private handleExecutorEnded(event: AudioEndedEvent): void {
     const bus = this.busState[event.channel]
     const alias = event.url.length > 0 ? this.bridgedUrlAliases.get(event.url) : undefined
     const resolvedEventUrl = alias !== undefined ? alias.originalUrl : event.url
+    const inFlight = bus.inFlightPlay
 
-    if (bus.playing) {
-      if (!doesEndedEventMatchActiveBus(bus, event, resolvedEventUrl)) {
-        if (alias !== undefined && bus.bridgedFilePath !== alias.filePath) {
-          void this.httpBridge.cleanupFile(alias.filePath)
-        }
-        return
-      }
-
-      const endedBridgedFilePath = bus.bridgedFilePath ?? alias?.filePath ?? null
-      const emittedUrl = bus.url.length > 0 ? bus.url : resolvedEventUrl
-      bus.playGeneration += 1
-      bus.playing = false
-      bus.paused = false
-      bus.playbackId = 0
-      bus.positionMs = 0
-      bus.executorUrl = ''
-      bus.bridgedFilePath = null
-
-      if (endedBridgedFilePath !== null) {
-        void this.httpBridge.cleanupFile(endedBridgedFilePath)
-      }
-      if (event.channel === AudioChannel.VOICE) {
-        this.ducking.onVoiceEnd()
-      }
-
-      this.serviceCtx.emit(
-        AUDIO_EVENT_ENDED,
-        Object.freeze({
-          channel: event.channel,
-          url: emittedUrl,
-          reason: event.reason,
-          ...(event.playbackId !== undefined ? { playbackId: event.playbackId } : {}),
-          ...(event.error !== undefined ? { error: event.error } : {}),
-        }),
-      )
+    if (inFlight !== null && isEndedEventForInFlightPlay(bus, inFlight, event, resolvedEventUrl)) {
+      this.handleInFlightEarlyEnded(bus, inFlight, event, alias, resolvedEventUrl)
       return
     }
-
+    if (bus.isPlaying) {
+      this.handleActiveBusEnded(bus, inFlight, event, alias, resolvedEventUrl)
+      return
+    }
     if (alias !== undefined) {
       void this.httpBridge.cleanupFile(alias.filePath)
     }
     if (event.reason === AudioEndedReason.STOPPED) {
-      this.serviceCtx.emit(
-        AUDIO_EVENT_ENDED,
-        Object.freeze({
-          channel: event.channel,
-          url: resolvedEventUrl,
-          reason: event.reason,
-          ...(event.playbackId !== undefined ? { playbackId: event.playbackId } : {}),
-          ...(event.error !== undefined ? { error: event.error } : {}),
-        }),
+      this.emitEndedEvent(
+        event.channel,
+        resolvedEventUrl,
+        event.reason,
+        this.executorGeneration,
+        event.playbackId,
+        event.error,
       )
     }
   }
 
+  private handleInFlightEarlyEnded(
+    bus: MutableAudioChannelState,
+    inFlight: InFlightPlayState,
+    event: AudioEndedEvent,
+    alias: BridgedUrlAlias | undefined,
+    resolvedEventUrl: string,
+  ): void {
+    inFlight.hasNewPlayEndedEarly = true
+    if (bus.isPlaying) {
+      inFlight.hasPreviousEnded = true
+      this.cleanupUnusedBridgedFile(bus.bridgedFilePath, inFlight.bridgedFilePath)
+      markActiveTrackEnded(bus)
+    }
+    const endedBridgedFilePath = inFlight.bridgedFilePath ?? alias?.filePath ?? null
+    const emittedUrl = inFlight.logicalUrl.length > 0 ? inFlight.logicalUrl : resolvedEventUrl
+    this.finalizeEndedNotification(event, emittedUrl, endedBridgedFilePath)
+  }
+
+  private handleActiveBusEnded(
+    bus: MutableAudioChannelState,
+    inFlight: InFlightPlayState | null,
+    event: AudioEndedEvent,
+    alias: BridgedUrlAlias | undefined,
+    resolvedEventUrl: string,
+  ): void {
+    if (!isEndedEventMatchingActiveBus(bus, event, resolvedEventUrl)) {
+      this.cleanupUnusedBridgedFile(alias?.filePath ?? null, bus.bridgedFilePath)
+      return
+    }
+
+    const endedBridgedFilePath = bus.bridgedFilePath ?? alias?.filePath ?? null
+    const emittedUrl = bus.url.length > 0 ? bus.url : resolvedEventUrl
+    if (inFlight !== null) {
+      // Keep playGeneration unchanged so an in-flight replacement play sees hasPreviousEnded
+      // and does not restore the already-ended track if the replacement RPC subsequently fails.
+      inFlight.hasPreviousEnded = true
+    } else {
+      bus.playGeneration += 1
+    }
+    markActiveTrackEnded(bus)
+    this.finalizeEndedNotification(event, emittedUrl, endedBridgedFilePath)
+  }
+
+  private finalizeEndedNotification(
+    event: AudioEndedEvent,
+    emittedUrl: string,
+    endedBridgedFilePath: string | null,
+  ): void {
+    if (endedBridgedFilePath !== null) {
+      void this.httpBridge.cleanupFile(endedBridgedFilePath)
+    }
+    if (event.channel === AudioChannel.VOICE) {
+      this.ducking.onVoiceEnd()
+    }
+    this.emitEndedEvent(
+      event.channel,
+      emittedUrl,
+      event.reason,
+      this.executorGeneration,
+      event.playbackId,
+      event.error,
+    )
+  }
+
   private handleExecutorProgress(event: AudioProgressEvent): void {
     const bus = this.busState[event.channel]
-    if (!bus.playing) return
+    if (!bus.isPlaying) return
     bus.positionMs = event.positionMs
     if (event.durationMs > 0) {
       bus.durationMs = event.durationMs
@@ -1224,6 +1495,7 @@ export class AudioService extends Service implements AudioServiceApi {
     }> = []
 
     if (event.state === AudioExecutorState.ONLINE) {
+      this.hasActiveExecutorSession = true
       const helloInfo = this.rpcClient?.helloInfo
       if (helloInfo?.isFallbackNull === true) {
         this.serviceCtx.logger(AUDIO_LOGGER_SCOPE).warn(
@@ -1237,16 +1509,18 @@ export class AudioService extends Service implements AudioServiceApi {
       }
     }
 
-    if (
-      event.state === AudioExecutorState.ERROR ||
-      event.state === AudioExecutorState.RECONNECTING ||
-      event.state === AudioExecutorState.STOPPED
-    ) {
+    let interruptedGeneration = this.executorGeneration
+    if (isOfflineExecutorState(event.state)) {
+      interruptedGeneration = this.executorGeneration
+      if (this.hasActiveExecutorSession) {
+        this.hasActiveExecutorSession = false
+        this.executorGeneration += 1
+      }
       this.cancelAllPendingHttpBridges()
-      for (const channel of [AudioChannel.MUSIC, AudioChannel.VOICE] as const) {
+      for (const channel of ALL_AUDIO_CHANNELS) {
         const bus = this.busState[channel]
         bus.playGeneration += 1
-        if (bus.playing) {
+        if (bus.isPlaying) {
           interruptedBuses.push({
             channel,
             url: bus.url,
@@ -1267,14 +1541,13 @@ export class AudioService extends Service implements AudioServiceApi {
     this.serviceCtx.emit(AUDIO_EVENT_EXECUTOR_STATE, event)
 
     for (const interrupted of interruptedBuses) {
-      this.serviceCtx.emit(
-        AUDIO_EVENT_ENDED,
-        Object.freeze({
-          channel: interrupted.channel,
-          url: interrupted.url,
-          reason: AudioEndedReason.ERROR,
-          ...(event.message !== undefined ? { error: event.message } : {}),
-        }),
+      this.emitEndedEvent(
+        interrupted.channel,
+        interrupted.url,
+        AudioEndedReason.ERROR,
+        interruptedGeneration,
+        undefined,
+        event.message,
       )
     }
   }
@@ -1299,12 +1572,14 @@ export class AudioService extends Service implements AudioServiceApi {
 
   private syncWebuiBindings(): void {
     const candidate = this.serviceCtx.get(WEBUI_SERVICE_KEY, true) as WebuiAudioSeam | undefined
-    const webui = typeof candidate?.registerRpc === 'function' ? candidate : null
+    const rawRegisterRpc =
+      typeof candidate?.registerRpc === 'function' ? candidate.registerRpc : null
+    const webui = rawRegisterRpc !== null ? (candidate as WebuiAudioSeam) : null
     if (webui === this.boundWebui) return
     this.unbindWebui()
-    if (webui === null || typeof webui.registerRpc !== 'function') return
+    if (webui === null || rawRegisterRpc === null) return
 
-    const registerRpc = webui.registerRpc.bind(webui)
+    const registerRpc = rawRegisterRpc.bind(webui)
     const disposables: Disposable[] = [
       ...this.registerWebuiReadRpcs(registerRpc),
       ...this.registerWebuiWriteRpcs(registerRpc),
@@ -1378,8 +1653,11 @@ export class AudioService extends Service implements AudioServiceApi {
   }
 
   private resetAllBusPlayback(): void {
-    resetChannelPlayback(this.busState[AudioChannel.MUSIC])
-    resetChannelPlayback(this.busState[AudioChannel.VOICE])
+    for (const channel of ALL_AUDIO_CHANNELS) {
+      const bus = this.busState[channel]
+      resetChannelPlayback(bus)
+      bus.lastStoppedPlaybackId = 0
+    }
   }
 
   private requireRpcClient(): AudioRpcClient {

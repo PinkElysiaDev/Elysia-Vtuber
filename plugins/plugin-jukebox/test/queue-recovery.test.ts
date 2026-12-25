@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
@@ -75,6 +75,11 @@ const SILENT_LOG_DESTINATION = { write: (): void => {} }
 const TEMP_PREFIX = 'elysia-jukebox-queue-'
 const PUBLIC_IP = '93.184.216.34'
 const BASE_CLOCK_MS = 1_745_000_000_000
+const RETRY_TEST_CLOCK_MS = 1_750_000_000_000
+const MICROTASK_FLUSH_TICKS = 8
+const MICROTASK_FLUSH_DELAY_MS = 10
+const UNRESOLVABLE_SONG_ID = '186001'
+const NOW_PLAYING_JSON_RELATIVE_PATH = 'data/jukebox/now-playing.json'
 
 class TestConfigService extends Service implements ConfigService {
   static readonly provide = 'config' as const
@@ -280,6 +285,20 @@ class MockChatBot extends Bot {
   }
 }
 
+function buildMockStreamUrl(track: Pick<JukeboxTrack, 'source' | 'songId'>): string {
+  return `https://m7.music.126.net/stream/${track.source}/${track.songId}.mp3`
+}
+
+interface NowPlayingExportSnapshot {
+  readonly isPlaying: boolean
+  readonly track: { readonly title: string } | null
+}
+
+async function readNowPlayingJson(workspaceRoot: string): Promise<NowPlayingExportSnapshot> {
+  const raw = await readFile(path.join(workspaceRoot, NOW_PLAYING_JSON_RELATIVE_PATH), 'utf8')
+  return JSON.parse(raw) as NowPlayingExportSnapshot
+}
+
 function createScriptedAdapter(
   kind: MusicSourceKind,
   catalog: readonly JukeboxTrack[],
@@ -301,14 +320,14 @@ function createScriptedAdapter(
       return catalog.find((track) => track.songId === songId) ?? null
     },
     async resolveStream(track: JukeboxTrack) {
-      return { url: `https://m7.music.126.net/stream/${track.source}/${track.songId}.mp3` }
+      return { url: buildMockStreamUrl(track) }
     },
   }
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let tick = 0; tick < 8; tick += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  for (let tick = 0; tick < MICROTASK_FLUSH_TICKS; tick += 1) {
+    await new Promise((resolve) => setTimeout(resolve, MICROTASK_FLUSH_DELAY_MS))
   }
 }
 
@@ -533,11 +552,9 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
     const npTxt = await readFile(path.join(workspaceRoot, 'data/jukebox/now-playing.txt'), 'utf8')
     expect(npTxt).toContain('稻香')
     expect(npTxt).toContain('Alice')
-    const npJson = JSON.parse(
-      await readFile(path.join(workspaceRoot, 'data/jukebox/now-playing.json'), 'utf8'),
-    ) as { isPlaying: boolean; track: { title: string } }
+    const npJson = await readNowPlayingJson(workspaceRoot)
     expect(npJson.isPlaying).toBe(true)
-    expect(npJson.track.title).toBe('稻香')
+    expect(npJson.track?.title).toBe('稻香')
     const npDirFiles = await readdir(path.join(workspaceRoot, 'data/jukebox'))
     expect(npDirFiles.some((name) => name.includes('.tmp'))).toBe(false)
 
@@ -773,7 +790,7 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
 
     // Write a real local audio file to also exercise the local source end-to-end.
     const localDir = path.join(workspaceRoot, 'data', 'music')
-    await import('node:fs/promises').then((fs) => fs.mkdir(localDir, { recursive: true }))
+    await mkdir(localDir, { recursive: true })
     await writeFile(path.join(localDir, 'Elysia - 星海.mp3'), 'ID3-local-audio')
 
     const { kernel, audio } = await createRuntimeHarness({
@@ -945,7 +962,7 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
     tempDirs.push(workspaceRoot)
 
     const localDir = path.join(workspaceRoot, 'data', 'music')
-    await import('node:fs/promises').then((fs) => fs.mkdir(localDir, { recursive: true }))
+    await mkdir(localDir, { recursive: true })
     await writeFile(path.join(localDir, 'Artist - LocalHit.mp3'), 'ID3-local')
 
     let dnsLookupCalls = 0
@@ -1065,7 +1082,7 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
       const writtenContents = new Map<string, string>()
       const retryErrors: number[] = []
       const writer = new NowPlayingWriter('data/now-playing.txt', tempDir, {
-        now: () => 1_750_000_000_000,
+        now: () => RETRY_TEST_CLOCK_MS,
         maxRetryAttempts: 3,
         retryBaseDelayMs: 15,
         onRetryError: (_err, attempt) => {
@@ -1095,7 +1112,7 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
         userName: 'FanA',
         isIdle: false,
         priority: 0,
-        requestedAt: 1_750_000_000_000,
+        requestedAt: RETRY_TEST_CLOCK_MS,
         state: JukeboxQueueItemState.PLAYING,
       }
       const trackB = { ...trackA, id: 'item-b', songId: 'b.mp3', title: 'Track Beta' }
@@ -1126,5 +1143,102 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
     } finally {
       await rm(tempDir, { recursive: true, force: true })
     }
+  })
+
+  it('VT-L7: playNow on an unresolvable track throws, marks A skipped and B failed, and advances to C or clears export to idle', async () => {
+    const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), TEMP_PREFIX))
+    tempDirs.push(workspaceRoot)
+
+    const baseAdapter = createScriptedAdapter(MusicSourceKind.NETEASE, SAMPLE_NETEASE_TRACKS)
+    const selectiveAdapter: MusicSourceAdapter = {
+      ...baseAdapter,
+      async resolveStream(track: JukeboxTrack) {
+        if (track.songId === UNRESOLVABLE_SONG_ID) {
+          throw new Error('stream expired')
+        }
+        return { url: buildMockStreamUrl(track) }
+      },
+    }
+
+    const { kernel, audio } = await createRuntimeHarness({
+      rootDir: workspaceRoot,
+      adapters: { [MusicSourceKind.NETEASE]: selectiveAdapter },
+      jukeboxConfig: {
+        enabledSources: [MusicSourceKind.NETEASE],
+        defaultSource: MusicSourceKind.NETEASE,
+        userCooldownSec: 0,
+        maxPerUser: 5,
+        idleEnabled: false,
+      },
+    })
+    activeKernel = kernel
+
+    // Case 1: A ("稻香") playing, B ("晴天", unresolvable) and C ("七里香", valid) queued.
+    await kernel.root.jukebox.enqueue({ queryOrTrack: '稻香', userId: 'u-1', userName: 'Alice' })
+    const unresolvableItem = await kernel.root.jukebox.enqueue({
+      queryOrTrack: '晴天',
+      userId: 'u-2',
+      userName: 'Bob',
+    })
+    await kernel.root.jukebox.enqueue({ queryOrTrack: '七里香', userId: 'u-3', userName: 'Carol' })
+
+    await expect(kernel.root.jukebox.playNow(unresolvableItem.id)).rejects.toSatisfy(
+      (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.UPSTREAM_ERROR,
+    )
+
+    expect(kernel.root.jukebox.getSnapshot().current?.title).toBe('七里香')
+    expect(kernel.root.jukebox.getSnapshot().queue).toHaveLength(0)
+
+    const nowPlayingWithNextTrack = await readNowPlayingJson(workspaceRoot)
+    expect(nowPlayingWithNextTrack.isPlaying).toBe(true)
+    expect(nowPlayingWithNextTrack.track?.title).toBe('七里香')
+
+    const historyAfterCase1 = await asJukeboxDb(kernel.root.db.kysely)
+      .selectFrom('jukebox__play_history')
+      .selectAll()
+      .execute()
+    expect(
+      historyAfterCase1.find(
+        (row) => row.title === '稻香' && row.status === JukeboxPlayStatus.SKIPPED,
+      ),
+    ).toBeDefined()
+    expect(
+      historyAfterCase1.find(
+        (row) => row.title === '晴天' && row.status === JukeboxPlayStatus.FAILED,
+      ),
+    ).toBeDefined()
+
+    // Case 2: C ("七里香") playing, only unresolvable D ("晴天") queued -> clears snapshot & OBS export to idle.
+    const lastUnresolvableItem = await kernel.root.jukebox.enqueue({
+      queryOrTrack: '晴天',
+      userId: 'u-4',
+      userName: 'Dave',
+    })
+    await expect(kernel.root.jukebox.playNow(lastUnresolvableItem.id)).rejects.toSatisfy(
+      (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.UPSTREAM_ERROR,
+    )
+
+    expect(kernel.root.jukebox.getSnapshot().current).toBeNull()
+    const nowPlayingWhenIdle = await readNowPlayingJson(workspaceRoot)
+    expect(nowPlayingWhenIdle.isPlaying).toBe(false)
+    expect(nowPlayingWhenIdle.track).toBeNull()
+
+    // Case 3: executor offline during playNow -> throws AUDIO_UNAVAILABLE and leaves queue paused.
+    await kernel.root.jukebox.enqueue({
+      queryOrTrack: '夜曲',
+      userId: 'u-5',
+      userName: 'Eve',
+    })
+    expect(kernel.root.jukebox.getSnapshot().current?.title).toBe('夜曲')
+    const offlineTargetItem = await kernel.root.jukebox.enqueue({
+      queryOrTrack: '稻香',
+      userId: 'u-6',
+      userName: 'Frank',
+    })
+    audio.connected = false
+    await expect(kernel.root.jukebox.playNow(offlineTargetItem.id)).rejects.toSatisfy(
+      (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.AUDIO_UNAVAILABLE,
+    )
+    expect(kernel.root.jukebox.getSnapshot().current).toBeNull()
   })
 })
