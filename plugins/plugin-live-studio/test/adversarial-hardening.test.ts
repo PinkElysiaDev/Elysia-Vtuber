@@ -81,6 +81,17 @@ const BASE_TIME_MS = 1_736_300_000_000
 const TEST_MODEL_ID = 'mock/live-vtuber-hardening'
 const ROOM_ID = '99887766'
 const REAL_BILILIVE_BOT_ID = 'real-bili-bot-42'
+const HTTP_STATUS_OK = 200
+const HTTP_STATUS_UNAUTHORIZED = 401
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const WS_CLOSE_MESSAGE_TOO_BIG = 1_009
+const OVERSIZED_WS_PAYLOAD_BYTES = 8_192
+const SLOW_CONSUMER_DROP_FRAMES = 4
+const DANMAKU_PACING_TEST_MS = 500
+const TOKEN_EXPIRY_WINDOW_MS = 5_000
+const TEST_MODEL_CONTEXT_WINDOW = 32_000
+const TEST_MODEL_MAX_OUTPUT_TOKENS = 1_024
 
 interface ScheduledTask {
   readonly id: number
@@ -365,6 +376,79 @@ function expectWsRejectedStatus(
   })
 }
 
+async function mountCoreRuntimeServices(kernel: KernelHandle): Promise<void> {
+  await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
+  await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+}
+
+function registerMockLlmProvider(
+  kernel: KernelHandle,
+  responseText: string,
+  onStreamRequest?: (request: LlmStreamRequest) => void,
+): void {
+  kernel.root.llm.registerProvider({
+    id: 'mock',
+    displayName: 'Mock LLM',
+    listModels: () => [
+      {
+        id: TEST_MODEL_ID,
+        providerId: 'mock',
+        displayName: 'Mock VTuber',
+        capabilities: {
+          contextWindow: TEST_MODEL_CONTEXT_WINDOW,
+          maxOutputTokens: TEST_MODEL_MAX_OUTPUT_TOKENS,
+          supportsVision: false,
+          supportsTools: true,
+          supportsThinking: false,
+          supportsPromptCache: false,
+        },
+      },
+    ],
+    stream: async function* (request: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
+      onStreamRequest?.(request)
+      yield { type: 'block_start', index: 0, blockType: 'text' }
+      yield { type: 'text_delta', index: 0, text: responseText }
+      yield { type: 'block_stop', index: 0 }
+      yield { type: 'message_stop', finishReason: FinishReason.STOP }
+    },
+  })
+}
+
+function createStubBililiveServiceClass(onSendDanmaku?: (roomId: string, text: string) => void) {
+  return class StubBililiveService extends Service {
+    static readonly provide = 'bililive' as const
+    constructor(ctx: Context) {
+      super(ctx, 'bililive')
+    }
+    getRooms() {
+      return [
+        {
+          id: REAL_BILILIVE_BOT_ID,
+          roomId: ROOM_ID,
+          mode: 'hybrid' as const,
+          status: 'online' as const,
+          activeSessionId: 'sess-hardening',
+          onlineCount: 42,
+          canSendDanmaku: true,
+        },
+      ]
+    }
+    async getActiveSession() {
+      return { id: 'sess-hardening', startedAt: BASE_TIME_MS }
+    }
+    async sendDanmaku(roomId: string, text: string) {
+      onSendDanmaku?.(roomId, text)
+      return { ok: true }
+    }
+  }
+}
+
 describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest principal, live OBS client/CSP/limits, interruptRoom, and 5 MCP Apps', () => {
   let kernel: KernelHandle | null = null
   let activeHttpServer: http.Server | null = null
@@ -392,7 +476,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     const unitBatcher = new AdaptiveBatcher({
       config: LiveStudioPluginConfig.parse({}).batcher,
       scheduler,
-      resolveBotId: (rid) => (rid === ROOM_ID ? REAL_BILILIVE_BOT_ID : undefined),
+      resolveBotId: (roomId) => (roomId === ROOM_ID ? REAL_BILILIVE_BOT_ID : undefined),
       onFlush: (batch) => {
         unitBatches.push(batch)
       },
@@ -422,84 +506,27 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
 
     // 2. End-to-end LiveStudioService check: first event in room is bililive/superchat (no prior danmaku!)
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
       loopConfig: { defaultModel: TEST_MODEL_ID },
     })
-
-    kernel.root.llm.registerProvider({
-      id: 'mock',
-      displayName: 'Mock LLM',
-      listModels: () => [
-        {
-          id: TEST_MODEL_ID,
-          providerId: 'mock',
-          displayName: 'Mock VTuber',
-          capabilities: {
-            contextWindow: 32_000,
-            maxOutputTokens: 1_024,
-            supportsVision: false,
-            supportsTools: true,
-            supportsThinking: false,
-            supportsPromptCache: false,
-          },
-        },
-      ],
-      stream: async function* (): AsyncIterable<LlmStreamChunk> {
-        yield { type: 'block_start', index: 0, blockType: 'text' }
-        yield { type: 'text_delta', index: 0, text: '感谢醒目留言！' }
-        yield { type: 'block_stop', index: 0 }
-        yield { type: 'message_stop', finishReason: FinishReason.STOP }
-      },
-    })
+    registerMockLlmProvider(kernel, '感谢醒目留言！')
 
     // Spy on agent.submitTurn to assert exact fusionTarget.botId !== roomId and principal.role === 'guest'
     const capturedSessionTargets: Array<{ readonly botId?: string }> = []
     const capturedPrincipalRoles: string[] = []
-    const origSubmitTurn = kernel.root.agent.submitTurn.bind(kernel.root.agent)
+    const originalSubmitTurn = kernel.root.agent.submitTurn.bind(kernel.root.agent)
     kernel.root.agent.submitTurn = (async (input) => {
-      const meta = input.metadata as
+      const turnMetadata = input.metadata as
         | { readonly fusionTarget?: { readonly botId?: string } }
         | undefined
-      capturedSessionTargets.push({ botId: meta?.fusionTarget?.botId })
+      capturedSessionTargets.push({ botId: turnMetadata?.fusionTarget?.botId })
       capturedPrincipalRoles.push(String(input.principal.role))
-      return origSubmitTurn(input)
+      return originalSubmitTurn(input)
     }) as typeof kernel.root.agent.submitTurn
 
-    class StubBililiveService extends Service {
-      static readonly provide = 'bililive' as const
-      constructor(ctx: Context) {
-        super(ctx, 'bililive')
-      }
-      getRooms() {
-        return [
-          {
-            id: REAL_BILILIVE_BOT_ID,
-            roomId: ROOM_ID,
-            mode: 'hybrid' as const,
-            status: 'online' as const,
-            activeSessionId: 'sess-hardening',
-            onlineCount: 42,
-            canSendDanmaku: true,
-          },
-        ]
-      }
-      async getActiveSession() {
-        return { id: 'sess-hardening', startedAt: BASE_TIME_MS }
-      }
-      async sendDanmaku() {
-        return { ok: true }
-      }
-    }
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, StubBililiveService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, createStubBililiveServiceClass())
 
     const biliBot = new StubPlatformBot(kernel.root, BILILIVE_PLATFORM_KEY, REAL_BILILIVE_BOT_ID)
     kernel.root.protocol.registerBot(biliBot)
@@ -536,14 +563,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
 
   it('does not swallow danmaku when batcher.enabled is false (falls through via next() to ctx.fusion while instant rules still intercept)', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
       loopConfig: { defaultModel: TEST_MODEL_ID },
@@ -556,61 +576,17 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     })
 
     const llmRequests: LlmStreamRequest[] = []
-    kernel.root.llm.registerProvider({
-      id: 'mock',
-      displayName: 'Mock Fusion LLM',
-      listModels: () => [
-        {
-          id: TEST_MODEL_ID,
-          providerId: 'mock',
-          displayName: 'Mock Fusion',
-          capabilities: {
-            contextWindow: 32_000,
-            maxOutputTokens: 1_024,
-            supportsVision: false,
-            supportsTools: true,
-            supportsThinking: false,
-            supportsPromptCache: false,
-          },
-        },
-      ],
-      stream: async function* (req): AsyncIterable<LlmStreamChunk> {
-        llmRequests.push(req)
-        yield { type: 'block_start', index: 0, blockType: 'text' }
-        yield { type: 'text_delta', index: 0, text: 'Fusion兜底已收到！' }
-        yield { type: 'block_stop', index: 0 }
-        yield { type: 'message_stop', finishReason: FinishReason.STOP }
-      },
+    registerMockLlmProvider(kernel, 'Fusion兜底已收到！', (request) => {
+      llmRequests.push(request)
     })
 
     const sentViaBililive: string[] = []
-    class StubBililiveService extends Service {
-      static readonly provide = 'bililive' as const
-      constructor(ctx: Context) {
-        super(ctx, 'bililive')
-      }
-      getRooms() {
-        return [
-          {
-            id: REAL_BILILIVE_BOT_ID,
-            roomId: ROOM_ID,
-            mode: 'hybrid' as const,
-            status: 'online' as const,
-            activeSessionId: 'sess-hardening',
-            onlineCount: 10,
-            canSendDanmaku: true,
-          },
-        ]
-      }
-      async getActiveSession() {
-        return { id: 'sess-hardening', startedAt: BASE_TIME_MS }
-      }
-      async sendDanmaku(_roomId: string, text: string) {
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createStubBililiveServiceClass((_roomId, text) => {
         sentViaBililive.push(text)
-        return { ok: true }
-      }
-    }
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, StubBililiveService)
+      }),
+    )
 
     const biliBot = new StubPlatformBot(kernel.root, BILILIVE_PLATFORM_KEY, REAL_BILILIVE_BOT_ID)
     kernel.root.protocol.registerBot(biliBot)
@@ -662,12 +638,12 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     const app = activeOverlayServer.honoApp
 
     // 1. Verify /overlay/client.js static script headers and zero innerHTML
-    const clientJsRes = await app.request('http://127.0.0.1/client.js')
-    expect(clientJsRes.status).toBe(200)
-    expect(clientJsRes.headers.get('Content-Type')).toContain('text/javascript')
-    expect(clientJsRes.headers.get('Cache-Control')).toBe('no-store')
-    expect(clientJsRes.headers.get('X-Content-Type-Options')).toBe('nosniff')
-    const clientJsBody = await clientJsRes.text()
+    const clientJsResponse = await app.request('http://127.0.0.1/client.js')
+    expect(clientJsResponse.status).toBe(HTTP_STATUS_OK)
+    expect(clientJsResponse.headers.get('Content-Type')).toContain('text/javascript')
+    expect(clientJsResponse.headers.get('Cache-Control')).toBe('no-store')
+    expect(clientJsResponse.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    const clientJsBody = await clientJsResponse.text()
     expect(clientJsBody).toContain('elysia-overlay.')
     expect(clientJsBody).toContain('/events')
     expect(clientJsBody).toContain('EventSource')
@@ -697,13 +673,13 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     )
 
     for (const view of ALL_OVERLAY_VIEWS) {
-      const htmlRes = await app.request(`http://127.0.0.1/${view}?token=${tokenA.rawToken}`)
-      expect(htmlRes.status).toBe(200)
-      const csp = htmlRes.headers.get('Content-Security-Policy') ?? ''
+      const htmlResponse = await app.request(`http://127.0.0.1/${view}?token=${tokenA.rawToken}`)
+      expect(htmlResponse.status).toBe(HTTP_STATUS_OK)
+      const csp = htmlResponse.headers.get('Content-Security-Policy') ?? ''
       expect(csp).toContain("script-src 'self'")
       const viewScriptDirective = /script-src\s+([^;]+)/.exec(csp)?.[1] ?? ''
       expect(viewScriptDirective).not.toContain("'unsafe-inline'")
-      const html = await htmlRes.text()
+      const html = await htmlResponse.text()
       expect(html).toContain(`<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script>`)
       expect(html).not.toMatch(/<script\b[^>]*>[^<]+<\/script>/)
     }
@@ -719,11 +695,11 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     // 3rd connection for tokenA -> HTTP 429 on both WS and SSE
     expect(
       await expectWsRejectedStatus(started.port, OverlayViewKind.JUKEBOX, tokenA.rawToken),
-    ).toBe(429)
+    ).toBe(HTTP_STATUS_TOO_MANY_REQUESTS)
     const sseLimitPerToken = await app.request(
       `http://127.0.0.1/events?view=status&token=${tokenA.rawToken}`,
     )
-    expect(sseLimitPerToken.status).toBe(429)
+    expect(sseLimitPerToken.status).toBe(HTTP_STATUS_TOO_MANY_REQUESTS)
 
     // Fill global cap (4) using tokenB
     const wsB1 = await connectOverlayWs(started.port, OverlayViewKind.DANMAKU, tokenB.rawToken)
@@ -733,19 +709,19 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     // 5th connection with fresh tokenC -> HTTP 429 on both WS and SSE
     expect(
       await expectWsRejectedStatus(started.port, OverlayViewKind.SUBTITLE, tokenC.rawToken),
-    ).toBe(429)
+    ).toBe(HTTP_STATUS_TOO_MANY_REQUESTS)
     const sseLimitGlobal = await app.request(
       `http://127.0.0.1/events?view=subtitle&token=${tokenC.rawToken}`,
     )
-    expect(sseLimitGlobal.status).toBe(429)
+    expect(sseLimitGlobal.status).toBe(HTTP_STATUS_TOO_MANY_REQUESTS)
 
     // 4. Oversized inbound WS frame (> 4096 bytes) is disconnected by maxPayload guard
     const closeCodePromise = new Promise<number>((resolve) => {
       wsA1.once('close', (code) => resolve(code))
     })
-    wsA1.send('x'.repeat(8_192))
+    wsA1.send('x'.repeat(OVERSIZED_WS_PAYLOAD_BYTES))
     const oversizedCloseCode = await closeCodePromise
-    expect(oversizedCloseCode).toBe(1009)
+    expect(oversizedCloseCode).toBe(WS_CLOSE_MESSAGE_TOO_BIG)
 
     wsA2.close()
     wsB1.close()
@@ -753,22 +729,26 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     await waitForCondition(() => activeOverlayServer?.connectedOverlays === 0)
 
     // 5. Slow SSE consumer backpressure (desiredSize <= 0): unread stream is disconnected after slow drops
-    const sseRes = await app.request(
+    const sseResponse = await app.request(
       `http://127.0.0.1/events?view=subtitle&token=${tokenC.rawToken}`,
     )
-    expect(sseRes.status).toBe(200)
+    expect(sseResponse.status).toBe(HTTP_STATUS_OK)
     expect(activeOverlayServer.connectedOverlays).toBe(1)
-    for (let i = 0; i < 4; i += 1) {
-      activeOverlayServer.showSubtitle(`慢消费者压测帧 ${String(i)}`, 'happy')
+    for (let frameIndex = 0; frameIndex < SLOW_CONSUMER_DROP_FRAMES; frameIndex += 1) {
+      activeOverlayServer.showSubtitle(`慢消费者压测帧 ${String(frameIndex)}`, 'happy')
     }
     expect(activeOverlayServer.connectedOverlays).toBe(0)
-    await sseRes.body?.cancel()
+    await sseResponse.body?.cancel()
   })
 
   it('synchronously interrupts all 3 channels via interruptRoom()/interruptAll(), catches rejected serialTail sinks, and sends interrupt:true on manual speak', async () => {
     const scheduler = new DeterministicTestScheduler(BASE_TIME_MS)
     const sentChunks: string[] = []
-    const ttsCalls: Array<{ readonly text: string; readonly interrupt?: boolean }> = []
+    const ttsCalls: Array<{
+      readonly text: string
+      readonly interrupt?: boolean
+      readonly signal?: AbortSignal
+    }> = []
     let stopTtsCalls = 0
     let clearSubtitleCalls = 0
     const recordedErrors: Array<{
@@ -798,7 +778,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
         clearSubtitleCalls += 1
       },
       speakTts: async (params) => {
-        ttsCalls.push({ text: params.text, interrupt: params.interrupt })
+        ttsCalls.push({ text: params.text, interrupt: params.interrupt, signal: params.signal })
       },
       stopTts: async () => {
         stopTtsCalls += 1
@@ -810,7 +790,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
         output: { danmakuMaxChars: 10, subtitleMinDurationMs: 2_000 },
       }).output,
       sinks,
-      danmakuPacingMs: 500,
+      danmakuPacingMs: DANMAKU_PACING_TEST_MS,
       scheduler,
       onWarning: (message, details) => {
         recordedErrors.push({ message, details })
@@ -826,10 +806,13 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     // First chunk sent immediately; remaining chunks are queued behind 500ms pacing timer
     expect(sentChunks).toHaveLength(1)
     const countBeforeInterrupt = sentChunks.length
+    const firstRoomSignal = ttsCalls[0]?.signal
+    expect(firstRoomSignal?.aborted).toBe(false)
 
-    // Synchronously interrupt the room before pacing timer fires
+    // Synchronously interrupt the room: aborts room signal without firing global stopTts
     dispatcher.interruptRoom(ROOM_ID)
-    expect(stopTtsCalls).toBe(1)
+    expect(firstRoomSignal?.aborted).toBe(true)
+    expect(stopTtsCalls).toBe(0)
     expect(clearSubtitleCalls).toBe(1)
 
     // Subsequent text deltas on the interrupted turn MUST be ignored, and queued chunks MUST NEVER fire
@@ -854,41 +837,46 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     )
 
     // Advance past danmaku pacing window before direct manual speak with interrupt: true
-    scheduler.advanceBy(500)
+    scheduler.advanceBy(DANMAKU_PACING_TEST_MS)
     await dispatcher.dispatchDirect({
       roomId: ROOM_ID,
       text: '紧急插播通知',
       shouldSendDanmaku: true,
       interrupt: true,
     })
-    expect(ttsCalls.at(-1)).toEqual({ text: '紧急插播通知', interrupt: true })
-    expect(stopTtsCalls).toBe(2)
+    const directCall = ttsCalls.at(-1)
+    expect(directCall?.text).toBe('紧急插播通知')
+    expect(directCall?.interrupt).toBe(true)
+    expect(directCall?.signal?.aborted).toBe(false)
+    expect(stopTtsCalls).toBe(0)
 
     dispatcher.interruptAll()
-    expect(stopTtsCalls).toBe(3)
+    expect(directCall?.signal?.aborted).toBe(true)
+    expect(stopTtsCalls).toBe(1)
     dispatcher.dispose()
 
-    // Verify LiveStudioService wires interruptRoom -> tts.stopCurrent() + tts.clearQueue()
+    // Verify LiveStudioService isolates interruptRoom via AbortSignal and reserves global stopCurrent/clearQueue for interruptAll
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
 
     let ttsStopCurrentCount = 0
     let ttsClearQueueCount = 0
-    const serviceTtsCalls: Array<{ readonly text: string; readonly interrupt?: boolean }> = []
+    const serviceTtsCalls: Array<{
+      readonly text: string
+      readonly interrupt?: boolean
+      readonly signal?: AbortSignal
+    }> = []
     class SpyTtsService extends Service {
       static readonly provide = 'tts' as const
       constructor(ctx: Context) {
         super(ctx, 'tts')
       }
-      async speak(opts: { readonly text: string; readonly interrupt?: boolean }) {
-        serviceTtsCalls.push({ text: opts.text, interrupt: opts.interrupt })
+      async speak(opts: {
+        readonly text: string
+        readonly interrupt?: boolean
+        readonly signal?: AbortSignal
+      }) {
+        serviceTtsCalls.push({ text: opts.text, interrupt: opts.interrupt, signal: opts.signal })
         return { utteranceId: 'u-1', queuedSentences: 1 }
       }
       stopCurrent() {
@@ -905,25 +893,25 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     const liveStudio = kernel.root.get('liveStudio', true) as LiveStudioService
 
     await liveStudio.triggerManualSpeak({ text: '手动播报', roomId: ROOM_ID })
-    expect(serviceTtsCalls[0]).toEqual({ text: '手动播报', interrupt: true })
-    expect(ttsStopCurrentCount).toBe(1)
-    expect(ttsClearQueueCount).toBe(1)
+    expect(serviceTtsCalls[0]?.text).toBe('手动播报')
+    expect(serviceTtsCalls[0]?.interrupt).toBe(true)
+    expect(serviceTtsCalls[0]?.signal?.aborted).toBe(false)
+    expect(ttsStopCurrentCount).toBe(0)
+    expect(ttsClearQueueCount).toBe(0)
 
     liveStudio.interruptRoom(ROOM_ID)
-    expect(ttsStopCurrentCount).toBe(2)
-    expect(ttsClearQueueCount).toBe(2)
+    expect(serviceTtsCalls[0]?.signal?.aborted).toBe(true)
+    expect(ttsStopCurrentCount).toBe(0)
+    expect(ttsClearQueueCount).toBe(0)
+
+    liveStudio.interruptAll()
+    expect(ttsStopCurrentCount).toBe(1)
+    expect(ttsClearQueueCount).toBe(1)
   })
 
   it('registers all 5 Mode B static ESM Studio MCP Apps with verified on-disk assets (zero inline script/style, zero innerHTML) and liveStudio/interrupt RPC', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
 
     const registeredSlots: WebuiSlotRegistrationSeam[] = []
     const registeredApps: WebuiMcpAppRegistrationSeam[] = []
@@ -985,9 +973,9 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
       'live_studio__overlay_tokens',
     ])
 
-    const expectedAppIds = STUDIO_WORKSPACE_DESCRIPTORS.map((d) => d.mcpAppId)
-    expect(registeredApps.map((a) => a.appId)).toEqual(expectedAppIds)
-    expect(registeredSlots.map((s) => s.mcpAppId)).toEqual(expectedAppIds)
+    const expectedAppIds = STUDIO_WORKSPACE_DESCRIPTORS.map((descriptor) => descriptor.mcpAppId)
+    expect(registeredApps.map((app) => app.appId)).toEqual(expectedAppIds)
+    expect(registeredSlots.map((slot) => slot.mcpAppId)).toEqual(expectedAppIds)
 
     // Verify EVERY registered MCP App asset on disk meets strict Mode B ESM CSP + zero innerHTML
     for (const app of registeredApps) {
@@ -1089,14 +1077,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
 
   it('wires /overlay/live2d WebGL view with token-gated asset proxy, WS live frames, and WASM CSP', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
 
     const pushListenerRef: { current: ((frame: Live2dOverlayPushFrameSeam) => void) | null } = {
       current: null,
@@ -1195,10 +1176,10 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     })
 
     // HTML document uses Live2D WASM-capable CSP and loads renderer.js + client.js with zero inline JS
-    const htmlRes = await app.request(`http://127.0.0.1/live2d?token=${live2dToken.rawToken}`)
-    expect(htmlRes.status).toBe(200)
-    expect(htmlRes.headers.get('Content-Security-Policy')).toBe(OVERLAY_LIVE2D_CSP_HEADER)
-    const html = await htmlRes.text()
+    const htmlResponse = await app.request(`http://127.0.0.1/live2d?token=${live2dToken.rawToken}`)
+    expect(htmlResponse.status).toBe(HTTP_STATUS_OK)
+    expect(htmlResponse.headers.get('Content-Security-Policy')).toBe(OVERLAY_LIVE2D_CSP_HEADER)
+    const html = await htmlResponse.text()
     expect(html).toContain('<canvas id="live2d-canvas"')
     expect(html).toContain('data-base-path="/overlay/live2d" data-embed="1"')
     expect(html).toContain(`<script src="${OVERLAY_LIVE2D_SCRIPT_PATH}" defer></script>`)
@@ -1206,24 +1187,24 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     expect(html).not.toMatch(/<script\b[^>]*>[^<]+<\/script>/)
 
     // Renderer script is served cleanly; protected assets require live2d token & reject traversal
-    const rendererRes = await app.request('http://127.0.0.1/live2d/renderer.js')
-    expect(rendererRes.status).toBe(200)
-    expect(await rendererRes.text()).toContain('mock live2d renderer')
+    const rendererResponse = await app.request('http://127.0.0.1/live2d/renderer.js')
+    expect(rendererResponse.status).toBe(HTTP_STATUS_OK)
+    expect(await rendererResponse.text()).toContain('mock live2d renderer')
 
     const noTokenAsset = await app.request('http://127.0.0.1/live2d/assets/model/haru/tex.png')
-    expect(noTokenAsset.status).toBe(401)
+    expect(noTokenAsset.status).toBe(HTTP_STATUS_UNAUTHORIZED)
     const wrongViewAsset = await app.request(
       `http://127.0.0.1/live2d/assets/model/haru/tex.png?token=${danmakuOnlyToken.rawToken}`,
     )
-    expect(wrongViewAsset.status).toBe(403)
+    expect(wrongViewAsset.status).toBe(HTTP_STATUS_FORBIDDEN)
     const traversalAsset = await app.request(
       `http://127.0.0.1/live2d/assets/model/haru/..%2f..%2fsecret.png?token=${live2dToken.rawToken}`,
     )
-    expect(traversalAsset.status).toBe(403)
+    expect(traversalAsset.status).toBe(HTTP_STATUS_FORBIDDEN)
     const okAsset = await app.request(
       `http://127.0.0.1/live2d/assets/model/haru/tex.png?token=${live2dToken.rawToken}`,
     )
-    expect(okAsset.status).toBe(200)
+    expect(okAsset.status).toBe(HTTP_STATUS_OK)
     expect(okAsset.headers.get('Content-Type')).toBe('image/png')
 
     // Live WS stream receives initial snapshot + incremental lipSync push frames
@@ -1259,8 +1240,8 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     })
 
     // Client script contains 401/403 probe & SSE revoked termination guard
-    const clientJsRes = await activeOverlayServer.honoApp.request('http://127.0.0.1/client.js')
-    const clientJs = await clientJsRes.text()
+    const clientJsResponse = await activeOverlayServer.honoApp.request('http://127.0.0.1/client.js')
+    const clientJs = await clientJsResponse.text()
     expect(clientJs).toContain('probeOverlayAuthStatus')
     expect(clientJs).toContain("source.addEventListener('revoked'")
     expect(clientJs).toContain('res.status === 401 || res.status === 403')
@@ -1270,7 +1251,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
       {
         label: 'Short-Lived Token',
         views: [OverlayViewKind.STATUS],
-        expiresAt: BASE_TIME_MS + 5_000,
+        expiresAt: BASE_TIME_MS + TOKEN_EXPIRY_WINDOW_MS,
       },
       BASE_TIME_MS,
     )
@@ -1282,23 +1263,23 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
       ws.once('close', (code) => resolve(code))
     })
 
-    const sseRes = await activeOverlayServer.honoApp.request(
+    const sseResponse = await activeOverlayServer.honoApp.request(
       `http://127.0.0.1/events?view=status&token=${expiring.rawToken}`,
     )
-    expect(sseRes.status).toBe(200)
-    const reader = sseRes.body?.getReader()
+    expect(sseResponse.status).toBe(HTTP_STATUS_OK)
+    const reader = sseResponse.body?.getReader()
     expect(reader).toBeDefined()
     const firstChunk = await reader?.read()
     expect(new TextDecoder().decode(firstChunk?.value)).toContain('event: hello')
     expect(activeOverlayServer.connectedOverlays).toBe(2)
 
     // Before expiry: sweep closes 0 connections
-    currentNowMs = BASE_TIME_MS + 4_999
+    currentNowMs = BASE_TIME_MS + TOKEN_EXPIRY_WINDOW_MS - 1
     expect(activeOverlayServer.sweepExpiredConnections()).toBe(0)
     expect(activeOverlayServer.connectedOverlays).toBe(2)
 
     // At expiry: sweep closes both WS (code 4001) and SSE (event: revoked)
-    currentNowMs = BASE_TIME_MS + 5_000
+    currentNowMs = BASE_TIME_MS + TOKEN_EXPIRY_WINDOW_MS
     expect(activeOverlayServer.sweepExpiredConnections()).toBe(2)
     expect(await wsClosePromise).toBe(OVERLAY_WS_CLOSE_REVOKED)
     const revokedChunk = await reader?.read()
@@ -1307,18 +1288,18 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
   })
 
   it('synthesizes fallback botId when adapter-bililive is absent and scopes interruptRoom TTS to active room', async () => {
-    // 1. Room-scoped interruptRoom preserves another room's active TTS
+    // 1. Room-scoped interruptRoom aborts only the target room's AbortSignal and never invokes global stopTts
     const scheduler = new DeterministicTestScheduler(BASE_TIME_MS)
     let stopTtsCalls = 0
-    const spokenTexts: string[] = []
+    const spokenEntries: Array<{ readonly text: string; readonly signal?: AbortSignal }> = []
     const sinks: TriChannelSinks = {
       sendDanmaku: async () => {},
       applyEmotion: async () => {},
       showLive2dDisplay: async () => {},
       showSubtitleOverlay: () => {},
       clearSubtitleOverlay: () => {},
-      speakTts: async ({ text }) => {
-        spokenTexts.push(text)
+      speakTts: async ({ text, signal }) => {
+        spokenEntries.push({ text, signal })
       },
       stopTts: async () => {
         stopTtsCalls += 1
@@ -1332,58 +1313,28 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     })
 
     await dispatcher.dispatchDirect({ roomId: 'room-B', text: 'B房间正在播报。' })
-    expect(spokenTexts).toEqual(['B房间正在播报。'])
+    expect(spokenEntries.map((entry) => entry.text)).toEqual(['B房间正在播报。'])
     dispatcher.interruptRoom('room-A')
+    expect(spokenEntries[0]?.signal?.aborted).toBe(false)
     expect(stopTtsCalls).toBe(0)
     dispatcher.interruptRoom('room-B')
-    expect(stopTtsCalls).toBe(1)
+    expect(spokenEntries[0]?.signal?.aborted).toBe(true)
+    expect(stopTtsCalls).toBe(0)
     dispatcher.dispose()
 
     // 2. Synthetic botId fallback when adapter-bililive is unmounted
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await mountCoreRuntimeServices(kernel)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
       loopConfig: { defaultModel: TEST_MODEL_ID },
     })
 
     const seenSessions: string[] = []
-    kernel.root.llm.registerProvider({
-      id: 'mock',
-      displayName: 'Mock Provider',
-      listModels: () => [
-        {
-          id: TEST_MODEL_ID,
-          providerId: 'mock',
-          displayName: 'Mock',
-          capabilities: {
-            contextWindow: 8192,
-            maxOutputTokens: 1024,
-            supportsVision: false,
-            supportsTools: true,
-            supportsThinking: false,
-            supportsPromptCache: false,
-          },
-        },
-      ],
-      stream: (req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> => {
-        if (typeof req.metadata?.sessionId === 'string') {
-          seenSessions.push(req.metadata.sessionId)
-        }
-        return (async function* () {
-          yield { type: 'block_start', index: 0, blockType: 'text' }
-          yield { type: 'text_delta', index: 0, text: '无适配器也能回复！' }
-          yield { type: 'block_stop', index: 0 }
-          yield { type: 'message_stop', finishReason: FinishReason.STOP }
-        })()
-      },
+    registerMockLlmProvider(kernel, '无适配器也能回复！', (request) => {
+      if (typeof request.metadata?.sessionId === 'string') {
+        seenSessions.push(request.metadata.sessionId)
+      }
     })
 
     const ConfiguredStudio = createLiveStudioServiceClass({

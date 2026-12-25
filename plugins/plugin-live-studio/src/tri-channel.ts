@@ -13,6 +13,7 @@ import type { LiveStudioPluginConfig } from './config.ts'
 
 const EMOTION_TAG_PATTERN = /\[(?:emotion:)?([a-zA-Z][a-zA-Z0-9_-]{0,23})\]/g
 const MULTI_WHITESPACE_PATTERN = /[ \t]{2,}/g
+const WHITESPACE_COLLAPSE_PATTERN = /\s+/g
 const MAX_PARTIAL_TAG_LENGTH = 32
 const HIGH_SURROGATE_MIN = 0xd800
 const HIGH_SURROGATE_MAX = 0xdbff
@@ -23,6 +24,11 @@ const TURN_KEY_DELIMITER = ':'
 const DIGIT_ZERO_CODE = 48
 const DIGIT_NINE_CODE = 57
 const ASCII_MAX_CODE = 127
+const GLOBAL_INTERRUPT_ROOM_SCOPE = '*'
+const CHANNEL_LIVE2D_EMOTION = 'live2d.emotion'
+const CHANNEL_LIVE2D_DISPLAY = 'live2d.display'
+const CHANNEL_BILILIVE_DANMAKU = 'bililive.danmaku'
+const CHANNEL_TTS_SPEAK = 'tts.speak'
 
 const KNOWN_SHORTHAND_EMOTIONS: ReadonlySet<string> = new Set([
   'happy',
@@ -100,8 +106,9 @@ export interface TriChannelSinks {
     readonly emotion?: string
     readonly channelId?: string
     readonly interrupt?: boolean
+    readonly signal?: AbortSignal
   }): Promise<void>
-  /** Stop active TTS playback and clear queued utterances when interrupting a room or globally. */
+  /** Stop active TTS playback and clear queued utterances on global or unattributed interrupts. */
   stopTts?(): Promise<void>
 }
 
@@ -147,6 +154,16 @@ interface RoomDanmakuQueue {
   lastSentAt: number
   generation: number
   tail: Promise<void>
+}
+
+interface PendingPacingTimer {
+  readonly roomId: string
+  handle: unknown
+  readonly resolve: () => void
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function isDigitCode(code: number): boolean {
@@ -204,7 +221,7 @@ function adjustSurrogateBoundary(text: string, endIndex: number): number {
  * @returns Frozen list of non-empty danmaku chunks.
  */
 export function splitDanmakuText(text: string, maxChars: number): readonly string[] {
-  const normalized = text.replace(/\s+/g, ' ').trim()
+  const normalized = text.replace(WHITESPACE_COLLAPSE_PATTERN, ' ').trim()
   if (normalized.length === 0) return Object.freeze([])
   const limit = Math.max(1, Math.trunc(maxChars))
   const chunks: string[] = []
@@ -351,14 +368,10 @@ export class TriChannelOutputDispatcher {
   private readonly onWarning: TriChannelDispatcherOptions['onWarning']
   private readonly activeTurns = new Map<string, ActiveTurnStreamState>()
   private readonly danmakuQueues = new Map<string, RoomDanmakuQueue>()
-  private readonly pendingPacingTimers = new Set<{
-    readonly roomId: string
-    handle: unknown
-    readonly resolve: () => void
-  }>()
+  private readonly pendingPacingTimers = new Set<PendingPacingTimer>()
+  private readonly roomTtsControllers = new Map<string, AbortController>()
   private subtitleClearTimer: unknown | null = null
   private subtitleRoomId: string | null = null
-  private activeTtsRoomId: string | null = null
   private isDisposed = false
 
   /**
@@ -504,43 +517,29 @@ export class TriChannelOutputDispatcher {
   /**
    * Synchronously interrupt all three output channels for a specific room:
    * marks active turns silent, clears subtitle timers and overlay, drains queued danmaku,
-   * and triggers `tts.stopCurrent()` / `tts.clearQueue()` via `sinks.stopTts`.
+   * and aborts only that room's TTS `AbortController` so other rooms keep playing.
+   * Passing an empty `roomId` falls back to aborting all room controllers and calling `sinks.stopTts`.
    *
-   * @param roomId - Target Bilibili live room identifier (empty string clears unattributed subtitles/TTS).
+   * @param roomId - Target Bilibili live room identifier (empty string clears unattributed/global TTS).
    */
   interruptRoom(roomId: string): void {
-    for (const state of this.activeTurns.values()) {
-      if (roomId.length === 0 || state.roomId === roomId) {
-        state.isSilent = true
-        state.accumulator.reset()
-      }
+    if (roomId.length === 0) {
+      this.interruptAllRooms(roomId)
+      return
     }
-    if (roomId.length === 0 || this.subtitleRoomId === null || this.subtitleRoomId === roomId) {
+    this.silenceActiveTurns(roomId)
+    if (this.subtitleRoomId === null || this.subtitleRoomId === roomId) {
       this.clearSubtitleStateAndOverlay()
     }
-    if (roomId.length > 0) {
-      this.clearDanmakuQueueForRoom(roomId)
-    } else {
-      this.clearAllDanmakuQueues()
-    }
-    if (roomId.length === 0 || this.activeTtsRoomId === null || this.activeTtsRoomId === roomId) {
-      this.activeTtsRoomId = null
-      this.triggerStopTts(roomId)
-    }
+    this.clearDanmakuQueues(roomId)
+    this.abortRoomTts(roomId)
   }
 
   /**
    * Synchronously interrupt all three output channels across every room.
    */
   interruptAll(): void {
-    for (const state of this.activeTurns.values()) {
-      state.isSilent = true
-      state.accumulator.reset()
-    }
-    this.clearSubtitleStateAndOverlay()
-    this.clearAllDanmakuQueues()
-    this.activeTtsRoomId = null
-    this.triggerStopTts('*')
+    this.interruptAllRooms(GLOBAL_INTERRUPT_ROOM_SCOPE)
   }
 
   /**
@@ -553,6 +552,7 @@ export class TriChannelOutputDispatcher {
    * @param text - Rendered subtitle text.
    * @param emotion - Optional semantic emotion tag key.
    * @param durationMs - Optional explicit duration override in milliseconds.
+   * @param roomId - Optional originating room identifier used to scope room-level interrupts.
    */
   async publishSubtitle(
     text: string,
@@ -583,23 +583,29 @@ export class TriChannelOutputDispatcher {
    */
   dispose(): void {
     this.isDisposed = true
-    if (this.subtitleClearTimer !== null) {
-      this.scheduler.clearTimeout(this.subtitleClearTimer)
-      this.subtitleClearTimer = null
-    }
+    this.clearSubtitleTimer()
     this.subtitleRoomId = null
-    this.activeTtsRoomId = null
-    for (const queue of this.danmakuQueues.values()) {
-      queue.generation += 1
-      queue.tail = Promise.resolve()
-    }
-    for (const pending of [...this.pendingPacingTimers]) {
-      this.scheduler.clearTimeout(pending.handle)
-      pending.resolve()
-    }
-    this.pendingPacingTimers.clear()
+    this.abortAllRoomTts()
+    this.clearDanmakuQueues()
     this.activeTurns.clear()
     this.danmakuQueues.clear()
+  }
+
+  private interruptAllRooms(warningScope: string): void {
+    this.silenceActiveTurns()
+    this.clearSubtitleStateAndOverlay()
+    this.clearDanmakuQueues()
+    this.abortAllRoomTts()
+    this.triggerStopTts(warningScope)
+  }
+
+  private silenceActiveTurns(roomId?: string): void {
+    for (const state of this.activeTurns.values()) {
+      if (roomId === undefined || state.roomId === roomId) {
+        state.isSilent = true
+        state.accumulator.reset()
+      }
+    }
   }
 
   private enqueueTurnChunk(state: ActiveTurnStreamState, chunk: ParsedSentenceChunk): void {
@@ -621,7 +627,7 @@ export class TriChannelOutputDispatcher {
       .catch((error: unknown) => {
         this.onWarning?.('tri-channel turn dispatch failed (isolated)', {
           roomId: state.roomId,
-          error: error instanceof Error ? error.message : String(error),
+          error: formatErrorMessage(error),
         })
       })
   }
@@ -648,7 +654,7 @@ export class TriChannelOutputDispatcher {
         this.onWarning?.('tri-channel output sink failed (isolated)', {
           channel: task.channel,
           roomId,
-          error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+          error: formatErrorMessage(outcome.reason),
         })
       }
     }
@@ -663,7 +669,7 @@ export class TriChannelOutputDispatcher {
   ): readonly { readonly channel: string; readonly run: () => Promise<void> }[] {
     const tasks: Array<{ readonly channel: string; readonly run: () => Promise<void> }> = []
     if (emotion !== null && this.outputConfig.enableLive2dEmotion) {
-      tasks.push({ channel: 'live2d.emotion', run: () => this.sinks.applyEmotion(emotion) })
+      tasks.push({ channel: CHANNEL_LIVE2D_EMOTION, run: () => this.sinks.applyEmotion(emotion) })
     }
     if (cleanText.length === 0) return tasks
 
@@ -673,7 +679,7 @@ export class TriChannelOutputDispatcher {
     }
     if (this.outputConfig.enableLive2dEmotion) {
       tasks.push({
-        channel: 'live2d.display',
+        channel: CHANNEL_LIVE2D_DISPLAY,
         run: () =>
           this.sinks.showLive2dDisplay({
             text: cleanText,
@@ -684,79 +690,102 @@ export class TriChannelOutputDispatcher {
     }
     if (shouldSendDanmaku && roomId.length > 0) {
       tasks.push({
-        channel: 'bililive.danmaku',
+        channel: CHANNEL_BILILIVE_DANMAKU,
         run: () => this.enqueuePacedDanmaku(roomId, cleanText),
       })
     }
     if (this.outputConfig.enableTts) {
       tasks.push({
-        channel: 'tts.speak',
-        run: () => {
-          this.activeTtsRoomId = roomId.length > 0 ? roomId : null
-          return this.sinks.speakTts({
+        channel: CHANNEL_TTS_SPEAK,
+        run: () =>
+          this.sinks.speakTts({
             text: cleanText,
             emotion: emotion ?? undefined,
             channelId: this.ttsChannelOverride ?? undefined,
+            signal: this.acquireRoomTtsSignal(roomId),
             ...(shouldInterruptTts ? { interrupt: true } : {}),
-          })
-        },
+          }),
       })
     }
     return tasks
   }
 
+  private clearSubtitleTimer(): void {
+    if (this.subtitleClearTimer === null) return
+    this.scheduler.clearTimeout(this.subtitleClearTimer)
+    this.subtitleClearTimer = null
+  }
+
   private clearSubtitleStateAndOverlay(): void {
-    const hadSubtitle = this.subtitleClearTimer !== null || this.subtitleRoomId !== null
-    if (this.subtitleClearTimer !== null) {
-      this.scheduler.clearTimeout(this.subtitleClearTimer)
-      this.subtitleClearTimer = null
-    }
+    const hasActiveSubtitle = this.subtitleClearTimer !== null || this.subtitleRoomId !== null
+    this.clearSubtitleTimer()
     this.subtitleRoomId = null
-    if (hadSubtitle || this.outputConfig.enableSubtitleOverlay) {
+    if (hasActiveSubtitle || this.outputConfig.enableSubtitleOverlay) {
       this.sinks.clearSubtitleOverlay()
     }
   }
 
-  private clearDanmakuQueueForRoom(roomId: string): void {
-    const queue = this.danmakuQueues.get(roomId)
-    if (queue !== undefined) {
-      queue.generation += 1
-      queue.tail = Promise.resolve()
+  private clearDanmakuQueues(roomId?: string): void {
+    if (roomId !== undefined) {
+      const queue = this.danmakuQueues.get(roomId)
+      if (queue !== undefined) {
+        queue.generation += 1
+        queue.tail = Promise.resolve()
+      }
+    } else {
+      for (const queue of this.danmakuQueues.values()) {
+        queue.generation += 1
+        queue.tail = Promise.resolve()
+      }
     }
-    for (const pending of [...this.pendingPacingTimers]) {
-      if (pending.roomId !== roomId) continue
-      this.scheduler.clearTimeout(pending.handle)
-      pending.resolve()
+
+    for (const pendingTimer of [...this.pendingPacingTimers]) {
+      if (roomId !== undefined && pendingTimer.roomId !== roomId) continue
+      this.scheduler.clearTimeout(pendingTimer.handle)
+      pendingTimer.resolve()
+    }
+    if (roomId === undefined) {
+      this.pendingPacingTimers.clear()
     }
   }
 
-  private clearAllDanmakuQueues(): void {
-    for (const queue of this.danmakuQueues.values()) {
-      queue.generation += 1
-      queue.tail = Promise.resolve()
+  private acquireRoomTtsSignal(roomId: string): AbortSignal {
+    let controller = this.roomTtsControllers.get(roomId)
+    if (controller === undefined || controller.signal.aborted) {
+      controller = new AbortController()
+      this.roomTtsControllers.set(roomId, controller)
     }
-    for (const pending of [...this.pendingPacingTimers]) {
-      this.scheduler.clearTimeout(pending.handle)
-      pending.resolve()
+    return controller.signal
+  }
+
+  private abortRoomTts(roomId: string): void {
+    const controller = this.roomTtsControllers.get(roomId)
+    if (controller === undefined) return
+    this.roomTtsControllers.delete(roomId)
+    controller.abort()
+  }
+
+  private abortAllRoomTts(): void {
+    const controllers = [...this.roomTtsControllers.values()]
+    this.roomTtsControllers.clear()
+    for (const controller of controllers) {
+      controller.abort()
     }
-    this.pendingPacingTimers.clear()
   }
 
   private triggerStopTts(roomId: string): void {
     const stopTts = this.sinks.stopTts
     if (typeof stopTts !== 'function') return
-    try {
-      void Promise.resolve(stopTts()).catch((error: unknown) => {
-        this.onWarning?.('tri-channel tts interrupt failed (isolated)', {
-          roomId,
-          error: error instanceof Error ? error.message : String(error),
-        })
-      })
-    } catch (error: unknown) {
+    const reportStopError = (error: unknown): void => {
       this.onWarning?.('tri-channel tts interrupt failed (isolated)', {
         roomId,
-        error: error instanceof Error ? error.message : String(error),
+        error: formatErrorMessage(error),
       })
+    }
+    try {
+      void Promise.resolve(stopTts()).catch(reportStopError)
+    } catch (error: unknown) {
+      reportStopError(error)
     }
   }
 
@@ -766,10 +795,7 @@ export class TriChannelOutputDispatcher {
     durationMs: number,
     roomId: string | null,
   ): void {
-    if (this.subtitleClearTimer !== null) {
-      this.scheduler.clearTimeout(this.subtitleClearTimer)
-      this.subtitleClearTimer = null
-    }
+    this.clearSubtitleTimer()
     this.subtitleRoomId = roomId
     this.sinks.showSubtitleOverlay({ text, emotion, durationMs })
     this.subtitleClearTimer = this.scheduler.setTimeout(() => {
@@ -817,16 +843,16 @@ export class TriChannelOutputDispatcher {
 
   private delay(roomId: string, delayMs: number): Promise<void> {
     return new Promise((resolve) => {
-      const entry = {
+      const pacingTimer: PendingPacingTimer = {
         roomId,
-        handle: null as unknown,
+        handle: null,
         resolve: () => {
-          this.pendingPacingTimers.delete(entry)
+          this.pendingPacingTimers.delete(pacingTimer)
           resolve()
         },
       }
-      entry.handle = this.scheduler.setTimeout(entry.resolve, delayMs)
-      this.pendingPacingTimers.add(entry)
+      pacingTimer.handle = this.scheduler.setTimeout(pacingTimer.resolve, delayMs)
+      this.pendingPacingTimers.add(pacingTimer)
     })
   }
 }

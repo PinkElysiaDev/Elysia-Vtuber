@@ -127,6 +127,12 @@ const SERVICE_KEY_LIVE2D = 'live2d'
 const SERVICE_KEY_TTS = 'tts'
 const SERVICE_KEY_JUKEBOX = 'jukebox'
 const SERVICE_KEY_WEBUI = 'webui'
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const LIVE2D_OFFLINE_RESPONSE_TEXT = 'Live2D renderer service offline'
+const CONTENT_TYPE_TEXT_PLAIN = 'text/plain; charset=utf-8'
+const CACHE_CONTROL_NO_STORE = 'no-store'
+const LIVE_CONVERSATION_KEY_PREFIX = 'live'
+const FUSION_TARGET_KEY_DELIMITER = ':'
 
 const LIVE_STUDIO_EXPLORER_TABLES: readonly WebuiExplorerTableRegistrationSeam[] = Object.freeze([
   {
@@ -184,9 +190,17 @@ function asGuardLevel(value: unknown): BililiveGuardLevel {
   return asPaidGuardLevel(value) ?? BililiveGuardLevel.NONE
 }
 
+function extractMedalFromRecord(rawMedal: unknown): LiveViewerInfo['medal'] {
+  if (!isPlainRecord(rawMedal)) return undefined
+  return Object.freeze({
+    name: asString(rawMedal.name),
+    level: asNumber(rawMedal.level),
+    wearing: rawMedal.wearing === true,
+  })
+}
+
 function extractViewerFromRawPayload(rawViewer: unknown): LiveViewerInfo | undefined {
   if (!isPlainRecord(rawViewer)) return undefined
-  const rawMedal = isPlainRecord(rawViewer.medal) ? rawViewer.medal : undefined
   return Object.freeze({
     userId: asString(rawViewer.userId),
     viewerNo: asNumber(rawViewer.viewerNo),
@@ -195,13 +209,7 @@ function extractViewerFromRawPayload(rawViewer: unknown): LiveViewerInfo | undef
     guardLevel: asGuardLevel(rawViewer.guardLevel),
     isAdmin: rawViewer.isAdmin === true,
     isAnchor: rawViewer.isAnchor === true,
-    medal: rawMedal
-      ? Object.freeze({
-          name: asString(rawMedal.name),
-          level: asNumber(rawMedal.level),
-          wearing: rawMedal.wearing === true,
-        })
-      : undefined,
+    medal: extractMedalFromRecord(rawViewer.medal),
   })
 }
 
@@ -209,7 +217,6 @@ function extractDanmakuEventFromSession(session: InboundSession): LiveNormalized
   const meta = isPlainRecord(session.rawEvent.message.metadata)
     ? session.rawEvent.message.metadata
     : undefined
-  const rawMedal = meta !== undefined && isPlainRecord(meta.medal) ? meta.medal : undefined
   const viewer: LiveViewerInfo = Object.freeze({
     userId: asString(meta?.userId, session.userId ?? session.platformUid),
     viewerNo: asNumber(meta?.viewerNo, 0),
@@ -218,13 +225,7 @@ function extractDanmakuEventFromSession(session: InboundSession): LiveNormalized
     guardLevel: asGuardLevel(meta?.guardLevel),
     isAdmin: meta?.isAdmin === true,
     isAnchor: meta?.isAnchor === true,
-    medal: rawMedal
-      ? Object.freeze({
-          name: asString(rawMedal.name),
-          level: asNumber(rawMedal.level),
-          wearing: rawMedal.wearing === true,
-        })
-      : undefined,
+    medal: extractMedalFromRecord(meta?.medal),
   })
 
   return Object.freeze({
@@ -292,7 +293,7 @@ function buildLiveConversationKey(roomId: string, liveSessionId: string | null):
     liveSessionId !== null && liveSessionId.trim().length > 0
       ? liveSessionId.trim()
       : IDLE_SESSION_SEGMENT
-  return `live:${BILILIVE_PLATFORM_KEY}:${roomId}:${sessionSegment}`
+  return `${LIVE_CONVERSATION_KEY_PREFIX}:${BILILIVE_PLATFORM_KEY}:${roomId}:${sessionSegment}`
 }
 
 function collectBatchViewerIds(batch: LiveEventBatch): readonly string[] {
@@ -744,12 +745,14 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     return [
       registerLive(LiveStudioInboundEventName.BILILIVE_LIVE_START, (payload) => {
         if (isPlainRecord(payload) && typeof payload.roomId === 'string') {
+          void this.batcher.flushRoom(payload.roomId)
           this.overlayServer.updateStatus({ roomId: payload.roomId, isLive: true })
         }
         routeEvent(InstantRuleEventType.LIVE_START)(payload)
       }),
       registerLive(LiveStudioInboundEventName.BILILIVE_LIVE_END, (payload) => {
         if (isPlainRecord(payload) && typeof payload.roomId === 'string') {
+          void this.batcher.flushRoom(payload.roomId)
           this.overlayServer.updateStatus({ roomId: payload.roomId, isLive: false })
         }
       }),
@@ -855,25 +858,35 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     this.batcher.enqueue(event)
   }
 
+  private resolveEffectiveBotId(batch: LiveEventBatch): string {
+    const knownBotId =
+      batch.botId.length > 0 ? batch.botId : (this.resolveBotIdForRoom(batch.roomId) ?? '')
+    if (knownBotId.length > 0) return knownBotId
+
+    const syntheticBotId = `${SYNTHETIC_BOT_ID_PREFIX}${batch.roomId}`
+    if (!this.warnedSyntheticBotRooms.has(batch.roomId)) {
+      this.warnedSyntheticBotRooms.add(batch.roomId)
+      this.serviceCtx
+        .logger(LOGGER_SCOPE)
+        .warn(
+          { roomId: batch.roomId, syntheticBotId },
+          'adapter-bililive botId unavailable for live room; falling back to synthetic botId',
+        )
+    }
+    return syntheticBotId
+  }
+
+  private resolveConfiguredModelId(): string | undefined {
+    const trimmed = this.config.persona.agentModelId.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+
   private async submitLiveBatchToAgent(batch: LiveEventBatch): Promise<void> {
     if (this.isAiPaused) return
     const agent = this.probeOptional<AgentServiceApi>(SERVICE_KEY_AGENT)
     if (agent === undefined) return
 
-    let effectiveBotId =
-      batch.botId.length > 0 ? batch.botId : (this.resolveBotIdForRoom(batch.roomId) ?? '')
-    if (effectiveBotId.length === 0) {
-      effectiveBotId = `${SYNTHETIC_BOT_ID_PREFIX}${batch.roomId}`
-      if (!this.warnedSyntheticBotRooms.has(batch.roomId)) {
-        this.warnedSyntheticBotRooms.add(batch.roomId)
-        this.serviceCtx
-          .logger(LOGGER_SCOPE)
-          .warn(
-            { roomId: batch.roomId, syntheticBotId: effectiveBotId },
-            'adapter-bililive botId unavailable for live room; falling back to synthetic botId',
-          )
-      }
-    }
+    const effectiveBotId = this.resolveEffectiveBotId(batch)
     const resolvedBatch: LiveEventBatch =
       effectiveBotId === batch.botId ? batch : Object.freeze({ ...batch, botId: effectiveBotId })
 
@@ -889,17 +902,12 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 
     const promptCard = buildLivePromptCard(resolvedBatch)
     const systemSections = await this.buildLiveTurnSystemSections(agent, resolvedBatch)
-    const modelId =
-      this.config.persona.agentModelId.trim().length > 0
-        ? this.config.persona.agentModelId.trim()
-        : undefined
-
     const handle = await agent.submitTurn({
       sessionId: sessionRecord.id,
       content: [{ type: ContentBlockType.TEXT, text: promptCard }],
       principal,
       inboxMode: InboxMode.FOLLOWUP,
-      modelId,
+      modelId: this.resolveConfiguredModelId(),
       systemSections: systemSections.length > 0 ? systemSections : undefined,
       metadata: {
         liveStudioRoomId: resolvedBatch.roomId,
@@ -940,11 +948,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     batch: LiveEventBatch,
   ): Promise<string> {
     const agentWithMemory = agent as unknown as { readonly memory?: MemoryServiceApi | null }
-    if (
-      agentWithMemory.memory === undefined ||
-      agentWithMemory.memory === null ||
-      typeof agentWithMemory.memory.recall !== 'function'
-    ) {
+    if (typeof agentWithMemory.memory?.recall !== 'function') {
       return ''
     }
     try {
@@ -1000,10 +1004,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         botId: batch.botId,
         channelId: batch.roomId,
         ownerUserId: principal.userId,
-        modelId:
-          this.config.persona.agentModelId.trim().length > 0
-            ? this.config.persona.agentModelId.trim()
-            : undefined,
+        modelId: this.resolveConfiguredModelId(),
       })
     })
   }
@@ -1019,14 +1020,26 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 
   private handleOptionalServiceChange(serviceName: unknown): void {
     if (!this.isServiceActive) return
-    if (serviceName === SERVICE_KEY_AGENT) this.syncAgentAddon()
-    else if (serviceName === SERVICE_KEY_WEBUI) this.syncWebuiAddon()
-    else if (serviceName === SERVICE_KEY_AUDIO) this.syncAudioAddon()
-    else if (serviceName === SERVICE_KEY_LIVE2D) this.syncLive2dAddon()
-    else if (serviceName === SERVICE_KEY_FUSION || serviceName === SERVICE_KEY_BILILIVE) {
-      this.syncBililiveDelegation()
-    } else if (serviceName === SERVICE_KEY_JUKEBOX) {
-      this.syncJukeboxSnapshot()
+    switch (serviceName) {
+      case SERVICE_KEY_AGENT:
+        this.syncAgentAddon()
+        return
+      case SERVICE_KEY_WEBUI:
+        this.syncWebuiAddon()
+        return
+      case SERVICE_KEY_AUDIO:
+        this.syncAudioAddon()
+        return
+      case SERVICE_KEY_LIVE2D:
+        this.syncLive2dAddon()
+        return
+      case SERVICE_KEY_FUSION:
+      case SERVICE_KEY_BILILIVE:
+        this.syncBililiveDelegation()
+        return
+      case SERVICE_KEY_JUKEBOX:
+        this.syncJukeboxSnapshot()
+        return
     }
   }
 
@@ -1068,7 +1081,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     disposers.push(
       registerLiveStudioWebuiRpcs(webui, {
         getRuntimeStats: () => this.getRuntimeStats(),
-        pauseAiAutoReply: (paused) => this.pauseAiAutoReply(paused),
+        pauseAiAutoReply: (isPaused) => this.pauseAiAutoReply(isPaused),
         triggerManualSpeak: (params) => this.triggerManualSpeak(params),
         interruptRoom: (roomId) => this.interruptRoom(roomId),
         interruptAll: () => this.interruptAll(),
@@ -1136,9 +1149,12 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private async readLive2dWebglAsset(routePath: string): Promise<Response> {
     const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
     if (live2d === undefined || typeof live2d.serveWebglAsset !== 'function') {
-      return new Response('Live2D renderer service offline', {
-        status: 503,
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      return new Response(LIVE2D_OFFLINE_RESPONSE_TEXT, {
+        status: HTTP_STATUS_SERVICE_UNAVAILABLE,
+        headers: {
+          'Content-Type': CONTENT_TYPE_TEXT_PLAIN,
+          'Cache-Control': CACHE_CONTROL_NO_STORE,
+        },
       })
     }
     return live2d.serveWebglAsset(routePath)
@@ -1216,7 +1232,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private ensureFusionChannelDelegated(botId: string, roomId: string): void {
     const fusion = this.probeOptional<BotAgentFusionApi>(SERVICE_KEY_FUSION)
     if (fusion === undefined) return
-    const key = `${botId}:${roomId}`
+    const key = `${botId}${FUSION_TARGET_KEY_DELIMITER}${roomId}`
     if (this.delegatedFusionTargets.has(key)) return
     const dispose = fusion.attachChannel({
       target: {
@@ -1263,13 +1279,22 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     return onlineRoom?.roomId ?? ''
   }
 
+  private async sendBililiveDanmaku(roomId: string, text: string): Promise<void> {
+    const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
+    if (bililive === undefined) return
+    await bililive.sendDanmaku(roomId, text)
+  }
+
+  private async applyLive2dEmotion(emotionKey: string): Promise<void> {
+    this.overlayServer.updateStatus({ emotion: emotionKey })
+    const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
+    if (live2d === undefined) return
+    await live2d.applyEmotion(emotionKey)
+  }
+
   private createInstantRuleActionDispatcher(isHighPriority: boolean): InstantRuleActionDispatcher {
     return {
-      sendDanmaku: async (roomId, text) => {
-        const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
-        if (bililive === undefined) return
-        await bililive.sendDanmaku(roomId, text)
-      },
+      sendDanmaku: (roomId, text) => this.sendBililiveDanmaku(roomId, text),
       speakTts: async ({ text, emotion }) => {
         const tts = this.probeOptional<TtsServiceSeam>(SERVICE_KEY_TTS)
         if (tts === undefined) return
@@ -1280,12 +1305,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
           ...(isHighPriority ? { interrupt: true } : {}),
         })
       },
-      applyEmotion: async (emotionKey) => {
-        this.overlayServer.updateStatus({ emotion: emotionKey })
-        const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
-        if (live2d === undefined) return
-        await live2d.applyEmotion(emotionKey)
-      },
+      applyEmotion: (emotionKey) => this.applyLive2dEmotion(emotionKey),
       playMotion: async (motionName) => {
         const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
         if (live2d === undefined) return
@@ -1299,17 +1319,8 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 
   private createTriChannelSinks() {
     return {
-      sendDanmaku: async (roomId: string, chunk: string) => {
-        const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
-        if (bililive === undefined) return
-        await bililive.sendDanmaku(roomId, chunk)
-      },
-      applyEmotion: async (emotionKey: string) => {
-        this.overlayServer.updateStatus({ emotion: emotionKey })
-        const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
-        if (live2d === undefined) return
-        await live2d.applyEmotion(emotionKey)
-      },
+      sendDanmaku: (roomId: string, chunk: string) => this.sendBililiveDanmaku(roomId, chunk),
+      applyEmotion: (emotionKey: string) => this.applyLive2dEmotion(emotionKey),
       showLive2dDisplay: async (payload: {
         readonly text: string
         readonly emotion?: string
@@ -1339,6 +1350,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         readonly emotion?: string
         readonly channelId?: string
         readonly interrupt?: boolean
+        readonly signal?: AbortSignal
       }) => {
         const tts = this.probeOptional<TtsServiceSeam>(SERVICE_KEY_TTS)
         if (tts === undefined) return
