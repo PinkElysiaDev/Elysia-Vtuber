@@ -19,7 +19,9 @@ import {
   Live2dRenderBackend,
   type Live2dServiceApi,
   Live2dStageConfig,
+  Live2dStagePatchSchema,
   Live2dTransformConfig,
+  Live2dTransformPatchSchema,
 } from '../config.ts'
 import type { Live2dPublicFetchApp, Live2dWebglHub, Live2dWsUpgradeContext } from '../webgl-hub.ts'
 
@@ -43,6 +45,8 @@ const WEBUI_ADDON_EFFECT_LABEL = 'live2d:webui'
 const WEBUI_PLUGIN_ID = 'plugin-live2d' as const
 const WEBUI_SLOT_TITLE = 'Live2D 形象与舞台控制'
 const WEBUI_SLOT_ORDER = 20
+const WEBUI_SLOT_KIND_SCHEMA_WIDGET = 'schema-widget' as const
+const WEBUI_PUBLIC_FRAME_ANCESTORS = ["'self'", 'obs:'] as const
 const ACCESS_OBSERVER = 'observer' as const
 const ACCESS_OWNER = 'owner' as const
 
@@ -100,8 +104,6 @@ const PlayMotionInputSchema = z
   .strict()
 const ApplyEmotionInputSchema = z.object({ emotionKey: z.string().min(1) }).strict()
 const SetLockedInputSchema = z.object({ locked: z.boolean() }).strict()
-const PartialStageInputSchema = Live2dStageConfig.partial().strict()
-const PartialTransformInputSchema = Live2dTransformConfig.partial().strict()
 
 /**
  * Structural RPC method specification matching `ctx.webui.registerRpc`.
@@ -131,6 +133,9 @@ export interface WebuiLive2dSlotLike {
   readonly mcpAppId?: string
 }
 
+/**
+ * Options passed when mounting the Live2D public WebGL app onto `ctx.webui.registerPublicApp`.
+ */
 export interface WebuiLive2dPublicAppOptionsLike {
   readonly pluginId: string
   readonly onUpgrade?: (upgradeCtx: Live2dWsUpgradeContext) => void | Promise<void>
@@ -293,7 +298,7 @@ function registerStageTransformRpcs(
       summary: 'Apply partial Live2D stage physics and background settings',
       access: ACCESS_OWNER,
       requiresServices: [LIVE2D_SERVICE_KEY],
-      input: PartialStageInputSchema,
+      input: Live2dStagePatchSchema,
       output: OkOutputSchema,
       handler: async (patch) => {
         await live2d.applyStage(patch)
@@ -306,7 +311,7 @@ function registerStageTransformRpcs(
       summary: 'Apply partial 2D affine model scale/offset transform',
       access: ACCESS_OWNER,
       requiresServices: [LIVE2D_SERVICE_KEY],
-      input: PartialTransformInputSchema,
+      input: Live2dTransformPatchSchema,
       output: OkOutputSchema,
       handler: async (patch) => {
         await live2d.applyTransform(patch)
@@ -352,7 +357,7 @@ function collectLive2dWebuiDisposables(
         title: WEBUI_SLOT_TITLE,
         order: WEBUI_SLOT_ORDER,
         assetHash: LIVE2D_WEBUI_SLOT_ASSET_HASH,
-        kind: 'schema-widget',
+        kind: WEBUI_SLOT_KIND_SCHEMA_WIDGET,
       }),
     )
   }
@@ -368,7 +373,7 @@ function collectLive2dWebuiDisposables(
         {
           pluginId: WEBUI_PLUGIN_ID,
           onUpgrade: (upgradeCtx) => hub.handleUpgrade(upgradeCtx),
-          frameAncestors: ["'self'", 'obs:'],
+          frameAncestors: WEBUI_PUBLIC_FRAME_ANCESTORS,
         },
       ),
     )
@@ -385,7 +390,7 @@ function mountLive2dWebuiEffect(webui: WebuiLive2dSeam, live2d: Live2dServiceApi
 
 function applyLive2dWebuiAddon(ctx: Context): void {
   const webui = ctx.get(WEBUI_SERVICE_KEY, true) as WebuiLive2dSeam | undefined
-  if (webui === undefined || webui === null) return
+  if (webui === undefined) return
   const live2d = ctx.live2d
   ctx.effect(() => mountLive2dWebuiEffect(webui, live2d), WEBUI_ADDON_EFFECT_LABEL)
 }

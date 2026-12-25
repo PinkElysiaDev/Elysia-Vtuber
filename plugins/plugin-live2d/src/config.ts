@@ -95,6 +95,10 @@ export const LIVE2D_EVENT_STAGE_CHANGED = 'live2d/stage-changed' as const
 const BG_COLOR_ERROR_MESSAGE = '背景颜色必须为 #RRGGBB 六位十六进制格式'
 const CUBISM_CORE_URL_PROTOCOL_ERROR = 'Cubism Core 下载地址必须使用 http:// 或 https:// 协议'
 const DEFAULT_VALIDATION_ERROR = 'validation failed'
+const STAGE_PATCH_LABEL = 'stage'
+const TRANSFORM_PATCH_LABEL = 'transform'
+const DEFAULT_WIND_X = 0
+const DEFAULT_AXIS_OFFSET = 0
 const ALLOWED_CUBISM_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 const UI_GROUP_ID_MODEL = 'model'
 const UI_GROUP_ID_STAGE = 'stage'
@@ -180,55 +184,70 @@ export const Live2dErrorCode = {
 /** Union of all {@link Live2dErrorCode} values. */
 export type Live2dErrorCode = (typeof Live2dErrorCode)[keyof typeof Live2dErrorCode]
 
+const STAGE_WIND_X_META = {
+  title: '舞台水平风力 (windX)',
+  description: '控制头发与饰品随风摆动的幅度',
+  widget: 'number',
+} as const
+const STAGE_BG_MODE_META = {
+  title: '舞台背景模式',
+  description: 'OBS 推流建议选透明背景 (transparent)',
+  widget: 'segmented',
+} as const
+const STAGE_BG_COLOR_META = {
+  title: '纯色背景色值',
+  widget: 'color',
+  visibleWhen: { field: 'bgMode', eq: Live2dBgMode.COLOR },
+} as const
+const STAGE_BG_ALPHA_META = {
+  title: '背景不透明度',
+  widget: 'slider',
+  visibleWhen: { field: 'bgMode', in: [Live2dBgMode.COLOR, Live2dBgMode.IMAGE] },
+} as const
+const STAGE_BG_IMAGE_META = {
+  title: '背景图片相对路径',
+  description: '填写舞台背景图目录内的图片相对路径',
+  visibleWhen: { field: 'bgMode', eq: Live2dBgMode.IMAGE },
+} as const
+const STAGE_FPS_OVERLAY_META = {
+  title: '显示 FPS 调试浮层',
+} as const
+
+const TRANSFORM_SCALE_META = {
+  title: '模型缩放比例',
+  widget: 'slider',
+} as const
+const TRANSFORM_OFFSET_X_META = {
+  title: '水平偏移 (offsetX)',
+  widget: 'number',
+} as const
+const TRANSFORM_OFFSET_Y_META = {
+  title: '垂直偏移 (offsetY)',
+  widget: 'number',
+} as const
+
+const stageWindXField = z.number().finite()
+const stageBgModeField = z.enum([Live2dBgMode.TRANSPARENT, Live2dBgMode.COLOR, Live2dBgMode.IMAGE])
+const stageBgColorField = z.string().regex(HEX_COLOR_PATTERN, BG_COLOR_ERROR_MESSAGE)
+const stageBgAlphaField = z.number().finite().min(MIN_BG_ALPHA).max(MAX_BG_ALPHA)
+const stageBgImageField = z.string()
+const stageFpsOverlayField = z.boolean()
+
+const transformScaleField = z.number().finite().min(MIN_SCALE_FACTOR).max(MAX_SCALE_FACTOR)
+const transformOffsetXField = z.number().finite()
+const transformOffsetYField = z.number().finite()
+
 /**
  * Synchronous Zod v4 schema for Live2D stage sway and background presentation settings.
  */
 export const Live2dStageConfig = z
   .object({
-    windX: z.number().finite().default(0).meta({
-      title: '舞台水平风力 (windX)',
-      description: '控制头发与饰品随风摆动的幅度',
-      widget: 'number',
-    }),
-    bgMode: z
-      .enum([Live2dBgMode.TRANSPARENT, Live2dBgMode.COLOR, Live2dBgMode.IMAGE])
-      .default(Live2dBgMode.TRANSPARENT)
-      .meta({
-        title: '舞台背景模式',
-        description: 'OBS 推流建议选透明背景 (transparent)',
-        widget: 'segmented',
-      }),
-    bgColor: z
-      .string()
-      .regex(HEX_COLOR_PATTERN, BG_COLOR_ERROR_MESSAGE)
-      .default(DEFAULT_BG_COLOR)
-      .meta({
-        title: '纯色背景色值',
-        widget: 'color',
-        visibleWhen: { field: 'bgMode', eq: Live2dBgMode.COLOR },
-      }),
-    bgAlpha: z
-      .number()
-      .finite()
-      .min(MIN_BG_ALPHA)
-      .max(MAX_BG_ALPHA)
-      .default(DEFAULT_BG_ALPHA)
-      .meta({
-        title: '背景不透明度',
-        widget: 'slider',
-        visibleWhen: { field: 'bgMode', in: [Live2dBgMode.COLOR, Live2dBgMode.IMAGE] },
-      }),
-    bgImage: z
-      .string()
-      .default('')
-      .meta({
-        title: '背景图片相对路径',
-        description: '填写舞台背景图目录内的图片相对路径',
-        visibleWhen: { field: 'bgMode', eq: Live2dBgMode.IMAGE },
-      }),
-    fpsOverlay: z.boolean().default(false).meta({
-      title: '显示 FPS 调试浮层',
-    }),
+    windX: stageWindXField.default(DEFAULT_WIND_X).meta(STAGE_WIND_X_META),
+    bgMode: stageBgModeField.default(Live2dBgMode.TRANSPARENT).meta(STAGE_BG_MODE_META),
+    bgColor: stageBgColorField.default(DEFAULT_BG_COLOR).meta(STAGE_BG_COLOR_META),
+    bgAlpha: stageBgAlphaField.default(DEFAULT_BG_ALPHA).meta(STAGE_BG_ALPHA_META),
+    bgImage: stageBgImageField.default('').meta(STAGE_BG_IMAGE_META),
+    fpsOverlay: stageFpsOverlayField.default(false).meta(STAGE_FPS_OVERLAY_META),
   })
   .strict()
   .meta({ title: '舞台物理与背景设置' })
@@ -237,34 +256,46 @@ export const Live2dStageConfig = z
 export type Live2dStageConfig = z.infer<typeof Live2dStageConfig>
 
 /**
+ * Default-free partial Zod v4 schema for incremental stage updates.
+ * Omitted fields remain absent rather than resetting to {@link Live2dStageConfig} defaults.
+ */
+export const Live2dStagePatchSchema = z
+  .object({
+    windX: stageWindXField.optional(),
+    bgMode: stageBgModeField.optional(),
+    bgColor: stageBgColorField.optional(),
+    bgAlpha: stageBgAlphaField.optional(),
+    bgImage: stageBgImageField.optional(),
+    fpsOverlay: stageFpsOverlayField.optional(),
+  })
+  .strict()
+
+/**
  * Synchronous Zod v4 schema for 2D affine model placement inside the transparent stage viewport.
  */
 export const Live2dTransformConfig = z
   .object({
-    scale: z
-      .number()
-      .finite()
-      .min(MIN_SCALE_FACTOR)
-      .max(MAX_SCALE_FACTOR)
-      .default(DEFAULT_SCALE_FACTOR)
-      .meta({
-        title: '模型缩放比例',
-        widget: 'slider',
-      }),
-    offsetX: z.number().finite().default(0).meta({
-      title: '水平偏移 (offsetX)',
-      widget: 'number',
-    }),
-    offsetY: z.number().finite().default(0).meta({
-      title: '垂直偏移 (offsetY)',
-      widget: 'number',
-    }),
+    scale: transformScaleField.default(DEFAULT_SCALE_FACTOR).meta(TRANSFORM_SCALE_META),
+    offsetX: transformOffsetXField.default(DEFAULT_AXIS_OFFSET).meta(TRANSFORM_OFFSET_X_META),
+    offsetY: transformOffsetYField.default(DEFAULT_AXIS_OFFSET).meta(TRANSFORM_OFFSET_Y_META),
   })
   .strict()
   .meta({ title: '模型视口位置变换' })
 
 /** Resolved validated model transform configuration shape. */
 export type Live2dTransformConfig = z.infer<typeof Live2dTransformConfig>
+
+/**
+ * Default-free partial Zod v4 schema for incremental model transform updates.
+ * Omitted fields remain absent rather than resetting to {@link Live2dTransformConfig} defaults.
+ */
+export const Live2dTransformPatchSchema = z
+  .object({
+    scale: transformScaleField.optional(),
+    offsetX: transformOffsetXField.optional(),
+    offsetY: transformOffsetYField.optional(),
+  })
+  .strict()
 
 /**
  * Synchronous Zod v4 schema mapping one semantic emotion key to an expression and/or motion.
@@ -728,9 +759,6 @@ const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<Live2dErrorCode, boolean>> = {
   [Live2dErrorCode.EXECUTOR_START_FAILED]: true,
 }
 
-const PartialStagePatchSchema = Live2dStageConfig.partial().strict()
-const PartialTransformPatchSchema = Live2dTransformConfig.partial().strict()
-
 /**
  * Format an unknown thrown value into a concise diagnostic string.
  *
@@ -759,11 +787,33 @@ export function createLive2dError(options: CreateLive2dErrorOptions): ElysiaErro
   })
 }
 
-function parsePatchWithSchema<TPatch>(
-  schema: z.ZodType<TPatch>,
-  patch: TPatch,
+function stripUndefinedProperties<TPatch extends object>(patch: TPatch): Partial<TPatch> {
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      cleaned[key] = value
+    }
+  }
+  return cleaned as Partial<TPatch>
+}
+
+/**
+ * Merge a partial patch into a base state object while ignoring keys whose value is `undefined`.
+ * Explicit falsy values (`0`, `false`, `''`) are preserved and applied cleanly.
+ *
+ * @param base - Current state snapshot.
+ * @param patch - Partial update object.
+ * @returns Merged state object without clobbering omitted fields.
+ */
+export function mergeDefinedPatch<TBase extends object>(base: TBase, patch: Partial<TBase>): TBase {
+  return { ...base, ...stripUndefinedProperties(patch) }
+}
+
+function parsePatchWithSchema<TPatch extends object>(
+  schema: z.ZodType<Partial<TPatch>>,
+  patch: Partial<TPatch>,
   patchLabel: string,
-): TPatch {
+): Partial<TPatch> {
   const parsed = schema.safeParse(patch)
   if (!parsed.success) {
     throw createLive2dError({
@@ -771,31 +821,31 @@ function parsePatchWithSchema<TPatch>(
       message: `Invalid Live2D ${patchLabel} patch: ${parsed.error.issues[0]?.message ?? DEFAULT_VALIDATION_ERROR}`,
     })
   }
-  return parsed.data
+  return stripUndefinedProperties(parsed.data)
 }
 
 /**
- * Validate a partial stage configuration patch using {@link Live2dStageConfig}.
+ * Validate a partial stage configuration patch using default-free {@link Live2dStagePatchSchema}.
  *
  * @param patch - Candidate partial stage update.
- * @returns Validated partial stage patch object.
+ * @returns Validated partial stage patch object containing only explicitly defined fields.
  * @throws {ElysiaError} With `RUNTIME_LIVE2D_INVALID_ARGUMENT` if validation fails.
  */
 export function parseStagePatch(patch: Partial<Live2dStageConfig>): Partial<Live2dStageConfig> {
-  return parsePatchWithSchema(PartialStagePatchSchema, patch, 'stage')
+  return parsePatchWithSchema(Live2dStagePatchSchema, patch, STAGE_PATCH_LABEL)
 }
 
 /**
- * Validate a partial model transform patch using {@link Live2dTransformConfig}.
+ * Validate a partial model transform patch using default-free {@link Live2dTransformPatchSchema}.
  *
  * @param patch - Candidate partial transform update.
- * @returns Validated partial transform patch object.
+ * @returns Validated partial transform patch object containing only explicitly defined fields.
  * @throws {ElysiaError} With `RUNTIME_LIVE2D_INVALID_ARGUMENT` if validation fails.
  */
 export function parseTransformPatch(
   patch: Partial<Live2dTransformConfig>,
 ): Partial<Live2dTransformConfig> {
-  return parsePatchWithSchema(PartialTransformPatchSchema, patch, 'transform')
+  return parsePatchWithSchema(Live2dTransformPatchSchema, patch, TRANSFORM_PATCH_LABEL)
 }
 
 /**

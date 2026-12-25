@@ -55,6 +55,7 @@ import {
   type Live2dWebglModelAssets,
   type Live2dWebglPushFrame,
   type Live2dWebglStatePayload,
+  mergeDefinedPatch,
   parseStagePatch,
   parseTransformPatch,
   resolveConfiguredDirectory,
@@ -108,6 +109,16 @@ const CACHE_CONTROL_NO_STORE = 'no-store'
 const LIVE2D_OFFLINE_ERROR = 'live2d-offline'
 const CONFIG_RECONCILED_STATUS_APPLIED = 'applied'
 const CUBISM_SDK_SOURCE_DOWNLOADED = 'downloaded'
+const HOST_RUNTIME_SERVICE_KEY = 'hostRuntime'
+const WEBUI_SERVICE_KEY = 'webui'
+const RUNTIME_SERVICE_KEY = 'runtime'
+const LOADER_SERVICE_KEY = 'loader'
+
+const SDK_CONFIG_FIELD_KEYS = [
+  SDK_DIR_SECTION_KEY,
+  AUTO_DOWNLOAD_SDK_SECTION_KEY,
+  CUBISM_CORE_URL_SECTION_KEY,
+] as const
 
 const BASE_WEBGL_FEATURES = ['webgl2', 'lip-sync', 'subtitle', 'stage', 'transform'] as const
 const CUBISM_WEBGL_FEATURES = ['motion3', 'stencil-mask', 'cubism-core-js'] as const
@@ -210,15 +221,41 @@ function hasConfigFieldChanged<TKey extends keyof Live2dPluginConfig>(
   )
 }
 
+interface ExternalConfigDiffPlan {
+  readonly shouldSyncLocked: boolean
+  readonly shouldSyncStage: boolean
+  readonly shouldSyncTransform: boolean
+  readonly shouldSyncSdk: boolean
+  readonly shouldSyncToken: boolean
+  readonly hasHostChanged: boolean
+  readonly shouldRebindStandalone: boolean
+}
+
+function hasAnyConfigFieldChanged(
+  changedPointers: readonly string[],
+  entryIndex: number,
+  prevConfig: Live2dPluginConfig,
+  nextConfig: Live2dPluginConfig,
+  fieldKeys: readonly (keyof Live2dPluginConfig)[],
+): boolean {
+  return fieldKeys.some((fieldKey) =>
+    hasConfigFieldChanged(changedPointers, entryIndex, prevConfig, nextConfig, fieldKey),
+  )
+}
+
 function resolveHostRuntimeRootDir(ctx: Context): string | undefined {
-  const hostRuntime = ctx.get('hostRuntime', true) as { readonly rootDir?: unknown } | undefined
+  const hostRuntime = ctx.get(HOST_RUNTIME_SERVICE_KEY, true) as
+    | { readonly rootDir?: unknown }
+    | undefined
   return typeof hostRuntime?.rootDir === 'string' && hostRuntime.rootDir.length > 0
     ? hostRuntime.rootDir
     : undefined
 }
 
 function resolveActiveWebuiOrigin(ctx: Context): string | null {
-  const webuiService = ctx.get('webui', true) as { readonly baseUrl?: string | null } | undefined
+  const webuiService = ctx.get(WEBUI_SERVICE_KEY, true) as
+    | { readonly baseUrl?: string | null }
+    | undefined
   if (webuiService === undefined) return null
   const webuiConfig = ctx.config.getSnapshot().data.webui
   if (!webuiConfig.enabled) return null
@@ -300,6 +337,13 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private configSyncQueue: Promise<void> = Promise.resolve()
   private isOnline = false
 
+  /**
+   * Construct a {@link Live2dService} bound to a Cordis {@link Context}.
+   *
+   * @param ctx - Owning Cordis context providing `config`.
+   * @param rawConfig - Raw or validated {@link Live2dPluginConfig} input.
+   * @param runtimeOptions - Optional workspace path, timer, and SDK download overrides.
+   */
   constructor(
     ctx: Context,
     rawConfig?: Live2dPluginConfigInput,
@@ -778,7 +822,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       }
     }
 
-    this.stageState = { ...this.stageState, ...validated }
+    this.stageState = mergeDefinedPatch(this.stageState, validated)
     this.pushStageFrame()
   }
 
@@ -788,7 +832,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     const validated = parseTransformPatch(patch)
     if (Object.keys(validated).length === 0) return
 
-    this.transformState = { ...this.transformState, ...validated }
+    this.transformState = mergeDefinedPatch(this.transformState, validated)
     this.pushStageFrame()
   }
 
@@ -867,7 +911,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
   private moderateSubtitleText(rawText: string): string | null {
     if (rawText.length === 0) return ''
-    const runtimeModerator = this.serviceCtx.get('runtime', true) as
+    const runtimeModerator = this.serviceCtx.get(RUNTIME_SERVICE_KEY, true) as
       | {
           readonly moderateOutboundText?: (
             text: string,
@@ -993,7 +1037,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     if (explicit !== undefined && explicit.length > 0) return explicit
     if (this.cachedResolvedEntryId !== undefined) return this.cachedResolvedEntryId
 
-    const loader = this.serviceCtx.get('loader', true) as
+    const loader = this.serviceCtx.get(LOADER_SERVICE_KEY, true) as
       | { getEntryFiberUid?(id: string): number | null }
       | undefined
     if (typeof loader?.getEntryFiberUid !== 'function') return undefined
@@ -1044,10 +1088,10 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private applyRemoteStageChanged(event: Live2dStageChangedEvent): void {
     // Update local state & queue silent L0 writeback; strictly NEVER echo stage push back.
     if (event.stage !== undefined) {
-      this.stageState = { ...this.stageState, ...event.stage }
+      this.stageState = mergeDefinedPatch(this.stageState, event.stage)
     }
     if (event.transform !== undefined) {
-      this.transformState = { ...this.transformState, ...event.transform }
+      this.transformState = mergeDefinedPatch(this.transformState, event.transform)
     }
     this.serviceCtx.emit(LIVE2D_EVENT_STAGE_CHANGED, event)
     this.writebackCoordinator?.queueStageChanged(event)
@@ -1082,54 +1126,13 @@ export class Live2dService extends Service implements Live2dServiceApi {
     await this.pushExternalConfigDiffs(prevConfig, nextConfig, entryIndex, event.changedPointers)
   }
 
-  private async pushExternalConfigDiffs(
+  private computeExternalConfigDiffPlan(
     prevConfig: Live2dPluginConfig,
     nextConfig: Live2dPluginConfig,
     entryIndex: number,
     changedPointers: readonly string[],
-  ): Promise<void> {
+  ): ExternalConfigDiffPlan {
     const writeback = this.writebackCoordinator
-    const shouldSyncLocked =
-      hasPointerTargetingSection(changedPointers, entryIndex, INTERACTION_LOCKED_SECTION_KEY) &&
-      this.isInteractionLocked !== nextConfig.interactionLocked
-    const shouldSyncStage =
-      hasPointerTargetingSection(changedPointers, entryIndex, STAGE_SECTION_KEY) &&
-      writeback?.hasPendingStageEdits !== true &&
-      !isJsonValueEqual(this.stageState, nextConfig.stage)
-    const shouldSyncTransform =
-      hasPointerTargetingSection(changedPointers, entryIndex, TRANSFORM_SECTION_KEY) &&
-      writeback?.hasPendingTransformEdits !== true &&
-      !isJsonValueEqual(this.transformState, nextConfig.transform)
-    const shouldSyncSdk =
-      hasConfigFieldChanged(
-        changedPointers,
-        entryIndex,
-        prevConfig,
-        nextConfig,
-        SDK_DIR_SECTION_KEY,
-      ) ||
-      hasConfigFieldChanged(
-        changedPointers,
-        entryIndex,
-        prevConfig,
-        nextConfig,
-        AUTO_DOWNLOAD_SDK_SECTION_KEY,
-      ) ||
-      hasConfigFieldChanged(
-        changedPointers,
-        entryIndex,
-        prevConfig,
-        nextConfig,
-        CUBISM_CORE_URL_SECTION_KEY,
-      )
-
-    const shouldSyncToken = hasConfigFieldChanged(
-      changedPointers,
-      entryIndex,
-      prevConfig,
-      nextConfig,
-      TOKEN_SECTION_KEY,
-    )
     const hasHostChanged = hasConfigFieldChanged(
       changedPointers,
       entryIndex,
@@ -1138,6 +1141,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       HOST_SECTION_KEY,
     )
     const hasStandaloneEndpointChanged =
+      hasHostChanged ||
       hasConfigFieldChanged(
         changedPointers,
         entryIndex,
@@ -1145,24 +1149,66 @@ export class Live2dService extends Service implements Live2dServiceApi {
         nextConfig,
         STANDALONE_ENABLED_SECTION_KEY,
       ) ||
-      hasHostChanged ||
       hasConfigFieldChanged(changedPointers, entryIndex, prevConfig, nextConfig, PORT_SECTION_KEY)
-    const shouldRebindStandalone =
-      hasStandaloneEndpointChanged && (prevConfig.standaloneEnabled || nextConfig.standaloneEnabled)
 
+    return {
+      shouldSyncLocked:
+        hasPointerTargetingSection(changedPointers, entryIndex, INTERACTION_LOCKED_SECTION_KEY) &&
+        this.isInteractionLocked !== nextConfig.interactionLocked,
+      shouldSyncStage:
+        hasPointerTargetingSection(changedPointers, entryIndex, STAGE_SECTION_KEY) &&
+        writeback?.hasPendingStageEdits !== true &&
+        !isJsonValueEqual(this.stageState, nextConfig.stage),
+      shouldSyncTransform:
+        hasPointerTargetingSection(changedPointers, entryIndex, TRANSFORM_SECTION_KEY) &&
+        writeback?.hasPendingTransformEdits !== true &&
+        !isJsonValueEqual(this.transformState, nextConfig.transform),
+      shouldSyncSdk: hasAnyConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        SDK_CONFIG_FIELD_KEYS,
+      ),
+      shouldSyncToken: hasConfigFieldChanged(
+        changedPointers,
+        entryIndex,
+        prevConfig,
+        nextConfig,
+        TOKEN_SECTION_KEY,
+      ),
+      hasHostChanged,
+      shouldRebindStandalone:
+        hasStandaloneEndpointChanged &&
+        (prevConfig.standaloneEnabled || nextConfig.standaloneEnabled),
+    }
+  }
+
+  private async pushExternalConfigDiffs(
+    prevConfig: Live2dPluginConfig,
+    nextConfig: Live2dPluginConfig,
+    entryIndex: number,
+    changedPointers: readonly string[],
+  ): Promise<void> {
+    const diffPlan = this.computeExternalConfigDiffPlan(
+      prevConfig,
+      nextConfig,
+      entryIndex,
+      changedPointers,
+    )
     try {
-      if (shouldSyncToken || hasHostChanged || shouldRebindStandalone) {
+      if (diffPlan.shouldSyncToken || diffPlan.hasHostChanged || diffPlan.shouldRebindStandalone) {
         await this.syncServerConfigChange(
           prevConfig,
           nextConfig,
-          shouldSyncToken,
-          shouldRebindStandalone,
+          diffPlan.shouldSyncToken,
+          diffPlan.shouldRebindStandalone,
         )
       }
-      if (shouldSyncSdk) await this.syncSdkConfigChange(nextConfig.sdkDir)
-      if (shouldSyncLocked) await this.setLocked(nextConfig.interactionLocked)
-      if (shouldSyncStage) await this.applyStage(nextConfig.stage)
-      if (shouldSyncTransform) await this.applyTransform(nextConfig.transform)
+      if (diffPlan.shouldSyncSdk) await this.syncSdkConfigChange(nextConfig.sdkDir)
+      if (diffPlan.shouldSyncLocked) await this.setLocked(nextConfig.interactionLocked)
+      if (diffPlan.shouldSyncStage) await this.applyStage(nextConfig.stage)
+      if (diffPlan.shouldSyncTransform) await this.applyTransform(nextConfig.transform)
     } catch (error: unknown) {
       this.serviceCtx
         .logger(LIVE2D_LOGGER_SCOPE)
@@ -1232,13 +1278,13 @@ export class Live2dService extends Service implements Live2dServiceApi {
   }
 
   private async syncSdkConfigChange(nextSdkDir: string): Promise<void> {
-    const prevSdkAvailable = this.modelState.isSdkAvailable
+    const isPrevSdkAvailable = this.modelState.isSdkAvailable
     const prevBackend = this.modelState.backend
     this.resolvedSdkDir = resolveConfiguredDirectory(nextSdkDir, this.rootDir)
     this.webglHub?.setSdkDir(this.resolvedSdkDir)
     await this.ensureOptionalCubismSdk()
     if (
-      this.modelState.isSdkAvailable !== prevSdkAvailable ||
+      this.modelState.isSdkAvailable !== isPrevSdkAvailable ||
       this.modelState.backend !== prevBackend
     ) {
       this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
