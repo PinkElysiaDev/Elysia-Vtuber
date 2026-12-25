@@ -54,6 +54,7 @@ import {
   closeOpenSessionsWithReason,
   closeOrphanedSessionsInTrx,
   ensureViewerNumber,
+  hasEventLogDedupeKey,
   pruneExpiredEventLogs,
   recoverOrphanedSessions,
   type ViewerStatsDeltaInput,
@@ -70,11 +71,18 @@ const LOGGER_SCOPE = 'adapter-bililive'
 const LIFECYCLE_EFFECT_LABEL = 'adapter-bililive:lifecycle'
 const WEBUI_SERVICE_KEY = 'webui'
 const INTERNAL_SERVICE_EVENT = 'internal/service'
+const PROTOCOL_MESSAGE_EVENT = 'protocol/message' as const
 const RPC_NAMESPACE_BILILIVE = 'bililive'
+const RPC_METHOD_GET_ROOMS = 'getRooms'
+const RPC_METHOD_SEND_DANMAKU = 'sendDanmaku'
 const RPC_ACCESS_OBSERVER = 'observer' as const
 const RPC_ACCESS_OWNER = 'owner' as const
 const ERROR_NOT_CONNECTED = 'not-connected'
+const ERROR_EMPTY_DANMAKU = 'empty-danmaku'
+const EVENT_LOG_TYPE_DANMAKU = 'danmaku'
+const GIFT_DEDUPE_KEY_PREFIX = 'gift:'
 const ROOM_NOT_FOUND_MESSAGE = 'Room is not configured'
+const MAX_RECENT_DEDUPE_KEYS_PER_ROOM = 4_096
 
 const BILILIVE_EXPLORER_TABLES: readonly BililiveWebuiExplorerTableRegistration[] = Object.freeze([
   { table: 'bililive__sessions', defaultSortColumn: 'started_at', defaultSortDirection: 'desc' },
@@ -128,9 +136,9 @@ const GetRoomsRpcOutputSchema = z
  * Deterministic LIFO teardown step names reported to optional diagnostic observers.
  */
 export const BililiveTeardownStep = {
-  FLUSH_STATS: 'flush-stats',
-  CANCEL_COMBO_TIMERS: 'cancel-combo-timers',
   STOP_HEARTBEATS: 'stop-heartbeats',
+  FLUSH_COMBOS: 'flush-combos',
+  FLUSH_STATS: 'flush-stats',
   CALL_APP_END: 'call-app-end',
   CLOSE_SOCKETS: 'close-sockets',
 } as const
@@ -385,6 +393,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
   private readonly now: () => number
   private readonly roomsByConfigId = new Map<string, ManagedRoomRuntime>()
   private readonly activeSessionIdsByRoomId = new Map<string, string>()
+  private readonly recentDedupeKeysByRoomId = new Map<string, Set<string>>()
   private readonly auxiliaryDisposers = new Set<Disposable>()
   private statsBatcher: BililiveStatsBatcher | null = null
   private sessionChain: Promise<void> = Promise.resolve()
@@ -444,14 +453,14 @@ export class BililiveService extends Service implements BililiveServiceApi {
         self.syncWebuiBindings()
         for (const roomConfig of self.config.rooms) self.mountRoomRuntime(roomConfig)
 
-        // LIFO teardown order: flush stats -> cancel combo timers -> stop heartbeats -> appEnd -> close WS.
+        // LIFO teardown order: stop sockets & timers -> flush combos -> drain & flush stats -> appEnd -> close WS/unregister bots.
         yield () => self.teardownSocketsAndRegistrations(disposeWebuiListener)
         yield () => self.endAllOpenSessions()
-        yield () => self.stopAllClientTimers()
-        yield () => self.cancelAllComboTimers()
 
         const batcher = self.createAndStartStatsBatcher()
         yield () => self.flushAndClearStatsBatcher(batcher)
+        yield () => self.flushAllPendingCombos()
+        yield () => self.stopAllInboundTransports()
 
         if (self.deps.shouldAutoStartRooms !== false) await self.startAllRooms()
       },
@@ -521,7 +530,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
 
     const chunks = splitDanmakuChunks(text, room.bot.capabilities.safeChunkLength)
     if (chunks.length === 0) {
-      return { ok: false, error: 'empty-danmaku' }
+      return { ok: false, error: ERROR_EMPTY_DANMAKU }
     }
 
     const targetRoomId = room.roomId || roomId
@@ -545,8 +554,11 @@ export class BililiveService extends Service implements BililiveServiceApi {
       this.serviceCtx.logger(LOGGER_SCOPE).warn({ id }, ROOM_NOT_FOUND_MESSAGE)
       return
     }
-    room.comboTracker.cancelAll()
     await room.client.client.stop()
+    await room.inboundChain
+    room.comboTracker.flushAll()
+    await room.inboundChain
+    await this.statsBatcher?.flush()
     await room.client.client.start()
   }
 
@@ -664,6 +676,29 @@ export class BililiveService extends Service implements BililiveServiceApi {
     return this.createOpenRoomClient(roomConfig, getRuntime)
   }
 
+  private buildSharedClientCallbacks(getRuntime: () => ManagedRoomRuntime | null) {
+    return {
+      onEvent: (event: RawBililiveInboundEvent) => {
+        const room = getRuntime()
+        if (room !== null) this.enqueueRoomTask(room, () => this.processInboundEvent(room, event))
+      },
+      onStatusChange: (update: {
+        readonly status: BililiveRoomStatus
+        readonly reasonCode?: string
+      }) => {
+        const room = getRuntime()
+        if (room !== null) this.applyRoomStatus(room, update.status, update.reasonCode)
+      },
+      onRoomResolved: (resolved: { readonly roomId: string }) => {
+        const room = getRuntime()
+        if (room === null) return
+        room.roomId = resolved.roomId
+        room.bot.setRoomId(resolved.roomId)
+        room.activeSessionId = this.activeSessionIdsByRoomId.get(resolved.roomId) ?? null
+      },
+    }
+  }
+
   private createWebRoomClient(
     roomConfig: Extract<BililiveRoomConfig, { readonly mode: typeof BililiveMode.WEB }>,
     getRuntime: () => ManagedRoomRuntime | null,
@@ -681,21 +716,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       reconnectMaxDelayMs: this.config.reconnect.maxDelayMs,
       now: this.now,
       logger: this.serviceCtx.logger(LOGGER_SCOPE),
-      onEvent: (event) => {
-        const room = getRuntime()
-        if (room !== null) this.enqueueRoomTask(room, () => this.processInboundEvent(room, event))
-      },
-      onStatusChange: (update) => {
-        const room = getRuntime()
-        if (room !== null) this.applyRoomStatus(room, update.status, update.reasonCode)
-      },
-      onRoomResolved: (resolved) => {
-        const room = getRuntime()
-        if (room === null) return
-        room.roomId = resolved.roomId
-        room.bot.setRoomId(resolved.roomId)
-        room.activeSessionId = this.activeSessionIdsByRoomId.get(resolved.roomId) ?? null
-      },
+      ...this.buildSharedClientCallbacks(getRuntime),
       onCookieExpired: (reason) => {
         const room = getRuntime()
         if (room !== null) this.degradeRoomOnCookieExpired(room, reason)
@@ -722,23 +743,9 @@ export class BililiveService extends Service implements BililiveServiceApi {
       reconnectMaxDelayMs: this.config.reconnect.maxDelayMs,
       now: this.now,
       logger: this.serviceCtx.logger(LOGGER_SCOPE),
-      onEvent: (event) => {
-        const room = getRuntime()
-        if (room !== null) this.enqueueRoomTask(room, () => this.processInboundEvent(room, event))
-      },
-      onStatusChange: (update) => {
-        const room = getRuntime()
-        if (room !== null) this.applyRoomStatus(room, update.status, update.reasonCode)
-      },
+      ...this.buildSharedClientCallbacks(getRuntime),
       onCodeExpired: (expiredEvent: BililiveCodeExpiredEvent) => {
         this.serviceCtx.emit(BililiveEventType.CODE_EXPIRED, expiredEvent)
-      },
-      onRoomResolved: (resolved) => {
-        const room = getRuntime()
-        if (room === null) return
-        room.roomId = resolved.roomId
-        room.bot.setRoomId(resolved.roomId)
-        room.activeSessionId = this.activeSessionIdsByRoomId.get(resolved.roomId) ?? null
       },
     })
     return { kind: 'open', client }
@@ -765,14 +772,9 @@ export class BililiveService extends Service implements BililiveServiceApi {
     reasonCode?: string,
   ): void {
     // Keep degraded cookie-expired status across reconnects once outbound credentials failed.
-    const effectiveStatus =
-      status === BililiveRoomStatus.ONLINE && room.isCookieExpired
-        ? BililiveRoomStatus.DEGRADED
-        : status
-    const effectiveReason =
-      status === BililiveRoomStatus.ONLINE && room.isCookieExpired
-        ? BililiveReasonCode.COOKIE_EXPIRED
-        : reasonCode
+    const isDegradedOnline = status === BililiveRoomStatus.ONLINE && room.isCookieExpired
+    const effectiveStatus = isDegradedOnline ? BililiveRoomStatus.DEGRADED : status
+    const effectiveReason = isDegradedOnline ? BililiveReasonCode.COOKIE_EXPIRED : reasonCode
     room.status = effectiveStatus
     room.reasonCode = effectiveReason
     room.bot.setStatus(mapRoomStatusToLoginStatus(effectiveStatus), effectiveReason)
@@ -888,10 +890,40 @@ export class BililiveService extends Service implements BililiveServiceApi {
     }
   }
 
+  private async claimRoomDedupeKey(
+    roomId: string,
+    dedupeKey: string | null | undefined,
+  ): Promise<boolean> {
+    const normalizedKey = dedupeKey?.trim() ?? ''
+    if (normalizedKey.length === 0) return true
+
+    let recentSet = this.recentDedupeKeysByRoomId.get(roomId)
+    if (recentSet === undefined) {
+      recentSet = new Set<string>()
+      this.recentDedupeKeysByRoomId.set(roomId, recentSet)
+    }
+    if (recentSet.has(normalizedKey)) return false
+
+    const isAlreadyPersisted = await hasEventLogDedupeKey(this.serviceCtx.db, roomId, normalizedKey)
+    this.rememberDedupeKey(recentSet, normalizedKey)
+    return !isAlreadyPersisted
+  }
+
+  private rememberDedupeKey(recentSet: Set<string>, dedupeKey: string): void {
+    if (recentSet.size >= MAX_RECENT_DEDUPE_KEYS_PER_ROOM) {
+      const oldestKey = recentSet.values().next().value
+      if (oldestKey !== undefined) {
+        recentSet.delete(oldestKey)
+      }
+    }
+    recentSet.add(dedupeKey)
+  }
+
   private async handleDanmakuEvent(
     room: ManagedRoomRuntime,
     event: Extract<RawBililiveInboundEvent, { readonly kind: 'danmaku' }>,
   ): Promise<void> {
+    if (!(await this.claimRoomDedupeKey(event.roomId, event.dedupeKey))) return
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
     const echoResult = room.echoGuard.evaluateInbound({
       roomId: event.roomId,
@@ -916,7 +948,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         id: event.messageId,
         roomId: event.roomId,
         sessionId: room.activeSessionId,
-        eventType: 'danmaku',
+        eventType: EVENT_LOG_TYPE_DANMAKU,
         dedupeKey: event.dedupeKey ?? null,
         contentText: event.text,
         priceFen: 0,
@@ -928,7 +960,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         timestamp: event.timestamp,
       }),
     )
-    this.serviceCtx.emit('protocol/message', inboundEvent)
+    this.serviceCtx.emit(PROTOCOL_MESSAGE_EVENT, inboundEvent)
   }
 
   private async handleGiftEvent(
@@ -956,6 +988,9 @@ export class BililiveService extends Service implements BililiveServiceApi {
     room: ManagedRoomRuntime,
     gift: BililiveGiftEvent,
   ): Promise<void> {
+    const dedupeKey =
+      gift.comboId !== undefined ? `${GIFT_DEDUPE_KEY_PREFIX}${gift.comboId}` : gift.eventId
+    if (!(await this.claimRoomDedupeKey(gift.roomId, dedupeKey))) return
     this.recordSessionEventTimestamp(room, gift.timestamp)
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(gift.roomId, gift.viewer, gift.timestamp, {
@@ -969,7 +1004,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         roomId: gift.roomId,
         sessionId: gift.sessionId,
         eventType: BililiveEventType.GIFT,
-        dedupeKey: gift.comboId !== undefined ? `gift:${gift.comboId}` : gift.eventId,
+        dedupeKey,
         contentText: `${gift.giftName} x${gift.count}`,
         priceFen: gift.priceFen,
         payloadJson: JSON.stringify({
@@ -990,6 +1025,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
     room: ManagedRoomRuntime,
     event: Extract<RawBililiveInboundEvent, { readonly kind: 'superchat' }>,
   ): Promise<void> {
+    if (!(await this.claimRoomDedupeKey(event.roomId, event.dedupeKey))) return
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
     this.recordSessionEventTimestamp(room, event.timestamp)
     this.statsBatcher?.enqueue(
@@ -1057,6 +1093,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
     room: ManagedRoomRuntime,
     event: Extract<RawBililiveInboundEvent, { readonly kind: 'guard' }>,
   ): Promise<void> {
+    if (!(await this.claimRoomDedupeKey(event.roomId, event.dedupeKey))) return
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
     const elevatedViewer: LiveViewerSnapshot = Object.freeze({
       ...viewer,
@@ -1105,6 +1142,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       { readonly kind: 'enter' | 'follow' | 'share' | 'like' }
     >,
   ): Promise<void> {
+    if (!(await this.claimRoomDedupeKey(event.roomId, event.dedupeKey))) return
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
     this.recordSessionEventTimestamp(room, event.timestamp)
     const count = event.kind === 'like' ? event.count : 1
@@ -1284,8 +1322,8 @@ export class BililiveService extends Service implements BililiveServiceApi {
     return this.runSerializedSessionOp(async () => {
       // Flush buffered viewer_stats, event logs, and session timestamps before closing the session.
       await this.statsBatcher?.flush()
-      const active = await this.getActiveSession(roomId)
-      if (active === null) {
+      const activeSession = await this.getActiveSession(roomId)
+      if (activeSession === null) {
         this.setRoomActiveSessionId(roomId, null)
         return
       }
@@ -1300,7 +1338,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       this.setRoomActiveSessionId(roomId, null)
       this.serviceCtx.emit(BililiveEventType.LIVE_END, {
         roomId,
-        sessionId: active.id,
+        sessionId: activeSession.id,
         reason,
         timestamp,
       })
@@ -1377,7 +1415,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       disposables.push(
         webui.registerRpc({
           namespace: RPC_NAMESPACE_BILILIVE,
-          method: 'getRooms',
+          method: RPC_METHOD_GET_ROOMS,
           summary: 'List Bilibili Live room connection states',
           access: RPC_ACCESS_OBSERVER,
           requiresServices: [BILILIVE_SERVICE_KEY],
@@ -1387,7 +1425,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         }),
         webui.registerRpc({
           namespace: RPC_NAMESPACE_BILILIVE,
-          method: 'sendDanmaku',
+          method: RPC_METHOD_SEND_DANMAKU,
           summary: 'Send a test danmaku message to a configured live room',
           access: RPC_ACCESS_OWNER,
           requiresServices: [BILILIVE_SERVICE_KEY],
@@ -1447,16 +1485,19 @@ export class BililiveService extends Service implements BililiveServiceApi {
     this.statsBatcher = null
   }
 
-  private cancelAllComboTimers(): void {
+  private async flushAllPendingCombos(): Promise<void> {
+    await this.drainInboundChains()
     for (const room of this.roomsByConfigId.values()) {
-      room.comboTracker.cancelAll()
+      room.comboTracker.flushAll()
     }
-    this.deps.onTeardownStep?.(BililiveTeardownStep.CANCEL_COMBO_TIMERS)
+    await this.drainInboundChains()
+    this.deps.onTeardownStep?.(BililiveTeardownStep.FLUSH_COMBOS)
   }
 
-  private stopAllClientTimers(): void {
+  private stopAllInboundTransports(): void {
     for (const room of this.roomsByConfigId.values()) {
       room.client.client.stopTimers()
+      room.client.client.closeSocket()
     }
     this.deps.onTeardownStep?.(BililiveTeardownStep.STOP_HEARTBEATS)
   }
@@ -1479,6 +1520,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
       room.disposeBot()
     }
     this.roomsByConfigId.clear()
+    this.recentDedupeKeysByRoomId.clear()
 
     disposeWebuiListener()
     this.unbindWebui()

@@ -39,6 +39,7 @@ const BILILIVE_INIT_MIGRATION_NAME = 'Initialize bililive sessions, viewer_stats
 const MS_PER_DAY = 24 * 60 * 60 * 1_000
 const EMPTY_JSON_OBJECT = '{}'
 const EVENT_LOG_INSERT_CHUNK_SIZE = 50
+const GUARD_LEVEL_NONE = 0
 
 /**
  * Valid `close_reason` values stored on `bililive__sessions`.
@@ -427,6 +428,20 @@ function buildInitialViewerInsertRow(input: EnsureViewerNumberInput) {
   }
 }
 
+async function selectViewerNumber(
+  trx: Kysely<BililiveDatabaseSchema>,
+  roomId: string,
+  userId: string,
+): Promise<number | undefined> {
+  const row = await trx
+    .selectFrom('bililive__viewer_stats')
+    .select('no')
+    .where('room_id', '=', roomId)
+    .where('user_id', '=', userId)
+    .executeTakeFirst()
+  return row === undefined ? undefined : Number(row.no)
+}
+
 /**
  * Ensure a viewer row exists in `bililive__viewer_stats` and return its assigned `#no`.
  *
@@ -442,13 +457,8 @@ export async function ensureViewerNumber(
 ): Promise<number> {
   return dbService.transaction(async (rawTrx) => {
     const trx = asBililiveDb(rawTrx)
-    const existing = await trx
-      .selectFrom('bililive__viewer_stats')
-      .select('no')
-      .where('room_id', '=', input.roomId)
-      .where('user_id', '=', input.userId)
-      .executeTakeFirst()
-    if (existing !== undefined) return Number(existing.no)
+    const existingNo = await selectViewerNumber(trx, input.roomId, input.userId)
+    if (existingNo !== undefined) return existingNo
 
     await trx
       .insertInto('bililive__viewer_stats')
@@ -456,13 +466,13 @@ export async function ensureViewerNumber(
       .onConflict((oc) => oc.doNothing())
       .execute()
 
-    const row = await trx
-      .selectFrom('bililive__viewer_stats')
-      .select('no')
-      .where('room_id', '=', input.roomId)
-      .where('user_id', '=', input.userId)
-      .executeTakeFirstOrThrow()
-    return Number(row.no)
+    const assignedNo = await selectViewerNumber(trx, input.roomId, input.userId)
+    if (assignedNo === undefined) {
+      throw new Error(
+        `Failed to resolve viewer number for room=${input.roomId} user=${input.userId}`,
+      )
+    }
+    return assignedNo
   })
 }
 
@@ -631,8 +641,8 @@ export interface BililiveStatsBatcherOptions {
  * @returns Highest historical guard tier.
  */
 export function mergeTopGuardLevel(currentLevel: number, incomingLevel: number): number {
-  if (currentLevel === 0) return incomingLevel
-  if (incomingLevel === 0) return currentLevel
+  if (currentLevel === GUARD_LEVEL_NONE) return incomingLevel
+  if (incomingLevel === GUARD_LEVEL_NONE) return currentLevel
   return Math.min(currentLevel, incomingLevel)
 }
 
@@ -848,6 +858,31 @@ async function insertEventLogBatch(
   }
 }
 
+/**
+ * Check whether an event with `(roomId, dedupeKey)` has already been persisted in
+ * `bililive__event_log` so replayed events are dropped before incrementing viewer stats
+ * or broadcasting downstream Cordis events.
+ *
+ * @param db - Database service hosting `bililive__event_log`.
+ * @param roomId - Bilibili live room identifier.
+ * @param dedupeKey - Non-empty idempotency key for the inbound event.
+ * @returns `true` if a matching row already exists.
+ */
+export async function hasEventLogDedupeKey(
+  db: DatabaseService,
+  roomId: string,
+  dedupeKey: string,
+): Promise<boolean> {
+  const existing = await asBililiveDb(db.kysely)
+    .selectFrom('bililive__event_log')
+    .select('id')
+    .where('room_id', '=', roomId)
+    .where('dedupe_key', '=', dedupeKey)
+    .limit(1)
+    .executeTakeFirst()
+  return existing !== undefined
+}
+
 async function upsertSingleViewerDelta(
   trx: Kysely<BililiveDatabaseSchema>,
   delta: PendingViewerStatsDelta,
@@ -1019,27 +1054,27 @@ export class BililiveStatsBatcher {
     failedSessions: readonly PendingSessionActivityDelta[],
     failedEventLogs: readonly AppendBililiveEventLogInput[],
   ): void {
-    for (const item of failedViewers) {
-      const key = buildViewerBatchKey(item.roomId, item.userId)
-      const newer = this.pending.get(key)
-      if (newer === undefined) {
-        this.pending.set(key, item)
+    for (const failedViewer of failedViewers) {
+      const key = buildViewerBatchKey(failedViewer.roomId, failedViewer.userId)
+      const pendingViewer = this.pending.get(key)
+      if (pendingViewer === undefined) {
+        this.pending.set(key, failedViewer)
         continue
       }
-      mergeFailedViewerDelta(newer, item)
+      mergeFailedViewerDelta(pendingViewer, failedViewer)
     }
 
-    for (const sessionItem of failedSessions) {
-      const newerSession = this.pendingSessions.get(sessionItem.sessionId)
-      if (newerSession === undefined) {
-        this.pendingSessions.set(sessionItem.sessionId, sessionItem)
+    for (const failedSession of failedSessions) {
+      const pendingSession = this.pendingSessions.get(failedSession.sessionId)
+      if (pendingSession === undefined) {
+        this.pendingSessions.set(failedSession.sessionId, failedSession)
         continue
       }
       mergeSessionDeltaFields(
-        newerSession,
-        sessionItem.firstEventAt,
-        sessionItem.lastEventAt,
-        sessionItem.peakOnline,
+        pendingSession,
+        failedSession.firstEventAt,
+        failedSession.lastEventAt,
+        failedSession.peakOnline,
       )
     }
 

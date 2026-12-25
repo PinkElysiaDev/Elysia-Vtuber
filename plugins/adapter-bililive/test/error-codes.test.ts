@@ -61,6 +61,15 @@ const TEST_VIEWER_OPEN_ID = 'open_viewer_12345'
 const TEST_SELF_OPEN_ID_ALIAS = 'open_self_opaque_999'
 const TEST_WEB_VIEWER_UID = '777888'
 const TEST_GIFT_COMBO_WINDOW_MS = 5_000
+const TEST_SIGN_TIMESTAMP_SEC = 1_700_000_000
+const TEST_SIGN_NONCE = 'fixed-nonce'
+const TRANSIENT_SERVER_ERROR_CODE = 500
+const TEST_SEND_INTERVAL_MS = 500
+const TEST_WEB_SHORT_ROOM_ID = '5050'
+const TEST_WEB_RESOLVED_ROOM_ID = '998877'
+const TEST_GIFT_ID = 31_036
+const TEST_GIFT_PRICE_COINS = 100
+const WS_NORMAL_CLOSE_CODE = 1_000
 
 describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing', () => {
   let kernel: KernelHandle | null = null
@@ -87,7 +96,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
         identityCode: TEST_IDENTITY_CODE,
       },
       body,
-      { timestampSec: 1_700_000_000, nonce: 'fixed-nonce' },
+      { timestampSec: TEST_SIGN_TIMESTAMP_SEC, nonce: TEST_SIGN_NONCE },
     )
     const canonical = [
       `x-bili-accesskeyid:${headers['x-bili-accesskeyid']}`,
@@ -121,7 +130,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
       reasonCode: BililiveReasonCode.PROJECT_FORBIDDEN,
       shouldEmitCodeExpired: false,
     })
-    expect(classifyOpenPlatformError(500)).toMatchObject({
+    expect(classifyOpenPlatformError(TRANSIENT_SERVER_ERROR_CODE)).toMatchObject({
       shouldRetry: true,
       isActionRequired: false,
       status: BililiveRoomStatus.RECONNECTING,
@@ -161,7 +170,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
 
       let appStartCalls = 0
       const expiredEvents: BililiveCodeExpiredEvent[] = []
-      kernel.root.on(BililiveEventType.CODE_EXPIRED, (evt) => expiredEvents.push(evt))
+      kernel.root.on(BililiveEventType.CODE_EXPIRED, (event) => expiredEvents.push(event))
 
       const mockFetch: BililiveFetchFn = async (input) => {
         const url = String(input)
@@ -205,14 +214,14 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
       expect(expiredEvents).toHaveLength(scenario.shouldEmitExpired ? 1 : 0)
 
       // Open mode sendDanmaku MUST throw PROTO_UNSUPPORTED_CAPABILITY.
-      let caught: unknown
+      let caughtError: unknown
       try {
         await kernel.root.bililive.sendDanmaku(scenario.id, 'test')
       } catch (error) {
-        caught = error
+        caughtError = error
       }
-      expect(ElysiaError.is(caught)).toBe(true)
-      expect((caught as ElysiaError).code).toBe(ProtocolErrorCode.UNSUPPORTED_CAPABILITY)
+      expect(ElysiaError.is(caughtError)).toBe(true)
+      expect((caughtError as ElysiaError).code).toBe(ProtocolErrorCode.UNSUPPORTED_CAPABILITY)
 
       await kernel.shutdown()
       kernel = null
@@ -265,7 +274,10 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
         return createJsonResponse({ code: 0, msg: '', message: '' })
       }
       if (url.includes('/room/v1/Room/room_init')) {
-        return createJsonResponse({ code: 0, data: { room_id: 998877, uid: 200 } })
+        return createJsonResponse({
+          code: 0,
+          data: { room_id: Number(TEST_WEB_RESOLVED_ROOM_ID), uid: 200 },
+        })
       }
       if (url.includes('/x/web-interface/nav')) {
         return createJsonResponse({
@@ -297,7 +309,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     })
 
     const bililiveFiber = await kernel.mountRootChild(RootChildGroup.BUSINESS, ServiceClass, {
-      sendIntervalMs: 500,
+      sendIntervalMs: TEST_SEND_INTERVAL_MS,
       rooms: [
         {
           id: 'hybrid-main',
@@ -315,29 +327,29 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
         {
           id: 'web-anon',
           mode: 'web',
-          roomId: '5050',
+          roomId: TEST_WEB_SHORT_ROOM_ID,
         },
       ],
     })
 
     await waitForCondition(() => {
       const rooms = kernel?.root.bililive.getRooms() ?? []
-      const hybrid = rooms.find((r) => r.id === 'hybrid-main')
-      const anonWeb = rooms.find((r) => r.id === 'web-anon')
+      const hybrid = rooms.find((room) => room.id === 'hybrid-main')
+      const anonWeb = rooms.find((room) => room.id === 'web-anon')
       return (
         hybrid?.status === BililiveRoomStatus.ONLINE &&
         anonWeb?.status === BililiveRoomStatus.DEGRADED
       )
     })
 
-    const webRoom = kernel.root.bililive.getRooms().find((r) => r.id === 'web-anon')
-    expect(webRoom?.roomId).toBe('998877')
+    const webRoom = kernel.root.bililive.getRooms().find((room) => room.id === 'web-anon')
+    expect(webRoom?.roomId).toBe(TEST_WEB_RESOLVED_ROOM_ID)
     expect(webRoom?.reasonCode).toBe(BililiveReasonCode.ANONYMOUS_READONLY)
     expect(webRoom?.canSendDanmaku).toBe(false)
 
     // 1) Hybrid sendDanmaku -> echo returns via open_id (not web uid) -> author.isSelf MUST be true!
-    const sendRes = await kernel.root.bililive.sendDanmaku(TEST_ROOM_ID, '你好B站')
-    expect(sendRes).toEqual({ ok: true })
+    const sendResult = await kernel.root.bililive.sendDanmaku(TEST_ROOM_ID, '你好B站')
+    expect(sendResult).toEqual({ ok: true })
     expect(sentWebDanmaku).toEqual(['你好B站'])
 
     mockWs.sendCommand({
@@ -393,28 +405,28 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
         0,
       ],
     })
-    // Queue a combo gift (5s window) so teardown cancels it before it fires!
+    // Queue a combo gift (5s window) so teardown flushes it before stats flush and socket close!
     mockWs.sendCommand({
       cmd: 'LIVE_OPEN_PLATFORM_SEND_GIFT',
       data: {
         room_id: Number(TEST_ROOM_ID),
         open_id: TEST_VIEWER_OPEN_ID,
         uname: 'FanAlice',
-        gift_id: 31036,
+        gift_id: TEST_GIFT_ID,
         gift_name: '小花花',
         gift_num: 3,
-        price: 100,
+        price: TEST_GIFT_PRICE_COINS,
         paid: true,
         msg_id: 'gift-pending-teardown',
-        combo_info: { combo_id: 'combo-never-emits' },
+        combo_info: { combo_id: 'combo-flushed-on-teardown' },
       },
     })
 
     await waitForCondition(() => inboundMessages.length >= 3)
 
-    const selfEvent = inboundMessages.find((evt) => evt.message.id === 'dm-self-1')
-    const viewerOpenEvent = inboundMessages.find((evt) => evt.message.id === 'dm-viewer-1')
-    const viewerWebEvent = inboundMessages.find((evt) => evt.message.id === 'web-dm-1')
+    const selfEvent = inboundMessages.find((event) => event.message.id === 'dm-self-1')
+    const viewerOpenEvent = inboundMessages.find((event) => event.message.id === 'dm-viewer-1')
+    const viewerWebEvent = inboundMessages.find((event) => event.message.id === 'web-dm-1')
 
     expect(selfEvent?.platform).toBe(BILILIVE_PLATFORM)
     expect(selfEvent?.target.platform).toBe(BILILIVE_PLATFORM)
@@ -457,14 +469,18 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     await bililiveFiber.dispose()
 
     expect(teardownSteps).toEqual([
-      BililiveTeardownStep.FLUSH_STATS,
-      BililiveTeardownStep.CANCEL_COMBO_TIMERS,
       BililiveTeardownStep.STOP_HEARTBEATS,
+      BililiveTeardownStep.FLUSH_COMBOS,
+      BililiveTeardownStep.FLUSH_STATS,
       BililiveTeardownStep.CALL_APP_END,
       BililiveTeardownStep.CLOSE_SOCKETS,
     ])
     expect(appEndPayloads).toEqual([{ app_id: TEST_APP_ID, game_id: TEST_GAME_ID }])
-    expect(emittedGifts).toHaveLength(0)
+    expect(emittedGifts).toHaveLength(1)
+    expect(emittedGifts[0]).toMatchObject({
+      comboId: 'combo-flushed-on-teardown',
+      count: 3,
+    })
 
     // Verify buffered viewer_stats were flushed to SQLite during LIFO step 1!
     const flushedViewer = await asBililiveDb(kernel.root.db.kysely)
@@ -495,7 +511,10 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
       if (url.endsWith('/v2/app/start')) {
         appStartAttempts += 1
         if (appStartAttempts === 1) {
-          return createJsonResponse({ code: 500, message: 'temporary upstream error' })
+          return createJsonResponse({
+            code: TRANSIENT_SERVER_ERROR_CODE,
+            message: 'temporary upstream error',
+          })
         }
         return createJsonResponse({
           code: 0,
@@ -609,12 +628,12 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     }
 
     const roomsInput = getRoomsSpec.input.parse(undefined)
-    const roomsOut = await getRoomsSpec.handler(roomsInput)
-    expect(getRoomsSpec.output.parse(roomsOut)).toEqual({ items: [] })
+    const roomsOutput = await getRoomsSpec.handler(roomsInput)
+    expect(getRoomsSpec.output.parse(roomsOutput)).toEqual({ items: [] })
 
     const sendInput = sendSpec.input.parse({ roomId: TEST_ROOM_ID, text: 'ping' })
-    const sendOut = await sendSpec.handler(sendInput)
-    expect(sendSpec.output.parse(sendOut)).toEqual({ ok: false, error: 'not-connected' })
+    const sendOutput = await sendSpec.handler(sendInput)
+    expect(sendSpec.output.parse(sendOutput)).toEqual({ ok: false, error: 'not-connected' })
 
     // Downstream plugin WITHOUT `db` in inject can call ctx.bililive session methods safely.
     let createdSessionId = ''
@@ -645,7 +664,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     const hangingPort = (hangingServer.address() as AddressInfo).port
     const connectingSocket = new WebSocket(`ws://127.0.0.1:${hangingPort}`)
     expect(connectingSocket.readyState).toBe(WebSocket.CONNECTING)
-    closeWebSocketSafely(connectingSocket, 1000, 'teardown during connecting')
+    closeWebSocketSafely(connectingSocket, WS_NORMAL_CLOSE_CODE, 'teardown during connecting')
     await waitForCondition(() => connectingSocket.readyState === WebSocket.CLOSED)
     await new Promise<void>((resolve) => hangingServer.close(() => resolve()))
   })
